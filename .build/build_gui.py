@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""构建带界面的单文件版：launcher.exe + 尾部挂 payload.tar.gz。
+
+产物：文件工具箱.exe  —— 双击直接出窗口，没有黑框、不装任何东西。
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD = ROOT / ".build"
+STAGE = BUILD / "stage_gui"
+OUT_EXE = ROOT / "FileToolbox.exe"
+LAUNCHER_SRC = BUILD / "host.cpp"
+WV2 = BUILD / "wv2"
+MAGIC = 0x3142544659585A4C            # 必须和 launcher.c 里的 PAYLOAD_MAGIC 对上
+NOTE = """文件工具箱 5.0.0
+=================
+
+双击 文件工具箱.exe 就会打开界面。第一次启动会把自己解到
+%LOCALAPPDATA%\\FileToolbox\\1，之后每次都直接用，不重复解。
+
+界面上能干的：
+  窗口是程序自己的窗口，文件可以直接拖进窗口里用
+  （拖到 exe 图标上也一样），拖进来会自动跳到该去的那一页。
+  批量改名   用 {name} {n} {ext} {date} {parent} 拼规则，改之前先看预览
+  批量建文件夹  一行一个，{1-12} 自动展开
+  解压       zip / 7z / rar / tar.gz
+  加密保险柜  一个文件夹锁成一个 .fvault，密码丢了就真没了
+
+全程不联网，没有后台进程，关掉窗口就结束。
+"""
+
+ZIG = Path.home() / ".local/lib/python3.12/site-packages/ziglang/zig"
+
+
+def log(msg):
+    print(f"  {msg}")
+
+def _py_version():
+    """版本号只认 filetool.py 里的 VERSION，别处一律跟着它走。"""
+    m = re.search(r'^VERSION\s*=\s*"([0-9.]+)"', (ROOT / "filetool.py").read_text(encoding="utf-8"), re.M)
+    if not m:
+        raise SystemExit("filetool.py 里找不到 VERSION")
+    return m.group(1)
+
+
+def sync_version():
+    """打包前把 host.rc 的 exe 属性版本对齐，省得改了界面忘了改属性。"""
+    ver = _py_version()
+    parts = [int(x) for x in ver.split(".")]
+    while len(parts) < 4:
+        parts.append(0)
+    quad = ",".join(str(x) for x in parts[:4])
+    dot = ".".join(str(x) for x in parts)
+    rc = BUILD / "host.rc"
+    s = rc.read_text(encoding="utf-8")
+    new = re.sub(r"FILEVERSION\s+[0-9, ]+", f"FILEVERSION {quad}", s)
+    new = re.sub(r"PRODUCTVERSION\s+[0-9, ]+", f"PRODUCTVERSION {quad}", new)
+    new = re.sub(r'"FileVersion",\s*"[0-9.]+"', f'"FileVersion", "{dot}"', new)
+    new = re.sub(r'"ProductVersion",\s*"[0-9.]+"', f'"ProductVersion", "{dot}"', new)
+    if new != s:
+        rc.write_text(new, encoding="utf-8")
+        log(f"版本号已写进 exe 属性：{dot}")
+    return ver
+
+
+def find_zig():
+    if ZIG.exists():
+        return ZIG
+    import shutil as sh
+    p = sh.which("zig")
+    if p:
+        return Path(p)
+    raise SystemExit("找不到 zig，没法编 exe")
+
+
+def stage_files():
+    """组装运行目录：runtime / pylibs / filetool.py / app/"""
+    if STAGE.exists():
+        shutil.rmtree(STAGE)
+    STAGE.mkdir(parents=True)
+
+    src_zip = ROOT / "filetool_portable.zip"
+    if not src_zip.exists():
+        raise SystemExit("缺少 filetool_portable.zip（里面是便携运行时）")
+    with zipfile.ZipFile(src_zip) as z:
+        for info in z.infolist():
+            z.extract(info, STAGE)
+    log(f"运行时已解出：{len(list(STAGE.rglob('*')))} 个条目")
+
+    # 用主目录这份最新的 filetool.py，别用 zip 里的旧副本
+    shutil.copy2(ROOT / "filetool.py", STAGE / "filetool.py")
+
+    stale = STAGE / "使用说明.md"          # 压缩包里那份是 bat 时代的，删掉
+    if stale.exists():
+        stale.unlink()
+    (STAGE / "使用说明.txt").write_text(NOTE, "utf-8")
+
+    # 界面内核：窗口靠它渲染，启动时从缓存目录加载
+    shutil.copy2(WV2 / "WebView2Loader.dll", STAGE / "WebView2Loader.dll")
+
+    app_dst = STAGE / "app"
+    app_dst.mkdir()
+    for name in ("server.py", "index.html", "style.css", "app.js", "audio.py", "video.py", "icon.png"):
+        shutil.copy2(ROOT / "app" / name, app_dst / name)
+
+    # PDF 引擎：pypdf（纯 Python，200KB 级），带上才有合并/挑页/抠图
+    import importlib.util as _iu
+    spec = _iu.find_spec("pypdf")
+    if spec is None or not spec.submodule_search_locations:
+        raise SystemExit("本机没装 pypdf，PDF 新功能会缺引擎")
+    libs = STAGE / "pylibs"
+    libs.mkdir(exist_ok=True)
+    dst = libs / "pypdf"
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(spec.submodule_search_locations[0], dst,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    log(f"PDF 引擎已放入 pylibs/pypdf（{len(list(dst.rglob('*.py')))} 个文件）")
+
+    # 拼音：建柜时把恢复码记进「恢复码备份.md」，文件名要转拼音
+    pinyin_src = ROOT / "pylibs" / "pypinyin"
+    if pinyin_src.is_dir():
+        dst = libs / "pypinyin"
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(pinyin_src, dst,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        log("拼音库已放入 pylibs/pypinyin")
+    else:
+        log("没找到 pylibs/pypinyin，恢复码备份里的拼音列会空着")
+
+    # 音频内核：libsndfile 1.2，自带 MP3 编码器，2.3MB 顶掉整个 ffmpeg
+    sf = BUILD / "libsndfile_x64.dll"
+    if not sf.exists():
+        raise SystemExit("缺少 libsndfile_x64.dll，音频转格式没法做")
+    shutil.copy2(sf, app_dst / "libsndfile_x64.dll")
+
+    # 视频内核：精简 ffmpeg（12MB，只留常用容器 + h264/aac/vp9/opus）
+    ff = BUILD / "ffmpeg.exe"
+    if not ff.exists():
+        raise SystemExit("缺少 ffmpeg.exe，视频转格式没法做")
+    shutil.copy2(ff, app_dst / "ffmpeg.exe")
+    log("界面文件已放入 app/")
+
+    # 一定要有 python.exe，否则解压完也跑不起来
+    py = STAGE / "runtime" / "python.exe"
+    if not py.exists():
+        raise SystemExit("运行时里没有 runtime/python.exe")
+    return py
+
+
+def make_payload() -> tuple[Path, int]:
+    """打成 tar.gz。用 tgz 是因为 Windows 10 1803+ 自带 tar.exe，
+    解压这一环连一行 C 代码都不用写。"""
+    out = BUILD / "payload.tar.gz"
+    if out.exists():
+        out.unlink()
+    t0 = time.time()
+    with tarfile.open(out, "w:gz", compresslevel=6) as tf:
+        for p in sorted(STAGE.rglob("*")):
+            tf.add(p, arcname=str(p.relative_to(STAGE)).replace("\\", "/"),
+                   recursive=False)
+    log(f"payload 打好：{out.stat().st_size/1048576:.1f} MB，{time.time()-t0:.1f} 秒")
+    return out, out.stat().st_size
+
+
+def build_launcher() -> Path:
+    exe = BUILD / "host.exe"
+    res = BUILD / "host.res"
+    ico = BUILD / "app.ico"
+    rc = BUILD / "host.rc"
+    if not res.exists() or (ico.exists() and res.stat().st_mtime < ico.stat().st_mtime) or \
+            (rc.exists() and res.stat().st_mtime < rc.stat().st_mtime):
+        r = subprocess.run([str(find_zig()), "rc", str(rc), str(res)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print(r.stdout[-2000:], r.stderr[-2000:])
+            raise SystemExit("资源编译失败")
+        log("图标资源已编好")
+    deps = [LAUNCHER_SRC, res] + list((WV2 / "include").glob("*.h"))
+    if exe.exists() and all(exe.stat().st_mtime >= d.stat().st_mtime for d in deps):
+        log(f"宿主没改过，直接用现成的（{exe.stat().st_size/1024:.1f} KB）")
+        return exe
+    cmd = [str(find_zig()), "c++", "-target", "x86_64-windows-gnu", "-Os",
+           "-DUNICODE", "-D_UNICODE",
+           "-Wl,--subsystem,windows",
+           "-I", str(WV2 / "include"),
+           "-o", str(exe), str(LAUNCHER_SRC), str(res),
+           "-lole32", "-loleaut32", "-luuid", "-luser32",
+           "-lshell32", "-lshlwapi", "-lgdi32"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout[-2000:], r.stderr[-2000:])
+        raise SystemExit("宿主编译失败")
+    log(f"宿主编好：{exe.stat().st_size/1024:.1f} KB")
+    return exe
+
+
+def assemble(exe: Path, payload: Path):
+    """exe + payload + 8 字节长度 + 8 字节标记"""
+    data = bytearray(exe.read_bytes())
+    data += payload.read_bytes()
+    data += len(payload.read_bytes()).to_bytes(8, "little")
+    data += MAGIC.to_bytes(8, "little")
+    OUT_EXE.write_bytes(data)
+    return len(data)
+
+
+def verify(path: Path):
+    d = path.read_bytes()
+    pe = int.from_bytes(d[0x3c:0x40], "little")
+    sub = int.from_bytes(d[pe + 0x5c:pe + 0x5e], "little")
+    length = int.from_bytes(d[-16:-8], "little")
+    magic = int.from_bytes(d[-8:], "little")
+    ok_magic = magic == MAGIC
+    ok_len = length == len(d) - (len(d) - length) and length < len(d)
+    body_end = len(d) - 16 - length
+    tail_ok = d[body_end:body_end + 2] == b"\x1f\x8b"      # gzip 头
+    print(f"\n  产物      : {path.name}")
+    print(f"  大小      : {len(d)/1048576:.1f} MB")
+    print(f"  PE 子系统 : {sub}（2 = GUI，双击不弹黑框）")
+    print(f"  payload   : {length/1048576:.1f} MB  标记{'对' if ok_magic else '错'}  "
+          f"gzip头{'对' if tail_ok else '错'}")
+    assert sub == 2 and ok_magic and tail_ok, "产物结构不对"
+
+
+def main():
+    ver = sync_version()
+    print(f"构建界面版  v{ver}")
+    find_zig()
+    stage_files()
+    payload, size = make_payload()
+    exe = build_launcher()
+    total = assemble(exe, payload)
+    verify(OUT_EXE)
+    print(f"  完成：{OUT_EXE}  {total/1048576:.1f} MB")
+
+
+if __name__ == "__main__":
+    main()

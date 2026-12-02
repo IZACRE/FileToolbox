@@ -1,0 +1,1146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FileToolbox</title>
+<link rel="icon" href="icon.png"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%2312a594%27/%3E%3Ctext x=%2716%27 y=%2722%27 font-size=%2717%27 fill=%27white%27 text-anchor=%27middle%27 font-family=%27sans-serif%27%3E%E6%96%87%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body ondragover="return false" ondragenter="return false" ondragleave="return false">
+
+<svg style="display:none" aria-hidden="true">
+  <symbol id="i-merge" viewBox="0 0 24 24"><path d="M7 4v9a2 2 0 0 0 2 2h8"/><path d="m14 12 3 3-3 3"/><path d="M17 4v3"/></symbol>
+  <symbol id="i-diff" viewBox="0 0 24 24"><path d="M4 5h6M4 5v14h6V5"/><path d="M20 5h-6v14h6V5"/><path d="M11.6 12h1.8"/></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l1.6 2H19a2 2 0 0 1 2 2v7a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17V7.5Z"/><circle cx="13.5" cy="13.5" r="3"/><path d="m16 16 2 2"/></symbol>
+  <symbol id="i-rename" viewBox="0 0 24 24"><path d="M4 8h13m0 0-3-3m3 3-3 3"/><path d="M20 16H7m0 0 3-3m-3 3 3 3"/></symbol>
+  <symbol id="i-mkdir" viewBox="0 0 24 24"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l1.6 2H19a2 2 0 0 1 2 2v7a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17V7.5Z"/><path d="M12 12v5m-2.5-2.5h5"/></symbol>
+  <symbol id="i-img" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M21 16l-5-5-5 5-3-3-5 5"/></symbol>
+    <symbol id="i-unzip" viewBox="0 0 24 24"><path d="M4 9h16v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9Z"/><path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h15A1.5 1.5 0 0 1 21 5.5V9H3V5.5Z"/><path d="M10 13h4"/></symbol>
+  <symbol id="i-vault" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15" r="1.5"/></symbol>
+  <symbol id="i-term" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M6.5 9.5l3 2.5-3 2.5M12.5 15h5"/></symbol>
+    <symbol id="i-split" viewBox="0 0 24 24"><path d="M12 3v7M12 14v7"/><path d="M5 7l7 3 7-3M5 17l7-3 7 3"/></symbol>
+    <symbol id="i-pdf" viewBox="0 0 24 24"><path d="M6 2.5h8l4 4v15H6z"/><path d="M14 2.5v4h4"/><path d="M9 13h6M9 16.5h4"/></symbol>
+    <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9 9.5V20"/></symbol>
+    <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13"/></symbol>
+    <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 3v3M14 3v3M10 18v3M14 18v3M3 10h3M3 14h3M18 10h3M18 14h3"/></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.88 1.7 1.7 0 0 0-1.56-1.03H2.8a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.5 8.9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.88.34H8.9a1.7 1.7 0 0 0 1.03-1.56V2.8a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.88v.01a1.7 1.7 0 0 0 1.56 1.03h.09a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.56 1.03z"/></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8.2v.4"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l1.6 2H19a2 2 0 0 1 2 2v7a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17V7.5Z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9l-6-6Z"/><path d="M13 3v6h6"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.8 19 12 7 19.2V4.8Z"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-audio" viewBox="0 0 24 24"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></symbol>
+  <symbol id="i-drop" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v10"/><path d="m7.5 10 4.5 4.5L16.5 10"/><path d="M5 19h14"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m8 10 4 4 4-4"/></symbol>
+</svg>
+
+<aside class="rail">
+  <div class="brand">
+    <img class="logo" src="icon.png" alt="">
+    <div class="brand-txt"><b>FileToolbox</b><span id="ver" class="ver-btn" title="点开看说明">v1.2</span></div>
+  </div>
+
+  <p class="nav-label" id="recent-label">最近用过</p>
+  <div class="recent" id="nav-recent"></div>
+
+  <nav class="nav">
+    <p class="nav-label">全部功能</p>
+    <a class="nav-item is-on" data-page="batch"><svg><use href="#i-merge"/></svg>批量处理</a>
+    <a class="nav-item" data-page="vault"><svg><use href="#i-vault"/></svg>加密保险柜</a>
+    <a class="nav-item" data-page="arc"><svg><use href="#i-unzip"/></svg>压缩解压</a>
+    <a class="nav-item" data-page="convert"><svg><use href="#i-audio"/></svg>格式转换</a>
+    <a class="nav-item" data-page="img"><svg><use href="#i-img"/></svg>图片处理</a>
+    <a class="nav-item" data-page="ocr"><svg><use href="#i-text"/></svg>文字识别</a>
+
+    <p class="nav-label">更多</p>
+    <a class="nav-item" data-page="split"><svg><use href="#i-split"/></svg>拆分</a>
+    <a class="nav-item" data-page="fill"><svg><use href="#i-table"/></svg>表格互填</a>
+    <a class="nav-item" data-page="text"><svg><use href="#i-text"/></svg>文本编码</a>
+    <a class="nav-item" data-page="compare"><svg><use href="#i-diff"/></svg>文件对比</a>
+    <a class="nav-item" data-page="scan"><svg><use href="#i-scan"/></svg>文件夹扫描</a>
+    <a class="nav-item" data-page="settings"><svg><use href="#i-gear"/></svg>设置</a>
+  </nav>
+
+</aside>
+
+<main class="stage">
+  <header class="top">
+    <div>
+      <h1 id="page-title">批量处理</h1>
+    </div>
+    <div class="top-right">
+      <span class="pill" id="pill">就绪</span>
+      <button class="iconbtn" id="btn-console" title="看它背后在干什么（Esc 关掉）">
+        <svg><use href="#i-term"/></svg><span>后台</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="scroll">
+
+    <!-- 合并文档 -->
+    <section class="page is-on" id="p-batch">
+      <div class="seg">
+        <button class="seg-btn is-on" data-btab="merge">合并文档</button>
+        <button class="seg-btn" data-btab="rename">批量改名</button>
+        <button class="seg-btn" data-btab="mkdir">批量建文件夹</button>
+      </div>
+      <div class="subpage is-on" id="p-merge">
+      <div class="card result">
+        <div class="card-head">
+          <b>要合的文件 <span class="count" id="mg-count">0</span></b>
+          <div class="row gap">
+            <span class="kindtag" id="mg-kind" hidden></span>
+            <button class="btn ghost" id="mg-add"><svg><use href="#i-file"/></svg>添加文件</button>
+            <button class="btn tiny" id="mg-clear">清空</button>
+          </div>
+        </div>
+        <div class="empty" id="mg-empty">
+          <svg><use href="#i-merge"/></svg>
+          <p>把要合的文件加进来，按住上下拖可以调顺序</p>
+        </div>
+        <ul class="orderlist" id="mg-list"></ul>
+      </div>
+
+      <div class="card">
+        <label class="field">
+          <span>存成</span>
+          <div class="row">
+            <input id="mg-out" type="text" placeholder="留空自动命名">
+            <button class="btn ghost" data-pick="save" data-target="mg-out">另存为</button>
+          </div>
+        </label>
+        <div class="row gap">
+          <button class="btn primary" data-run="merge"><svg><use href="#i-play"/></svg>合并</button>
+          <span class="hint" id="mg-hint">按列表顺序接起来，原文件不动</span>
+        </div>
+      </div>
+      </div>
+      <div class="subpage" id="p-rename">
+      <div class="card">
+        <div class="row top-row">
+          <label class="field grow">
+            <span>文件夹，或者直接拖几个文件进来</span>
+            <div class="row">
+              <input id="rn-folder" type="text" placeholder="要改名的文件夹">
+              <textarea id="rn-files" hidden rows="1"></textarea>
+              <button class="btn ghost" data-pick="folder" data-target="rn-folder">选文件夹</button>
+              <button class="btn ghost" data-pick="files" data-target="rn-files">选文件</button>
+              <label class="chk-inline" title="勾上就改这些文件夹自己的名字，不往里走"><input type="checkbox" id="rn-self"><span>改文件夹自己的名字</span></label>
+            </div>
+          </label>
+        </div>
+
+        <div class="tpl-box">
+          <div class="row gap wrap" id="rn-seq-row" style="align-items:flex-end">
+            <label class="mini" style="flex:1 1 220px;min-width:170px"><span>名字</span>
+              <input id="rn-prefix" type="text" placeholder="留空就用原来的名字"></label>
+            <label class="mini" style="width:74px"><span>起始</span><input id="rn-start" type="number" value="1" min="0"></label>
+            <label class="mini" style="width:74px"><span>位数</span><input id="rn-digits" type="number" value="1" min="1" max="6"></label>
+            <label class="mini" style="width:112px"><span>序号写法</span>
+              <select id="rn-seq">
+                <option value="num">1 2 3</option>
+                <option value="cn">一 二 三</option>
+                <option value="cnb">壹 贰 叁</option>
+              </select>
+            </label>
+          </div>
+          <div class="row gap" id="rn-tpl-row" style="margin-top:8px;align-items:center">
+            <input id="rn-tpl" type="text" spellcheck="false" style="flex:1 1 260px;min-width:150px"
+                   placeholder="序号能放中间，例：第{n}卷">
+            <div class="rn-chips">
+              <button type="button" class="chip" data-ins="{name}" title="原来的名字（不带后缀）">{name}</button>
+              <button type="button" class="chip" data-ins="{n}" title="按起始/位数/序号写法生成">{n}</button>
+              <button type="button" class="chip" data-ins="{date}" title="修改日期，20261203">{date}</button>
+              <button type="button" class="chip" data-ins="{ext}" title="原来的后缀，.jpg">{ext}</button>
+              <button type="button" class="chip" data-ins="{parent}" title="所在文件夹名">{parent}</button>
+            </div>
+          </div>
+          <div class="row gap" style="margin-top:8px">
+            <input id="rn-xls" type="text" class="grow" placeholder="也可以把 Excel 拖到这一行：拖了就按表里的名字改">
+            <button class="btn ghost" data-pick="files" data-target="rn-xls" data-ext="xlsx,xls,csv">选表格</button>
+            <button class="btn tiny" id="rn-xls-clear">清空</button>
+          </div>
+          <div id="rn-cell-row" class="row gap" style="margin-top:10px;align-items:flex-end" hidden>
+            <label class="mini" style="width:120px"><span>从哪开始</span>
+              <input id="rn-cell-from" type="text" placeholder="A2" spellcheck="false"></label>
+            <label class="mini" style="width:120px"><span>到哪结束</span>
+              <input id="rn-cell-to" type="text" placeholder="A13" spellcheck="false"></label>
+            <span class="hint" id="rn-names-count"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card result">
+        <div class="card-head">
+          <div class="row gap" style="align-items:center">
+            <b>预览 <span class="count" id="rn-count">—</span></b>
+            <label class="mini ck-all"><input type="checkbox" id="rn-all" checked><span>全选</span></label>
+          </div>
+          <div class="row gap">
+            <label class="mini rn-sort-mini"><span>排序</span>
+              <select id="rn-sort">
+                <option value="name">按名字</option>
+                <option value="time">按修改时间</option>
+                <option value="size">按大小</option>
+                <option value="manual">拖的顺序</option>
+              </select>
+            </label>
+            <span class="hint" id="rn-warn"></span>
+            <button class="btn primary" id="rn-go" disabled>改选中的</button>
+          </div>
+        </div>
+        <div class="empty" id="rn-empty">
+          <svg><use href="#i-rename"/></svg>
+          <p>选个文件夹，这里会一行一行列出改完的样子；按住左边的 ⋮⋮ 能拖着换顺序</p>
+        </div>
+        <div class="hint-line" id="rn-note" hidden></div>
+        <ul class="preview" id="rn-list"></ul>
+      </div>
+      </div>
+      <div class="subpage" id="p-mkdir">
+      <div class="card">
+        <label class="field">
+          <span>建在哪</span>
+          <div class="row">
+            <input id="mk-parent" type="text" placeholder="上级文件夹">
+            <button class="btn ghost" data-pick="folder" data-target="mk-parent">选择</button>
+          </div>
+        </label>
+        <div class="row gap wrap" style="align-items:flex-end">
+          <label class="mini" style="flex:1 1 220px;min-width:170px"><span>名字</span>
+            <input id="mk-name" type="text" placeholder="例如：现场照片"></label>
+          <label class="mini" style="width:74px"><span>建几个</span>
+            <input id="mk-num" type="number" value="1" min="1" max="999"></label>
+          <label class="mini" style="width:74px"><span>位数</span>
+            <input id="mk-pad" type="number" value="1" min="1" max="6"></label>
+          <label class="mini" style="width:112px"><span>序号写法</span>
+            <select id="mk-style">
+              <option value="num">1 2 3</option>
+              <option value="cn">一 二 三</option>
+              <option value="cnb">壹 贰 叁</option>
+            </select></label>
+        </div>
+        <div class="row gap" style="margin-top:8px;align-items:flex-end">
+          <label class="mini" style="flex:1 1 260px;min-width:200px"><span>序号放哪</span>
+            <select id="mk-mode">
+              <option value="{name}{n}">名字后面：现场照片1</option>
+              <option value="{name}_{n}">名字加下划线：现场照片_1</option>
+              <option value="{name}_{n}_终稿">序号夹中间：现场照片_1_终稿</option>
+              <option value="第{n}卷_{name}">序号夹中间：第1卷_现场照片</option>
+              <option value="{n}_{name}">序号在前：1_现场照片</option>
+              <option value="第{n}卷">只要序号：第1卷</option>
+              <option value="卷{n}号">只要序号：卷1号</option>
+              <option value="__custom">自定义模板…</option>
+            </select></label>
+        </div>
+        <div class="row gap" id="mk-tpl-row" style="margin-top:8px;align-items:center" hidden>
+          <input id="mk-tpl" type="text" spellcheck="false" style="flex:1 1 260px;min-width:150px"
+                 value="第{n}卷" placeholder="序号能放中间，例：第{n}卷">
+          <div class="rn-chips" id="mk-chips">
+            <button type="button" class="chip" data-mkins="{name}" title="文件夹名">{name}</button>
+            <button type="button" class="chip" data-mkins="{n}" title="按位数/序号写法生成">{n}</button>
+          </div>
+        </div>
+        <div class="hint-line" id="mk-count">会建成 现场照片1、现场照片2……</div>
+        <div class="row gap">
+          <button class="btn primary" data-run="mkdir"><svg><use href="#i-play"/></svg>开始建</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <b>按名单建</b>
+          <div class="row gap">
+            <button class="btn ghost" data-pick="files" data-target="mk-xls" data-ext="xlsx,xls,csv">选表格</button>
+            <button class="btn tiny" id="mk-list-clear">清空</button>
+          </div>
+        </div>
+        <input id="mk-xls" type="text" placeholder="把 Excel / CSV 拖到这里，用第一列的名字建">
+        <div class="empty" id="mk-empty">
+          <svg><use href="#i-table"/></svg>
+          <p>表格第一列当文件夹名，一行一个</p>
+        </div>
+        <ul class="preview" id="mk-list"></ul>
+        <div class="row gap" style="margin-top:12px">
+          <button class="btn primary" id="mk-go-list" disabled>按名单建</button>
+          <span class="hint" id="mk-list-count"></span>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- 文件对比 -->
+    <section class="page" id="p-compare">
+      <div class="card">
+        <label class="field">
+          <span>左边（原稿）</span>
+          <div class="row">
+            <input id="cp-a" type="text" placeholder="Word / Excel / PDF，点右边选">
+            <button class="btn ghost" data-pick="files" data-target="cp-a" data-ext="docx,doc,xlsx,xls,csv,pdf">选择</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>右边（改后的）</span>
+          <div class="row">
+            <input id="cp-b" type="text" placeholder="跟左边得是同一种文件">
+            <button class="btn ghost" data-pick="files" data-target="cp-b" data-ext="docx,doc,xlsx,xls,csv,pdf">选择</button>
+          </div>
+        </label>
+        <div class="row gap">
+          <button class="btn primary" data-run="compare"><svg><use href="#i-play"/></svg>开始对比</button>
+          <span class="hint">不预览，直接出一份差异报告</span>
+        </div>
+        <div class="hint-line">Word 报「第几行」，Excel 报「Sheet!单元格」（如 明细!A1），PDF 报「第几页第几行」；每处都写清原来是什么、现在是什么，报告里左红右绿。报告落在左边文件旁边。</div>
+      </div>
+    </section>
+
+    <!-- 文件夹扫描 -->
+    <section class="page" id="p-scan">
+      <div class="card">
+        <label class="field">
+          <span>要看哪个文件夹</span>
+          <div class="row">
+            <input id="scan-path" type="text" placeholder="点右边选一个，或者直接把路径粘进来">
+            <button class="btn ghost" data-pick="folder" data-target="scan-path">选择</button>
+          </div>
+        </label>
+        <div class="row gap">
+          <button class="btn primary" data-run="scan"><svg><use href="#i-play"/></svg>开始扫描</button>
+          <span class="hint">只读，不会动你的文件</span>
+        </div>
+        <div class="row gap" style="margin-top:12px;align-items:center">
+          <button class="btn ghost" data-run="manifest"><svg><use href="#i-file"/></svg>导出文件清单</button>
+          <label class="check"><input id="mf-hash" type="checkbox" checked>
+            带上校验值（能证明文件没被改过，慢一点）</label>
+        </div>
+        <div class="hint-line">清单是一张 CSV：相对路径、大小、修改时间、（可选）SHA-256。存到扫描目录旁边，可以直接用 Excel 打开。</div>
+      </div>
+      <div class="card" id="scan-hold">
+        <div class="empty"><svg><use href="#i-scan"/></svg>
+          <p>扫完这里会按大小列出占地方的文件夹</p></div>
+      </div>
+      <div class="card result" id="scan-out" hidden>
+        <div class="stats" id="scan-stats"></div>
+        <div class="card-head" style="margin:16px 0 10px"><b>明细</b><div class="row gap"><button class="btn tiny" id="scan-open"><svg><use href="#i-folder"/></svg>打开文件位置</button><button class="btn tiny" id="scan-copy">复制全文</button></div></div>
+        <pre id="scan-text" class="mono"></pre>
+      </div>
+    </section>
+
+    <!-- 批量改名 -->
+
+    <!-- 批量建文件夹 -->
+
+    <!-- 解压 -->
+    <section class="page" id="p-arc">
+      <div class="seg">
+        <button class="seg-btn is-on" data-atab="unzip">解压</button>
+        <button class="seg-btn" data-atab="zip">打包压缩</button>
+      </div>
+      <div class="subpage is-on" id="sp-unzip">
+      <div class="card">
+        <div class="card-head"><b>解压</b></div>
+        <div class="field">
+          <span>压缩包</span>
+          <div class="row">
+            <textarea id="uz-paths" rows="2" placeholder="压缩包拖进来，一行一个：zip / 7z / rar / tar / iso / 分卷都认"></textarea>
+            <button class="btn ghost" data-pick="files" data-target="uz-paths">选择</button>
+          </div>
+        </div>
+        <div class="hint-line">解到压缩包旁边的同名文件夹。有密码的会弹一次问密码，没有就直接解。</div>
+        <label class="check"><input id="uz-keep" type="checkbox"> 解完保留压缩包</label>
+        <div class="row gap">
+          <button class="btn primary" data-run="extract"><svg><use href="#i-play"/></svg>开始解压</button>
+          <button class="btn" id="uz-peek">先看看里面有什么</button>
+        </div>
+      </div>
+      </div>
+      <div class="subpage" id="sp-zip">
+      <div class="card">
+        <div class="card-head"><b>打包压缩</b></div>
+        <div class="field">
+          <span>要打包的文件夹或文件</span>
+          <div class="row">
+            <textarea id="zip-paths" rows="2" placeholder="要打包的文件夹或文件，一行一个"></textarea>
+            <button class="btn ghost" data-pick="folder" data-target="zip-paths">选文件夹</button>
+            <button class="btn ghost" data-pick="files" data-target="zip-paths">选文件</button>
+          </div>
+        </div>
+        <div class="row top-row">
+          <label class="field grow"><span>格式</span>
+            <div class="seg slim" id="zip-fmt">
+              <button class="seg-btn is-on" data-fmt="zip">zip</button>
+              <button class="seg-btn" data-fmt="7z" disabled>7z</button>
+              <button class="seg-btn" data-fmt="rar" disabled>rar</button>
+            </div>
+          </label>
+          <label class="field grow"><span>密码</span>
+            <input id="zip-pw" type="text" placeholder="不填就是不设密码">
+          </label>
+        </div>
+        <div class="hint-row">
+          <div class="hint-line" id="zip-hint">7z 用本机的 7-Zip 或 Bandizip，rar 只有 WinRAR 能打；都没有就只能打 zip（zip 不依赖任何软件）。</div>
+          <button class="mini-link" type="button" id="zip-refresh">重新检测</button>
+        </div>
+        <div class="row gap">
+          <button class="btn primary" data-run="zipmake"><svg><use href="#i-play"/></svg>开始打包</button>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- 图片处理 -->
+    <section class="page" id="p-img">
+      <div class="seg">
+        <button class="seg-btn is-on" data-itab="conv">转格式 / 改尺寸</button>
+      </div>
+      <div class="subpage is-on" id="im-conv">
+      <div class="card">
+        <div class="row between">
+          <span class="cap">图片 <b id="im-count">0</b></span>
+          <div class="row gap">
+            <span class="kindtag" id="im-kind" hidden></span>
+            <span class="kindtag" id="im-size" hidden></span>
+            <button class="btn ghost" id="im-add">添加图片</button>
+            <button class="btn ghost" id="im-dir">添加文件夹</button>
+            <button class="btn ghost" id="im-clear">清空</button>
+          </div>
+        </div>
+        <p class="empty" id="im-empty">把图片或整个文件夹加进来，结果另存到旁边，不动原图。</p>
+        <ul class="orderlist" id="im-list"></ul>
+      </div>
+
+      <div class="card">
+        <div class="row top-row">
+          <label class="field grow"><span>转成</span>
+            <select id="im-to">
+              <option value="jpg">JPG</option>
+              <option value="png">PNG</option>
+              <option value="bmp">BMP</option>
+              <option value="gif">GIF</option>
+              <option value="tif">TIF</option>
+              <option value="webp">WEBP</option>
+              <optgroup class="mg-only" label="装了 ImageMagick 才能用" disabled>
+                <option value="psd">PSD</option>
+                <option value="tga">TGA</option>
+                <option value="dds">DDS</option>
+                <option value="ico">ICO</option>
+                <option value="exr">EXR</option>
+                <option value="hdr">HDR</option>
+              </optgroup>
+            </select>
+          </label>
+          <label class="field grow"><span>最长边像素</span>
+            <input id="im-side" type="number" min="0" step="100" value="0" placeholder="0">
+          </label>
+          <label class="field grow"><span>质量 <b id="im-qv">88</b></span>
+            <input id="im-q" type="range" min="1" max="100" value="88">
+          </label>
+        </div>
+        <div class="row gap">
+          <button class="btn primary" data-run="img"><svg><use href="#i-play"/></svg>开始处理</button>
+          <span class="hint" id="im-est">转好的放在原文件夹旁边的「转为…」里，不动原图</span>
+        </div>
+      </div>
+      </div><!-- /im-conv -->
+
+    </section>
+
+    <!-- 文字识别（图片 / PDF 都认） -->
+    <section class="page" id="p-ocr">
+      <div class="subpage is-on" id="im-ocr">
+        <div class="card result">
+          <div class="card-head">
+            <b>要识别的东西 <span class="count" id="oc-count">0</span></b>
+            <div class="row gap">
+              <button class="btn ghost" id="oc-add"><svg><use href="#i-file"/></svg>添加文件</button>
+              <button class="btn ghost" id="oc-adddir"><svg><use href="#i-folder"/></svg>添加文件夹</button>
+              <button class="btn tiny" id="oc-clear">清空</button>
+            </div>
+          </div>
+          <p class="empty" id="oc-empty">图片（扫描件、截图、拍的照）和 PDF 都行，直接拖进来也可以。PDF 有文字层的直接抽字，扫描件按页认。原文件不动。</p>
+          <p class="hint" id="oc-engine" hidden></p>
+          <ul class="orderlist" id="oc-list"></ul>
+        </div>
+
+        <div class="card">
+          <div class="row top-row">
+            <label class="field grow"><span>结果存一份到哪（可留空）</span>
+              <div class="row">
+                <input id="oc-save" type="text" placeholder="留空就只在页面上看，不落地">
+                <button class="btn ghost" data-pick="folder" data-target="oc-save">选择</button>
+              </div>
+            </label>
+          </div>
+          <div class="row gap">
+            <button class="btn primary" data-run="ocr"><svg><use href="#i-play"/></svg>开始识别</button>
+            <span class="hint" id="oc-hint"></span>
+          </div>
+        </div>
+
+        <div class="card" id="oc-result-card" hidden>
+          <div class="card-head">
+            <b>识别出来的文字</b>
+            <div class="row gap">
+              <button class="btn tiny" id="oc-copy">复制</button>
+            </div>
+          </div>
+          <textarea id="oc-result" class="ocr-text" spellcheck="false" data-xw="1" placeholder="识别完字会出现在这里"></textarea>
+        </div>
+      </div>
+    </section>
+
+    <!-- 保险柜 -->
+    <section class="page" id="p-vault">
+      <div class="seg">
+        <button class="seg-btn is-on" data-vtab="lock">锁起来</button>
+        <button class="seg-btn" data-vtab="open">打开柜子</button>
+      </div>
+
+      <div class="card" id="v-lock">
+        <div class="field">
+          <span>要锁的文件或文件夹</span>
+          <div class="row">
+            <input id="v-paths" type="text" autocomplete="off" placeholder="一个文件夹，整棵目录一起锁">
+            <button class="btn ghost" data-pick="folder" data-target="v-paths">选文件夹</button>
+            <button class="btn ghost" data-pick="files" data-target="v-paths">选文件</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>存成哪个柜子</span>
+          <div class="row">
+            <input id="v-box" type="text" autocomplete="off" placeholder="留空就放在旁边，同名 .fvault">
+            <button class="btn ghost" data-pick="save" data-target="v-box">另存为</button>
+          </div>
+        </label>
+        <label class="field"><span>密码</span>
+          <input id="v-pw" type="text" class="pw" autocomplete="off" spellcheck="false" placeholder="输入密码，忘了就打不开">
+        </label>
+        <div class="recovery" id="v-rec" hidden>
+          <div class="rec-head">恢复码</div>
+          <div class="rec-code" id="v-rec-code"></div>
+          <div class="rec-tip">密码忘了就靠它开柜子。存到手机里或者写纸上，别和柜子放同一个地方。</div>
+        </div>
+        <label class="check danger-check"><input id="v-wipe" type="checkbox">
+          加密完把原件删掉</label>
+        <div class="row gap">
+          <button class="btn primary" data-run="vault"><svg><use href="#i-vault"/></svg>开始加密</button>
+          <span class="hint" id="v-hint"></span>
+        </div>
+      </div>
+
+      <div class="card" id="v-open" hidden>
+        <div class="field">
+          <span>柜子文件</span>
+          <div class="row">
+            <input id="vo-box" type="text" autocomplete="off" placeholder=".fvault 文件">
+            <button class="btn ghost" data-pick="file" data-target="vo-box">选择</button>
+          </div>
+        </div>
+        <div class="row top-row">
+          <label class="field grow"><span>密码</span><input id="vo-pw" type="text" class="pw" autocomplete="off" spellcheck="false" placeholder="密码"></label>
+          <label class="field grow"><span>恢复码</span>
+            <input id="vo-rec" type="text" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"></label>
+          <label class="field grow"><span>解到哪</span>
+            <div class="row">
+              <input id="vo-out" type="text" autocomplete="off" placeholder="可留空">
+              <button class="btn ghost" data-pick="folder" data-target="vo-out">选择</button>
+            </div>
+          </label>
+        </div>
+        <div class="row gap">
+          <button class="btn primary" data-run="vaultopen"><svg><use href="#i-play"/></svg>解锁解出</button>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- 格式转换：音乐 / 视频 -->
+    <section class="page" id="p-convert">
+      <div class="seg">
+        <button class="seg-btn is-on" data-ctab="audio">音乐 / 视频</button>
+        <button class="seg-btn" data-ctab="topdf">文档转 PDF</button>
+      </div>
+      <div class="subpage is-on" id="cv-audio">
+      <div class="card result">
+        <div class="card-head">
+          <b>要转的文件 <span class="count" id="cv-count">0</span></b>
+          <div class="row gap">
+            <span class="kindtag" id="cv-kind" hidden></span>
+            <button class="btn ghost" id="cv-add"><svg><use href="#i-file"/></svg>添加文件</button>
+            <button class="btn tiny" id="cv-clear">清空</button>
+          </div>
+        </div>
+        <div class="empty" id="cv-empty">
+          <svg><use href="#i-audio"/></svg>
+          <b>把歌或视频拖进来</b>
+          <span>音频换格式、视频压成 MP4、换个壳</span>
+        </div>
+        <ul class="orderlist" id="cv-list"></ul>
+      </div>
+
+      <div class="card">
+        <div class="row top-row">
+          <label class="field cv-to-field"><span>转成什么</span>
+            <div class="cv-to-row">
+              <select id="cv-to">
+                <optgroup label="视频">
+                  <option value="mp4">MP4</option>
+                  <option value="mkv">MKV 原画质</option>
+                  <option value="avi">AVI</option>
+                  <option value="mov">MOV</option>
+                  <option value="flv">FLV</option>
+                  <option value="wmv">WMV</option>
+                  <option value="ts">TS</option>
+                  <option value="gif">GIF 动图</option>
+                </optgroup>
+                <optgroup label="音频">
+                  <option value="m4a">M4A</option>
+                  <option value="mp3">MP3</option>
+                  <option value="flac">FLAC</option>
+                  <option value="wav">WAV</option>
+                  <option value="ogg">OGG</option>
+                  <option value="aiff">AIFF</option>
+                </optgroup>
+              </select>
+              <em class="hint" id="cv-note">最通用，手机车机都认</em>
+            </div>
+          </label>
+          <label class="field grow"><span>放到哪</span>
+            <div class="row">
+              <input id="cv-out" type="text" placeholder="默认放原文件旁边">
+              <button class="btn ghost" data-pick="folder" data-target="cv-out">选择</button>
+            </div>
+          </label>
+        </div>
+        <div class="row top-row" id="cv-qrow">
+          <label class="field grow"><span>画质 <b id="cv-qv">75</b></span>
+            <input id="cv-q" type="range" min="1" max="100" value="75">
+          </label>
+        </div>
+        <div class="row gap">
+          <button class="btn primary" id="cv-go">开始转</button>
+          <span class="hint" id="cv-est">转好的放在原文件旁边，不动原文件</span>
+        </div>
+              </div>
+      </div>
+      <div class="subpage" id="cv-pdf">
+      <div class="card">
+        <div class="row between">
+          <span class="cap">Word / Excel / PPT <b id="tp-count">0</b></span>
+          <div class="row gap">
+            <button class="btn ghost" id="tp-add">添加文件</button>
+            <button class="btn ghost" id="tp-clear">清空</button>
+          </div>
+        </div>
+        <p class="empty" id="tp-empty">把要转的文件或整个文件夹加进来。</p>
+        <ul class="orderlist" id="tp-list"></ul>
+        <div class="row gap">
+          <button class="btn primary" data-run="topdf"><svg><use href="#i-play"/></svg>开始转换</button>
+          <span class="hint">排版靠这台机器上的 WPS / Office / LibreOffice 来转 —— 本工具不自己解析 Office，一个都没装就转不了</span>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- 拆分 -->
+    <section class="page" id="p-split">
+      <div class="seg">
+        <button class="seg-btn is-on" data-stab="pdf">PDF</button>
+        <button class="seg-btn" data-stab="word">Word</button>
+        <button class="seg-btn" data-stab="excel">Excel</button>
+      </div>
+
+      <div class="subpage is-on" id="s-pdf">
+        <div class="card">
+          <div class="field">
+            <span>要拆的 PDF</span>
+            <div class="row">
+              <input id="sp-file" type="text" placeholder="一个 PDF">
+              <button class="btn ghost" data-pick="files" data-ext="pdf" data-target="sp-file">选择</button>
+            </div>
+          </div>
+          <div class="row top-row">
+            <label class="field grow"><span>只抽这些页</span>
+              <input id="sp-pages" type="text" placeholder="1-3,7,10-12">
+            </label>
+            <label class="field grow"><span>每 N 页一份</span>
+              <input id="sp-every" type="number" min="1" value="1">
+            </label>
+          </div>
+          <div class="hint-line">加密的 PDF 不用先填密码，开始拆的时候会自己弹出来问。</div>
+          <label class="field"><span>拆到哪个文件夹</span>
+            <div class="row">
+              <input id="sp-out" type="text" placeholder="可留空">
+              <button class="btn ghost" data-pick="folder" data-target="sp-out">选择</button>
+            </div>
+          </label>
+          <div class="row gap">
+            <button class="btn primary" data-run="split"><svg><use href="#i-play"/></svg>开始拆</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="subpage" id="s-word">
+        <div class="card">
+          <div class="field">
+            <span>要拆的 Word</span>
+            <div class="row">
+              <input id="ws-file" type="text" placeholder="一个 .docx">
+              <button class="btn ghost" data-pick="files" data-ext="docx" data-target="ws-file">选择</button>
+            </div>
+          </div>
+          <div class="row top-row">
+            <label class="field grow"><span>怎么拆</span>
+              <select id="ws-mode">
+                <option value="auto">智能识别：按标题、卷号、附件抬头、页码重编</option>
+                <option value="pages">按页码：在这几页之后断开</option>
+                <option value="marker">按标记：我自己留了一行字</option>
+              </select>
+            </label>
+            <label class="field grow" id="ws-pages-field" hidden><span>在这几页之后断（不填＝每页拆一份）</span>
+              <input id="ws-pages" type="text" placeholder="3,7,34；留空就每页一份">
+            </label>
+            <label class="field grow" id="ws-mark-field" hidden><span>标记那行字</span>
+              <input id="ws-marker" type="text" placeholder="拆分">
+            </label>
+          </div>
+          <div class="hint-line" id="ws-tip">智能识别会找：大号字标题、第一卷/第二章、附件1、页码重新从 1 开始、反复出现的同结构表格表头。</div>
+          <label class="field"><span>拆到哪个文件夹</span>
+            <div class="row">
+              <input id="ws-out" type="text" placeholder="留空就放原文件旁边的「xxx_拆分」">
+              <button class="btn ghost" data-pick="folder" data-target="ws-out">选择</button>
+            </div>
+          </label>
+          <div class="row gap">
+            <button class="btn primary" data-run="wordsplit"><svg><use href="#i-play"/></svg>开始拆</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="subpage" id="s-excel">
+        <div class="card">
+          <div class="field">
+            <span>要拆的表格</span>
+            <div class="row">
+              <input id="xs-file" type="text" placeholder="一个 .xlsx">
+              <button class="btn ghost" data-pick="files" data-ext="xlsx,xlsm" data-target="xs-file">选择</button>
+            </div>
+          </div>
+          <div class="row top-row">
+            <label class="field grow"><span>怎么拆</span>
+              <select id="xs-mode">
+                <option value="col">按某一列的值：一个值一份</option>
+                <option value="rows">按每 N 行一份</option>
+                <option value="sheet">按工作表：一张表一份</option>
+              </select>
+            </label>
+            <label class="field grow" id="xs-col-field"><span>按哪一列</span>
+              <input id="xs-col" type="text" value="A" placeholder="A">
+            </label>
+            <label class="field grow" id="xs-every-field" hidden><span>每多少行一份</span>
+              <input id="xs-every" type="number" min="1" value="50">
+            </label>
+            <label class="field grow" id="xs-header-field"><span>表头几行</span>
+              <input id="xs-header" type="number" min="0" value="1">
+            </label>
+          </div>
+          <div class="hint-line" id="xs-tip">按列拆最常用：部门台账、按月份流水，一个值出一个文件，表头每份都带着。</div>
+          <label class="field"><span>拆到哪个文件夹</span>
+            <div class="row">
+              <input id="xs-out" type="text" placeholder="留空就放原文件旁边的「xxx_拆分」">
+              <button class="btn ghost" data-pick="folder" data-target="xs-out">选择</button>
+            </div>
+          </label>
+          <div class="row gap">
+            <button class="btn primary" data-run="xlssplit"><svg><use href="#i-play"/></svg>开始拆</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 转 PDF -->
+
+
+    <!-- 表格互填 -->
+    <section class="page" id="p-fill">
+      <div class="card">
+        <div class="field">
+          <span>源文件</span>
+          <div class="row">
+            <div class="inp-wrap">
+              <input id="fl-file" type="text" placeholder=".docx 或 .xlsx">
+              <button class="x-clear" data-clear="fl-file" title="清空" hidden>×</button>
+            </div>
+            <button class="btn ghost" data-pick="files" data-ext="docx,xlsx,csv" data-target="fl-file">选择</button>
+          </div>
+        </div>
+        <div class="row top-row">
+          <label class="field grow"><span id="fl-into-label">填进哪个 Excel 模板</span>
+            <div class="row">
+              <div class="inp-wrap">
+                <input id="fl-into" type="text" placeholder="已有的 xlsx 模板">
+                <button class="x-clear" data-clear="fl-into" title="清空" hidden>×</button>
+              </div>
+              <button class="btn ghost" data-pick="files" data-ext="xlsx" data-target="fl-into">选择</button>
+            </div>
+          </label>
+        </div>
+        <div class="row top-row">
+          <label class="field grow"><span>表头对应</span>
+            <input id="fl-map" type="text" placeholder="号码=序号,联系人=责任人">
+          </label>
+          <label class="field grow"><span>输出到</span>
+            <input id="fl-out" type="text" placeholder="留空自动命名">
+          </label>
+        </div>
+        <p class="hint" id="fl-dir">源文件填 Word 就填进 Excel，填 Excel 就填进 Word 表格——方向看文件本身，不用选。</p>
+        <div class="row gap">
+          <button class="btn primary" data-run="fill"><svg><use href="#i-play"/></svg>开始转换</button>
+        </div>
+      </div>
+
+      <div class="card" id="fl-cmp" hidden>
+        <div class="card-head">
+          <div class="row gap" style="align-items:center">
+            <b>对照一下</b>
+            <span class="kindtag" id="fl-cmp-tip">点左边一列，再点右边一列</span>
+          </div>
+          <div class="row gap">
+            <button class="btn tiny" id="fl-cmp-copy" disabled>复制对应关系</button>
+            <button class="btn tiny" id="fl-cmp-reset" disabled>重来</button>
+          </div>
+        </div>
+        <div class="cmp-cols">
+          <div class="cmp-col">
+            <div class="cmp-title" id="fl-cmp-left-title">Word 字段</div>
+            <ul class="cmp-list" id="fl-cmp-word"></ul>
+          </div>
+          <div class="cmp-col">
+            <div class="cmp-title" id="fl-cmp-right-title">Excel 表头</div>
+            <ul class="cmp-list" id="fl-cmp-excel"></ul>
+          </div>
+        </div>
+        <ul class="cmp-pairs" id="fl-cmp-pairs" hidden></ul>
+        <p class="hint-line" id="fl-cmp-hint">点中的两列同色，配好的逐条列在下面；上面「表头对应」里你手写过的内容不会被覆盖。</p>
+      </div>
+    </section>
+
+    <!-- 文本编码 -->
+    <section class="page" id="p-text">
+      <div class="card">
+        <div class="row between">
+          <span class="cap">文本文件 <b id="tx-count">0</b></span>
+          <div class="row gap">
+            <button class="btn ghost" id="tx-add">添加文件</button>
+            <button class="btn ghost" id="tx-clear">清空</button>
+          </div>
+        </div>
+        <div class="empty" id="tx-empty">
+          <svg><use href="#i-text"/></svg>
+          <b>把文本文件拖进来，先告诉你它是啥编码</b>
+          <span class="tx-ext">txt · csv · tsv · log · md · json · xml · yml · ini · conf · srt · ass · vtt · html · sql · bat · cmd · ps1 · sh · py</span>
+        </div>
+        <ul class="orderlist" id="tx-list"></ul>
+        <div class="row between" id="tx-sum-row" hidden>
+          <span class="cap" id="tx-sum"></span>
+        </div>
+        <div class="row top-row">
+          <label class="field grow"><span>转成</span>
+            <select id="tx-to">
+              <optgroup label="推荐">
+                <option value="utf-8-sig">UTF-8 带 BOM（Excel 双击不乱码）</option>
+                <option value="utf-8">UTF-8 无 BOM（程序、网页）</option>
+              </optgroup>
+              <optgroup label="简体中文老格式">
+                <option value="gb18030">GB18030（GBK 的超集，字最全）</option>
+                <option value="gbk">GBK（老版 Windows 简体）</option>
+              </optgroup>
+              <optgroup label="其它">
+                <option value="big5">BIG5（港澳台繁体 · 简体字会丢）</option>
+                <option value="utf-16-le">UTF-16 LE</option>
+                <option value="utf-16-be">UTF-16 BE</option>
+                <option value="cp1252">Windows-1252（西欧）</option>
+                <option value="latin-1">Latin-1</option>
+                <option value="cp936">CP936</option>
+              </optgroup>
+            </select>
+          </label>
+          <label class="field grow"><span>换行</span>
+            <select id="tx-nl">
+              <option value="lf">LF（类 Unix）</option>
+              <option value="crlf">CRLF（Windows）</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint">拖进来就把编码报给你了，不用点。下面这个按钮才动文件：按你选的编码写回去，原件先备份成 .bak。</p>
+        <div class="row gap">
+          <button class="btn primary" data-run="text"><svg><use href="#i-play"/></svg>写回文件</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 本机状况 -->
+    <!-- 环境自检：只管这台机器能不能正常跑起来 -->
+    <section class="page" id="p-settings">
+      <div class="card">
+        <div class="card-head"><b>外观</b></div>
+        <div class="row top-row">
+          <label class="field grow"><span>模式</span>
+            <div class="seg slim" id="st-theme">
+              <button class="seg-btn is-on" data-theme="light">浅色</button>
+              <button class="seg-btn" data-theme="dark">暗色</button>
+            </div>
+          </label>
+          <label class="field grow"><span>主题颜色</span>
+            <div class="swatches" id="st-accent">
+              <button class="sw is-on" data-color="#12a594" data-dark="#0e8b7d" style="background:#12a594" title="青"></button>
+              <button class="sw" data-color="#2f6fdb" data-dark="#2459b0" style="background:#2f6fdb" title="蓝"></button>
+              <button class="sw" data-color="#7a5af8" data-dark="#6244d6" style="background:#7a5af8" title="紫"></button>
+              <button class="sw" data-color="#e0752f" data-dark="#bd5f22" style="background:#e0752f" title="橙"></button>
+              <button class="sw" data-color="#d9455f" data-dark="#b63850" style="background:#d9455f" title="红"></button>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><b>导出文件夹</b></div>
+        <div class="row">
+          <input id="st-out" type="text" placeholder="不填就默认放原文件旁边">
+          <button class="btn ghost" data-pick="folder" data-target="st-out">选择</button>
+        </div>
+        <div class="quick-places" id="st-places"></div>
+        <p class="hint-line">转换、拆分这些有输出框的，会先填这里，临时还能改。</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <b>本机已有的加速引擎</b>
+          <button class="btn tiny" id="st-plug-refresh">重新检测</button>
+        </div>
+        <div class="pluglist" id="st-plugins"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <b>运行环境</b>
+          <button class="btn primary" data-sys="envcheck"><svg><use href="#i-play"/></svg>开始自检</button>
+        </div>
+        <div class="empty" id="check-hold"><svg><use href="#i-info"/></svg>
+          <p>点「开始自检」，结果就列在这块里</p></div>
+        <div id="check-out" hidden><div id="check-text" class="kv"></div></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <b>硬件与系统</b>
+          <button class="btn primary" data-sys="sysinfo"><svg><use href="#i-play"/></svg>读取配置</button>
+        </div>
+        <div class="empty" id="sys-hold"><svg><use href="#i-info"/></svg>
+          <p>点「读取配置」，结果就列在这块里</p></div>
+        <div id="sys-out" hidden><div id="sys-text" class="kv"></div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><b>磁盘速度</b></div>
+        <div class="quick-places" id="ds-drives"></div>
+        <input id="sy-path" type="text" hidden>
+        <button id="ds-run" data-sys="diskspeed" hidden>磁盘测速</button>
+        <p class="hint-line">点上面哪块盘，就直接测哪块，结果出在下面。会写 256 MB 临时文件，测完立刻删；C 盘根目录不让写，会自动换到 C 盘上的用户目录，测的还是这块盘。</p>
+        <div class="empty" id="ds-hold"><svg><use href="#i-info"/></svg>
+          <p>点一块盘，顺序写、顺序读、随机读就列在这块里</p></div>
+        <div id="ds-out" hidden><div id="ds-text" class="kv"></div></div>
+      </div>
+    </section>
+
+    <!-- 本机状况：这台机器是什么配置 -->
+
+  </div>
+
+  <footer class="dock is-folded" id="dock">
+    <div class="dock-bar">
+      <span class="dot"></span>
+      <b>运行记录</b>
+      <span class="prog" id="prog" hidden><i></i></span>
+      <span class="dock-last" id="dock-last"></span>
+      <span class="grow"></span>
+      <button class="btn tiny" id="dock-clear">清空</button>
+      <button class="btn tiny icon" id="dock-toggle"><svg><use href="#i-chev"/></svg></button>
+    </div>
+    <div class="dock-body" id="log"></div>
+  </footer>
+</main>
+
+  <!-- 后台：右上角按钮拉出来的抽屉 -->
+  <div class="drawer-mask" id="drawer-mask"></div>
+  <aside class="drawer" id="drawer-console" aria-hidden="true">
+    <div class="drawer-head">
+      <b>后台运行</b>
+      <span class="kindtag" id="con-state">空闲</span>
+      <div class="row gap" style="margin-left:auto">
+        <button class="btn ghost" id="con-help">常用命令</button>
+        <button class="btn ghost" id="con-clear">清空</button>
+        <button class="iconbtn" id="con-close" title="关掉（Esc）"><svg><use href="#i-x"/></svg></button>
+      </div>
+    </div>
+    <div class="con-wrap">
+      <div class="con-out" id="con-out"></div>
+      <div class="con-input">
+        <span class="con-ps">&gt;</span>
+        <input id="con-cmd" type="text" spellcheck="false" autocomplete="off"
+               placeholder="敲命令，回车就跑（不知道敲啥，点右上「常用命令」）">
+      </div>
+    </div>
+    <p class="hint">这里看到的是真正在跑的那条命令和它的原话。界面只是外面这层皮。</p>
+  </aside>
+
+  <!-- 拖文件进窗口时铺满整窗的提示 -->
+  <div class="drop-veil" id="drop-veil">
+    <div class="drop-veil-in">
+      <svg><use href="#i-drop"/></svg>
+      <b>松手就行</b>
+      <span id="veil-hint">拖到哪个功能就用哪个，类型自己认</span>
+    </div>
+  </div>
+
+
+  <!-- 说明：点左下角版本号才出来 -->
+  <!-- 干完活的提示 -->
+  <div class="doc-mask" id="done-mask">
+    <div class="doc-box done-box">
+      <div class="doc-head">
+        <b id="done-title">搞定</b>
+        <button class="btn tiny icon" id="done-close"><svg><use href="#i-x"/></svg></button>
+      </div>
+      <div class="doc-body done-body">
+        <p id="done-msg" class="done-msg"></p>
+        <pre id="done-detail" class="mono done-detail" hidden></pre>
+      </div>
+      <div class="done-foot">
+        <button class="btn ghost" id="done-open" hidden><svg><use href="#i-folder"/></svg>打开所在位置</button>
+        <button class="btn primary" id="done-ok">知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 拖压缩包进来就自动弹：先看清里面有什么再决定解不解 -->
+  <div class="doc-mask" id="uz-pop">
+    <div class="doc-box uz-pop-box">
+      <div class="doc-head">
+        <b>包里有什么 <span class="count" id="uz-pop-count">0</span></b>
+        <button class="btn tiny icon" id="uz-pop-x"><svg><use href="#i-x"/></svg></button>
+      </div>
+      <div class="uz-pop-tools">
+        <input id="uz-q" type="text" placeholder="按名字筛，比如 照片 / .pdf">
+        <button class="btn tiny" id="uz-pop-all">全选</button>
+        <button class="btn tiny" id="uz-pop-none">全不选</button>
+      </div>
+      <div class="peek-list" id="uz-pop-list"></div>
+      <div class="done-foot">
+        <label class="check" style="margin:0"><input id="uz-flat" type="checkbox" checked> 平铺出来（不多套一层文件夹）</label>
+        <span style="flex:1"></span>
+        <button class="btn ghost" id="uz-pop-later">先不解</button>
+        <button class="btn primary" id="uz-pop-go">解出来</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="doc-mask" id="dir-mask">
+    <div class="doc-box dir-box">
+      <div class="doc-head">
+        <b id="dir-title">选一个文件夹</b>
+        <button class="iconbtn" id="dir-x"><svg><use href="#i-x"/></svg></button>
+      </div>
+      <div class="dir-body">
+        <div class="row gap">
+          <button class="btn ghost tiny" id="dir-up">上一级</button>
+          <input id="dir-path" type="text" placeholder="粘个路径，回车直接跳过去">
+        </div>
+        <div class="quick-places" id="dir-places"></div>
+        <input id="dir-find" type="text" placeholder="在列表里筛：敲几个字，文件夹和文件一起过滤">
+        <div class="dir-drives" id="dir-drives"></div>
+        <div class="dir-list" id="dir-list"></div>
+      </div>
+      <div class="done-foot">
+        <span class="hint" id="dir-note"></span>
+        <button class="btn ghost" id="dir-cancel">取消</button>
+        <button class="btn primary" id="dir-ok">就选这个</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="doc-mask" id="doc-mask">
+    <div class="doc-box">
+      <div class="doc-head">
+        <b>FileToolbox 说明</b>
+        <button class="iconbtn" id="doc-close"><svg><use href="#i-x"/></svg></button>
+      </div>
+      <div class="doc-body">
+        <p class="doc-by">作者：ZACRE</p>
+        <div class="doc-help">优化意见或寻求帮助：<a class="mail" href="mailto:izacre@163.com" data-mail="izacre@163.com">izacre@163.com</a></div>
+        <p>双击就用，关掉窗口就结束。</p>
+
+        <h3>1.2</h3>
+        <ul>
+          <li><b>新增：压缩软件能「重新检测」</b>。在外面装了 7-Zip、勾了 Bandizip 的文件关联，不用关掉重开：探测结果最多留两分钟就自己更新，等不及就点压缩页那行字右边的「重新检测」，当场重扫。</li>
+          <li><b>新增：按文件关联找软件</b>。装在 D 盘、改过目录、绿色版的压缩软件，顺着双击 .7z 用的那个程序反查路径，也能认出来。</li>
+          <li><b>新增：版本说明超过三条自动折叠</b>。一版一长串看着累，现在默认留三条，剩下点「展开」。</li>
+          <li><b>改：批量建文件夹的序号默认一位数</b>，写成 现场照片1、现场照片2，不再自动补成 01；整块界面按批量改名的规格重排，标签不再被压扁、底边对齐，自定义模板单独一行带 {name} {n} 标签。</li>
+          <li><b>改：解锁出来就是原来的名字</b>。以前解出来叫「鬼刀_已解锁」，还套了两层；现在柜子叫鬼刀.fvault，解出来就是鬼刀\，跟加密前一模一样。打开保险柜也不会动你自己放在那个文件夹里的东西。</li>
+          <li><b>修：装了 Bandizip 却打不了 7z</b>。以前只认界面程序、认到又给扔了，命令行参数也写错；现在能找到 bz.exe 并按它的语法打包。</li>
+          <li><b>修：文字识别把字认成别的字</b>。截图带透明通道会被压成黑块、字太小也会认飞；现在转成不预乘的位图，再放大两倍比一遍，取认得更准的那份，日志里还写明用的是哪种语言包。</li>
+          <li><b>改：关闭确认弹窗重绘</b>。去掉系统标题栏和灰按钮，改成白卡 + 程序图标 + 一个实心主按钮，右上角一个小叉等于取消。</li>
+        </ul>
+
+        <h3>1.1</h3>
+        <ul>
+          <li><b>新增：文件对比</b>。两份 Word / Excel / PDF 放一起，不预览，直接出一份差异报告：Word 报「第几行」、Excel 报「工作表!单元格」、PDF 报「第几页第几行」，每处写清原来是什么、现在是什么，左红右绿；长句只截出错的那一小段。报告落在左边文件旁边。</li>
+          <li><b>新增：关窗先问一句</b>。点叉不再是直接退出，可选「退出」或「缩小到右下角」；缩下去就藏进任务栏右下角的图标堆里，任务栏不留按钮，左键点图标回来，右键能退出。</li>
+          <li><b>改：文件夹扫描的清单带末尾序号</b>。每行后面直接写这类文件到几号为止（第 12 章 · 一类 18 个文件 · 末尾 18.jpg），缺号、重号这些再放到下面的文件清点里。</li>
+          <li><b>改：文本编码拖进来就报编码</b>，不用再点一下；按钮只剩一个「写回文件」，点了才真转。</li>
+          <li><b>改：表格互填不再勾正反向</b>，看源文件是 Word 还是 Excel 自己判断。</li>
+        </ul>
+
+        <h3>1.0</h3>
+        <p class="doc-by">相对上一版：加 3 个功能，修 6 个问题，改 4 处，去掉 1 个页面。</p>
+        <ul>
+          <li><b>新增：导出文件清单</b>。文件夹扫描页多了一个按钮，出一张 CSV：相对路径、大小、修改时间，可勾选附上 SHA-256 校验值。拿来交接留底——对方算一遍全对上，就说明一个字节都没被换过。超过 50MB 的文件不算校验值，免得整盘视频等太久。</li>
+          <li><b>新增：按名单改名</b>。不用记什么规则：上面「名字」框留空就用原名加序号，填了就用它加序号；把 Excel 拖进来、填两个格子（从 A2 到 A40，结束不填就读到这一列最后），它就按表里的名字改，两格不在同一列会直接描红。名字不一定是人名，身份证后 6 位、编号、金额都行，看到哪列取哪列，不猜。拖一个母文件夹进来改的是里面那层子文件夹，不往里钻。预览只列前面几个和最后一个，中间那些一样会改。</li>
+          <li><b>新增：图片转文字</b>。图片处理页多了一个页签，扫描件、截图、照片拖进去就能认成文字，结果直接显示、可复制，也能存一份 txt。用的是 Windows 10/11 系统自带的识别，不内嵌第三方引擎、不联网、不下载；Linux 和精简版 Windows 上没有这个组件，这一页就不显示——能看见就说明真能用。</li>
+          <li><b>修：批量改名拖进文件夹后预览是空的</b>。以前只数文件、不数子文件夹，文件夹里全是子文件夹就显示 0。现在子文件夹也列出来；里面真空着会直说。</li>
+          <li><b>修：换了文件夹，预览还挂着上次拖进来的文件</b>。现在一换文件夹，旧名单立刻作废。</li>
+          <li><b>修：改名报「系统找不到指定的路径」</b>。改掉那种先改成临时名再改第二遍的做法，一步改到位。</li>
+          <li><b>修：解锁失败也会把柜子文件删掉</b>。现在密码错、校验不过一律保留柜子；取完先数一遍真有几个文件，一个没取出来就不删，空柜子直接提示。</li>
+          <li><b>修：C 盘测速报权限不足</b>。盘根写不进去会自动换到同盘的用户目录再测；点盘符就直接出结果，不用再选盘、再点测速。</li>
+          <li><b>修：清空导出文件夹后还往老目录里存</b>。现在清空就真的不填了，各页的输出框跟着走。</li>
+          <li><b>改：插件列表推倒重写</b>。只列本工具真会调用的 7-Zip / Bandizip / WinRAR / ImageMagick，每项写明用在哪个功能、换来什么；装了 ImageMagick 就多认多存 PSD、TGA、DDS、ICO、EXR 等格式。装了没写上位置导致的漏认也修了。</li>
+          <li><b>改：建文件夹的序号能放中间</b>。新增「序号放哪」，可选「现场照片_01_终稿」「第01卷_现场照片」，也能自己写模板（{name} 名字、{n} 序号）。</li>
+          <li><b>改：磁盘测速和自检不再往运行记录里挂旧错误</b>。成功就绿字盖掉，收起也能看到最后一次结果。</li>
+          <li><b>去：删掉整页「PDF 工具」</b>。合并统一在「批量处理 → 合并文档」，拖一个或多个 PDF 都自动到那儿。</li>
+        </ul>
+
+        <h3>有哪些功能</h3>
+        <ul>
+          <li><b>批量处理</b>：合并文档、批量改名、批量建文件夹。</li>
+          <li><b>加密保险柜</b>：一堆文件锁成一个 .fvault，密码丢了用恢复码开。</li>
+          <li><b>压缩解压</b>：打包 zip（可加密）/ 7z / rar，解压各种压缩包，加密的会问密码。</li>
+          <li><b>格式转换 / 图片处理</b>：音乐换格式；图片转格式、缩尺寸、压体积；扫描件、截图、拍的照片认成文字（图片转文字）。</li>
+          <li><b>合并 / 拆分</b>：PDF 合并就在「批量处理 → 合并文档」里；拆 PDF 和 Office 在「拆分」。</li>
+          <li><b>表格互填 / 文本编码</b>：Word 与 Excel 按表头互填、编码检测与转换。</li>
+          <li><b>文件夹扫描</b>：看清一个文件夹到底被什么占着。</li>
+          <li><b>设置</b>：外观、导出位置、能借用的软件，自检和配置也在这里。</li>
+        </ul>
+
+        <h3>能接上的配件</h3>
+        <ul>
+          <li><b>7-Zip / Bandizip</b>：解压，打 7z。</li>
+          <li><b>WinRAR</b>：解压，打 rar。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+<script src="app.js"></script>
+</body>
+</html>

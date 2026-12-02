@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""音频转格式：直接调 libsndfile，不要 numpy，也不要 ffmpeg。
+
+libsndfile 1.2 自带 MP3 编码器（LAME），所以 wav / flac / mp3 / ogg / aiff
+之间能互相转，一个 2.3MB 的 dll 全包了。
+
+为什么不用 soundfile 那个包：它必须带 numpy（装完 40MB 起步），
+我们只用到"读一块、写一块"，ctypes 直接问库要数据就够。
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+
+# libsndfile 的常量（照抄 sf1.2 的头文件，别改）
+SFM_READ = 0x10
+SFM_WRITE = 0x20
+
+# 容器 + 子类型。MP3 必须带 MPEG_LAYER_III 子类型，不然库不认。
+FORMATS = {
+    "wav": 0x010000 | 0x0002,     # WAV + PCM 16
+    "flac": 0x170000 | 0x0002,    # FLAC + PCM 16
+    "ogg": 0x200000 | 0x0060,     # OGG + Vorbis
+    "mp3": 0x230000 | 0x0082,     # MPEG + Layer III
+    "aiff": 0x020000 | 0x0002,    # AIFF + PCM 16
+    "au": 0x030000 | 0x0002,      # AU + PCM 16
+}
+
+READ_EXTS = {"wav", "flac", "mp3", "ogg", "oga", "aiff", "aif", "aifc", "au", "w64", "caf", "voc"}
+TARGETS = ["mp3", "flac", "wav", "ogg", "aiff"]
+
+
+class SF_INFO(ctypes.Structure):
+    _fields_ = [
+        ("frames", ctypes.c_int64),
+        ("samplerate", ctypes.c_int),
+        ("channels", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("sections", ctypes.c_int),
+        ("seekable", ctypes.c_int),
+    ]
+
+
+_lib = None
+
+
+def dll_path():
+    """dll 就在 app 目录，或者上一级（打包后两种布局都认）。"""
+    names = ["libsndfile_x64.dll"]
+    roots = [_HERE, _HERE.parent]
+    for r in roots:
+        for n in names:
+            p = r / n
+            if p.is_file():
+                return p
+    return None
+
+
+def lib():
+    """懒加载；找不到就抛一句人话。"""
+    global _lib
+    if _lib is not None:
+        return _lib
+
+    if sys.platform == "win32":
+        p = dll_path()
+        if not p:
+            raise RuntimeError("缺少音频内核 libsndfile_x64.dll（重新解压程序就有）")
+        d = ctypes.WinDLL(str(p))
+    else:
+        # 非 Windows 只在开发机上跑测试，允许指定一份新的
+        cand = os.environ.get("SNDFILE_DLL") or "libsndfile.so.1"
+        d = ctypes.CDLL(cand)
+
+    d.sf_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(SF_INFO)]
+    d.sf_open.restype = ctypes.c_void_p
+    d.sf_readf_float.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_int64]
+    d.sf_readf_float.restype = ctypes.c_int64
+    d.sf_writef_float.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_int64]
+    d.sf_writef_float.restype = ctypes.c_int64
+    d.sf_close.argtypes = [ctypes.c_void_p]
+    d.sf_strerror.argtypes = [ctypes.c_void_p]
+    d.sf_strerror.restype = ctypes.c_char_p
+    if hasattr(d, "sf_wchar_open"):
+        d.sf_wchar_open.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.POINTER(SF_INFO)]
+        d.sf_wchar_open.restype = ctypes.c_void_p
+
+    _lib = d
+    return d
+
+
+def _open(d, path, mode, info):
+    """Windows 上走宽字符版本，否则中文路径直接开不了。"""
+    if sys.platform == "win32" and hasattr(d, "sf_wchar_open"):
+        return d.sf_wchar_open(str(path), mode, ctypes.byref(info))
+    return d.sf_open(str(path).encode("utf-8"), mode, ctypes.byref(info))
+
+
+def _why(d, f):
+    msg = d.sf_strerror(f)
+    return msg.decode("utf-8", "replace") if msg else "未知原因"
+
+
+def probe(path):
+    """读一下这个文件是什么货：时长、采样率、声道。"""
+    d = lib()
+    info = SF_INFO()
+    f = _open(d, path, SFM_READ, info)
+    if not f:
+        return None
+    d.sf_close(f)
+    return {
+        "seconds": round(info.frames / info.samplerate, 2) if info.samplerate else 0,
+        "rate": info.samplerate,
+        "channels": info.channels,
+        "frames": info.frames,
+    }
+
+
+def convert_one(src, dst, fmt, chunk=65536):
+    """把一个文件转成 fmt。返回 (帧数, 秒)。"""
+    fmt = fmt.lower().lstrip(".")
+    if fmt not in FORMATS:
+        raise ValueError(f"不支持转成 {fmt}")
+
+    d = lib()
+    info = SF_INFO()
+    f = _open(d, src, SFM_READ, info)
+    if not f:
+        raise RuntimeError(f"打不开 {Path(src).name}：{_why(d, None)}")
+
+    out = SF_INFO()
+    out.samplerate = info.samplerate
+    out.channels = info.channels
+    out.format = FORMATS[fmt]
+
+    g = _open(d, dst, SFM_WRITE, out)
+    if not g:
+        d.sf_close(f)
+        raise RuntimeError(f"建不了 {Path(dst).name}：{_why(d, None)}")
+
+    buf = (ctypes.c_float * (chunk * max(1, info.channels)))()
+    total = 0
+    try:
+        while True:
+            n = d.sf_readf_float(f, buf, chunk)
+            if n <= 0:
+                break
+            wrote = d.sf_writef_float(g, buf, n)
+            if wrote < n:
+                raise RuntimeError("写到一半卡住了（磁盘满了？）")
+            total += n
+    finally:
+        d.sf_close(f)
+        d.sf_close(g)
+
+    secs = total / info.samplerate if info.samplerate else 0
+    return total, secs
+
+
+def convert_many(files, to, out_dir=None):
+    """批量转。out_dir 为空时放在各自原目录。"""
+    to = to.lower().lstrip(".")
+    done, failed = [], []
+    for src in files:
+        p = Path(src)
+        if not p.is_file():
+            failed.append((p.name, "文件不存在"))
+            continue
+        if p.suffix.lower().lstrip(".") not in READ_EXTS:
+            failed.append((p.name, "不是音频"))
+            continue
+        base = Path(out_dir) if out_dir else p.parent
+        base.mkdir(parents=True, exist_ok=True)
+        dst = base / (p.stem + "." + to)
+        n = 1
+        while dst.exists() and dst.resolve() != p.resolve():
+            dst = base / f"{p.stem}_{n}.{to}"
+            n += 1
+        try:
+            frames, secs = convert_one(p, dst, to)
+            old = p.stat().st_size
+            new = dst.stat().st_size
+            done.append({
+                "src": str(p), "dst": str(dst),
+                "old": old, "new": new,
+                "seconds": round(secs, 2),
+                "ratio": round(new / old, 3) if old else 0,
+            })
+        except Exception as e:
+            failed.append((p.name, str(e)))
+    return done, failed
+
+
+# ---------------------------------------------------------------------------
+# 这台机器上的 libsndfile 到底能写出哪些格式？
+# 有的发行版构建没把 LAME / Vorbis 编进去，mp3 能读不能写，
+# 点了才报 "Format not recognised." —— 干脆开局探一遍，写不了的不摆出来。
+# ---------------------------------------------------------------------------
+_WRITABLE = None
+
+
+def writable_targets() -> list[str]:
+    global _WRITABLE
+    if _WRITABLE is not None:
+        return _WRITABLE
+    got = []
+    try:
+        d = lib()
+    except Exception:
+        _WRITABLE = []
+        return _WRITABLE
+    for fmt in TARGETS:
+        code = FORMATS.get(fmt)
+        if not code:
+            continue
+        import tempfile
+        info = SF_INFO(0, 44100, 1, code, 0, 0)
+        tmp = tempfile.mktemp(suffix="." + fmt)
+        h = d.sf_open(tmp.encode("utf-8"), SFM_WRITE, ctypes.byref(info))
+        if h:
+            got.append(fmt)
+            d.sf_close(h)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    _WRITABLE = got
+    return got
