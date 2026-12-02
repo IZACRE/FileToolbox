@@ -1,0 +1,43 @@
+FileToolbox → GitHub 上传说明
+================================
+
+这个文件夹已经是一个完整的 git 仓库（.git 在里面，main 分支有一次提交，
+remote 已指向 https://github.com/GITZACRE/FileToolbox.git）。
+你不用再 init、add、commit，只差最后一次 push。
+
+一、装 Git（只用一次）
+  https://git-scm.com/download/win  一直下一步即可。
+
+二、推上去
+  1. 把整个 FileToolbox-1.2 文件夹解压到例如 D:\FileToolbox-1.2
+  2. 在文件夹空白处右键 →「Open Git Bash here」（或 Git Bash 里 cd 进去）
+  3. 粘贴执行：
+
+       git push -u origin main
+
+  4. 弹出的窗口里输入：
+       用户名 → GITZACRE
+       密码   → 不是登录密码，是 Personal Access Token（见下）
+
+三、Personal Access Token 怎么拿（GitHub 已经不给用密码推了）
+  网页右上头像 → Settings → 最下面 Developer settings
+  → Personal access tokens → Tokens (classic) → Generate new token (classic)
+  → Note 随便写 FileToolbox，Expiration 选 90 days，勾上 repo 这一项
+  → Generate token → 复制那串 ghp_ 开头的字符（只显示一次）
+  推送时粘到密码框里。
+
+四、如果不想敲命令
+  装 GitHub Desktop（desktop.github.com，免费）→ File → Add local repository
+  → 选 FileToolbox-1.2 → 右上 Publish / Push origin。一样的效果。
+
+五、推完之后
+  仓库里已经有 README（英文首页）、README.zh-CN.md、LICENSE、.gitignore。
+  成品 exe 和 .run 没有放进去（约 27MB，git 仓库不适合放大二进制）。
+  走 Releases：仓库右侧 Releases → Draft a new release → Tag 填 v1.2
+  → 把 发布/FileToolbox.exe 和 发布/FileToolbox-1.2-linux-x86_64.run 拖进附件框
+  → Publish release。
+
+六、注意
+  · 单文件超过 50MB 会警告、100MB 直接拒绝，所以成品走 Release。
+  · exe 没代码签名，别人第一次运行会看到 SmartScreen 提示，README 里已写明。
+  · 以后改版本：只改 filetool.py 里的 VERSION，然后重打、重发 Release。
