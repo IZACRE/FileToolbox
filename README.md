@@ -15,13 +15,13 @@ Grab the build for your system from the [Releases](../../releases) page.
 | File | Platform | How to run |
 |---|---|---|
 | `FileToolbox.exe` | Windows 10 / 11 (x64) | Double-click. A window opens, drag files straight into it. |
-| `FileToolbox-1.4-linux-x86_64.run` | Linux x86_64 | `chmod +x` then run it. It unpacks to `~/.cache/FileToolbox/1.4`. |
+| `FileToolbox-1.2.1-linux-x86_64.run` | Linux x86_64 | `chmod +x` then run it. It unpacks to `~/.cache/FileToolbox/1.2.1`. |
 
 Nothing is written outside your user profile, and nothing is registered system-wide. Delete the file and every trace is gone.
 
 ## What it does
 
-- **Bilingual UI (v1.3+)** — the interface speaks English or Chinese, one button in the top right. Reports and generated file names follow the same switch.
+- **Bilingual UI (v1.2.1+)** — the interface speaks English or Chinese, one button in the top right. Reports and generated file names follow the same switch.
 - **Batch rename** — rules made of `{name} {n} {ext} {date} {parent}`, with a live preview before anything is touched. Also renames from a name list in Excel.
 - **Batch create folders** — one name per line, or from an Excel column, or with `{1-12}` style ranges.
 - **Archive / extract** — zip built in; 7z via 7-Zip or Bandizip's `bz.exe`; rar extraction only (creation is WinRAR-only, everywhere).
