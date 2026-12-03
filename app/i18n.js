@@ -373,36 +373,57 @@
 
   function norm(s) { return (s || '').trim(); }
 
+  function inBtn(n) {
+    var p = n && n.parentNode;
+    while (p && p !== document.body) {
+      if (p.id === 'lang-btn') return true;
+      p = p.parentNode;
+    }
+    return false;
+  }
+
+  function lookup(base) {
+    var k = norm(base);
+    if (!k) return '';
+    return D[k] || byRule(k) || byRule(k.replace(/[。.]$/, '')) || '';
+  }
+
   function applyText(node, to) {
+    if (inBtn(node)) return;
     var raw = node.nodeValue;
-    if (!raw) return;
-    var key = norm(raw);
-    if (!key) return;
-    if (!savedText.has(node)) savedText.set(node, raw);
-    var zh = savedText.get(node);
+    if (!raw || !norm(raw)) return;
     if (to === 'zh') {
-      if (node.nodeValue !== zh) node.nodeValue = zh;
+      var zh = savedText.get(node);
+      if (typeof zh === 'string' && node.nodeValue !== zh) node.nodeValue = zh;
+      savedText.delete(node);
       return;
     }
-    var en = D[norm(zh)] || byRule(norm(zh)) || byRule(norm(zh).replace(/[。.]$/, ''));
-    if (en && node.nodeValue !== zh.replace(norm(zh), en)) node.nodeValue = zh.replace(norm(zh), en);
+    var base = savedText.has(node) ? savedText.get(node) : raw;
+    var en = lookup(base);
+    if (!en) return;                       // 没有译文：原样留着，别把它当成"原文"记下来
+    savedText.set(node, base);
+    var out = base.replace(norm(base), function () { return en; });
+    if (node.nodeValue !== out) node.nodeValue = out;
   }
 
   function applyAttrs(el, to) {
+    if (inBtn(el)) return;
     var rec = savedAttr.get(el);
     for (var i = 0; i < ATTRS.length; i++) {
       var a = ATTRS[i];
       var v = el.getAttribute && el.getAttribute(a);
       if (!v) continue;
       if (!rec) { rec = {}; savedAttr.set(el, rec); }
-      if (!(a in rec)) rec[a] = v;
-      var zh = rec[a];
       if (to === 'zh') {
-        if (v !== zh) el.setAttribute(a, zh);
-      } else {
-        var en = D[norm(zh)] || byRule(norm(zh)) || byRule(norm(zh).replace(/[。.]$/, ''));
-        if (en) el.setAttribute(a, zh.replace(norm(zh), en));
+        if (a in rec && v !== rec[a]) el.setAttribute(a, rec[a]);
+        continue;
       }
+      var base = a in rec ? rec[a] : v;
+      var en = lookup(base);
+      if (!en) continue;
+      rec[a] = base;
+      var out = base.replace(norm(base), function () { return en; });
+      if (v !== out) el.setAttribute(a, out);
     }
   }
 
@@ -414,6 +435,7 @@
         if (!p) return NodeFilter.FILTER_REJECT;
         var tag = p.nodeName;
         if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TITLE') return NodeFilter.FILTER_REJECT;
+        if (inBtn(n)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
     });
@@ -424,15 +446,23 @@
     for (var j = 0; j < els.length; j++) applyAttrs(els[j], to);
   }
 
+  function paintBtn() {
+    var b = document.getElementById('lang-btn');
+    if (!b) return;
+    b.setAttribute('data-cur', cur);
+    b.title = cur === 'en' ? 'Switch to Chinese / 切到中文' : 'Switch to English / 切到英文';
+  }
+
   function apply(to) {
+    if (to !== 'en') to = 'zh';
     cur = to;
-    walk(document.body, to);
     document.documentElement.setAttribute('lang', to === 'en' ? 'en' : 'zh-CN');
     document.body.classList.toggle('lang-en', to === 'en');
-    var btn = document.getElementById('lang-btn');
-    if (btn) {
-      btn.textContent = to === 'en' ? '中' : 'EN';
-      btn.title = to === 'en' ? '切换到中文' : 'Switch to English';
+    paintBtn();
+    // 跑两遍：第一遍可能因为中途节点变动留下漏网的，第二遍补齐。
+    // 单次失败也不至于让界面卡在"按钮变了、字没变"的状态。
+    for (var pass = 0; pass < 2; pass++) {
+      try { walk(document.body, to); } catch (e) { if (window.console) console.warn('i18n', e); }
     }
     try { localStorage.setItem('ft_lang', to); } catch (e) {}
     try {
@@ -443,11 +473,18 @@
   function makeBtn() {
     var host = document.querySelector('.top-right');
     if (!host) return;
+    var old = document.getElementById('lang-btn');
+    if (old) old.parentNode.removeChild(old);
     var b = document.createElement('button');
     b.id = 'lang-btn';
     b.className = 'iconbtn lang-btn';
     b.type = 'button';
-    b.addEventListener('click', function () { apply(cur === 'en' ? 'zh' : 'en'); });
+    b.innerHTML = '<span class="lb">中</span><span class="lb-bar">|</span><span class="lb">EN</span>';
+    b.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      apply(cur === 'en' ? 'zh' : 'en');
+    });
     host.insertBefore(b, host.firstChild);
   }
 
@@ -472,6 +509,10 @@
     });
     try { mo.observe(document.body, { childList: true, subtree: true }); } catch (e) {}
     setTimeout(function () { apply(cur); }, 600);
+    // app.js 偶尔会整块重绘右上角，按钮没了就补回来
+    setInterval(function () {
+      if (!document.getElementById('lang-btn')) { makeBtn(); paintBtn(); }
+    }, 1500);
     window.FTLang = { get: function () { return cur; }, set: apply };
   }
 

@@ -2206,7 +2206,11 @@ ul.preview.open { overflow-y: auto; padding-right: 4px; }
 .fold-more:hover { color: var(--accent); }
 
 /* 语言切换 */
-.lang-btn { min-width: 34px; font-size: 12px; letter-spacing: .3px; }
+.lang-btn { min-width: 58px; font-size: 12px; letter-spacing: .3px; gap: 3px; }
+.lang-btn .lb { opacity: .38; transition: opacity .12s; }
+.lang-btn .lb-bar { opacity: .22; font-size: 11px; }
+.lang-btn[data-cur="zh"] .lb:nth-child(1),
+.lang-btn[data-cur="en"] .lb:nth-child(3) { opacity: 1; font-weight: 700; }
 /* 英文普遍更长：给按钮和导航留一点余量，避免被挤压 */
 body.lang-en .nav-item { letter-spacing: 0; }
 body.lang-en .seg-btn { padding-left: 12px; padding-right: 12px; }
