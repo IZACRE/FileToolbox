@@ -205,7 +205,7 @@
 "点一块盘，顺序写、顺序读、随机读就列在这块里": "Pick a drive; sequential write, sequential read and random read appear here",
 "运行记录": "Activity log",
 "后台运行": "Console",
-"空闲": "Idle",
+"空闲": "Idle", "正在跑": "Running",
 "常用命令": "Common commands",
 "这里看到的是真正在跑的那条命令和它的原话。界面只是外面这层皮。": "You are seeing the real command being run and its raw output. The UI is just the skin.",
 "松手就行": "Just drop it",
@@ -501,19 +501,33 @@
     makeBtn();
     apply(initial());
     // app.js 会不断重绘列表和日志，新加进来的节点自动跟着翻
-    var timer = 0;
+    var queued = false;
     var mo = new MutationObserver(function () {
-      if (cur !== 'en') return;
-      clearTimeout(timer);
-      timer = setTimeout(function () { walk(document.body, 'en'); }, 120);
+      if (cur !== 'en' || queued) return;
+      queued = true;
+      // 下一帧就补翻，别留 120ms 的中文窗口，不然界面会来回闪
+      requestAnimationFrame(function () {
+        queued = false;
+        if (cur !== 'en') return;
+        try { walk(document.body, 'en'); } catch (e) {}
+      });
     });
-    try { mo.observe(document.body, { childList: true, subtree: true }); } catch (e) {}
+    try {
+      mo.observe(document.body, { childList: true, subtree: true, characterData: true });
+    } catch (e) {}
     setTimeout(function () { apply(cur); }, 600);
     // app.js 偶尔会整块重绘右上角，按钮没了就补回来
     setInterval(function () {
       if (!document.getElementById('lang-btn')) { makeBtn(); paintBtn(); }
     }, 1500);
-    window.FTLang = { get: function () { return cur; }, set: apply };
+    window.FTLang = {
+      get: function () { return cur; },
+      set: apply,
+      T: function (zh) {
+        if (cur !== 'en' || typeof zh !== 'string') return zh;
+        return D[norm(zh)] || byRule(norm(zh)) || zh;
+      }
+    };
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

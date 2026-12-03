@@ -3359,7 +3359,10 @@
   function setConState(running) {
     const el = $('#con-state');
     if (!el) return;
-    el.textContent = running ? '正在跑' : '空闲';
+    // 这行每 600ms 刷一次，交给语言包直接出词，别让翻译层在后面追着改，
+    // 否则英文界面会一直"空闲 / Idle"来回闪。
+    const t = (s) => (window.FTLang && FTLang.T ? FTLang.T(s) : s);
+    el.textContent = running ? t('正在跑') : t('空闲');
     el.className = 'kindtag' + (running ? ' ok' : '');
   }
 
