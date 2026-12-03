@@ -21,3 +21,6 @@ __pycache__/
 url.txt
 drop.txt
 boot.log
+
+# 构建时生成的英文界面
+app/en/

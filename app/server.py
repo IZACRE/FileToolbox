@@ -1900,7 +1900,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/":
             path = "/index.html"
-        target = (HERE / path.lstrip("/")).resolve()
+        rel = path.lstrip("/")
+        lg = str(self.headers.get("X-Lang") or q.get("lang") or "zh").lower()
+        if lg.startswith("en") and rel in ("index.html", "app.js", "langbtn.js"):
+            pre = HERE / "en" / rel
+            if pre.is_file():
+                self._send(200, pre.read_bytes(),
+                           _MIME.get(pre.suffix.lower(), "application/octet-stream"))
+                return
+        target = (HERE / rel).resolve()
         if not str(target).startswith(str(HERE)) or not target.is_file():
             self._send(404, b"not found", "text/plain; charset=utf-8")
             return

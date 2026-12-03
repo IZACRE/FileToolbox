@@ -2,6 +2,8 @@
    只换看得见的字，不动任何逻辑。未收录的条目原样保留中文。 */
 (function () {
   var D = {
+"屏幕": "Screen", "视口": "Viewport", "缩放比": "Zoom",
+"改名": "Rename", "建文件夹": "New folders", "视口": "Viewport", "缩放比": "Zoom", "音视频": "Audio / video", "文档转": "Document to", "表1": "Sheet1", "目录扫描报告": "Directory scan report", "扫描": "Scan",
 "最近用过": "Recent",
 "全部功能": "All tools",
 "批量处理": "Batch",

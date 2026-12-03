@@ -86,6 +86,15 @@ def find_zig():
     raise SystemExit("找不到 zig，没法编 exe")
 
 
+def make_en():
+    """生成 app/en（静态英文页），必须在塞进 payload 之前跑。"""
+    import subprocess as sp
+    r = sp.run([sys.executable, str(BUILD / "make_en.py")], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("生成英文界面失败：\n" + (r.stderr or r.stdout))
+    print(r.stdout.rstrip())
+
+
 def stage_files():
     """组装运行目录：runtime / pylibs / filetool.py / app/"""
     if STAGE.exists():
@@ -113,8 +122,13 @@ def stage_files():
 
     app_dst = STAGE / "app"
     app_dst.mkdir()
-    for name in ("server.py", "index.html", "style.css", "app.js", "i18n.js", "audio.py", "video.py", "icon.png"):
+    for name in ("server.py", "index.html", "style.css", "app.js", "i18n.js",
+                 "langbtn.js", "audio.py", "video.py", "icon.png"):
         shutil.copy2(ROOT / "app" / name, app_dst / name)
+    # 英文界面是打包时生成好的静态页，不是运行时翻的
+    en_src = ROOT / "app" / "en"
+    if en_src.is_dir():
+        shutil.copytree(en_src, app_dst / "en", dirs_exist_ok=True)
 
     # PDF 引擎：pypdf（纯 Python，200KB 级），带上才有合并/挑页/抠图
     import importlib.util as _iu
@@ -241,6 +255,7 @@ def main():
     ver = sync_version()
     print(f"构建界面版  v{ver}")
     find_zig()
+    make_en()
     stage_files()
     payload, size = make_payload()
     exe = build_launcher()
