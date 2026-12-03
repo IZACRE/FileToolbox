@@ -113,7 +113,7 @@ def stage_files():
 
     app_dst = STAGE / "app"
     app_dst.mkdir()
-    for name in ("server.py", "index.html", "style.css", "app.js", "audio.py", "video.py", "icon.png"):
+    for name in ("server.py", "index.html", "style.css", "app.js", "i18n.js", "audio.py", "video.py", "icon.png"):
         shutil.copy2(ROOT / "app" / name, app_dst / name)
 
     # PDF 引擎：pypdf（纯 Python，200KB 级），带上才有合并/挑页/抠图

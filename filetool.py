@@ -58,7 +58,7 @@ import zlib
 from pathlib import Path
 from pathlib import PurePosixPath
 
-VERSION = "1.2"
+VERSION = "1.4"
 IS_WIN = os.name == "nt"
 
 # =============================================================================
@@ -455,9 +455,136 @@ def _write_xlsx_minimal(path: Path, sheets: list) -> None:
             z.writestr(name, data)
 
 
+# ===== 报告输出语言：只翻导出的 xlsx / docx / csv 里的字，文件名与路径一律不动 =====
+OUT_LANG = "zh"
+
+_OUT_EN = {
+    # 报告骨架
+    "目录扫描报告": "Directory scan report", "文件夹清单": "Folder list",
+    "文件清点": "File counts", "空文件夹": "Empty folders",
+    "读不到的目录": "Unreadable folders", "根目录": "Root",
+    "一、文件夹清单": "1. Folder list", "二、文件清点": "2. File counts",
+    "三、空文件夹": "3. Empty folders", "四、读不到的目录": "4. Unreadable folders",
+    "按类别分行，只写有问题的：缺号、重号、不是从 1 开始。末尾序号看上面的文件夹清单。":
+        "One line per type, only problems shown: gaps, duplicates, not starting at 1. "
+        "Last number is shown in the folder list above.",
+    "这些文件夹（含其子文件夹）里一个文件都没有。":
+        "These folders (and everything inside them) hold no files.",
+    "可能被占用或没权限，内容没扫到。": "Locked or no permission - contents were not scanned.",
+    "扫描时间": "Scanned", "文件": "Files", "子文件夹": "Subfolders",
+    "扫描耗时": "Elapsed", "已忽略": "Ignored",
+    # 表头
+    "位置": "Location", "情形": "Change", "左边（原稿）": "Left (original)",
+    "右边（改后）": "Right (updated)", "单元格": "Cell", "在哪张表": "Sheet",
+    "序号": "#", "相对路径": "Path", "字节": "Bytes", "大小": "Size",
+    "修改时间": "Modified", "文件名": "File name", "原文件名": "Old name",
+    "新文件名": "New name", "状态": "Status", "原因": "Reason", "路径": "Path",
+    "类型": "Type", "名称": "Name", "内容": "Content", "说明": "Note",
+    "结果": "Result", "数量": "Count", "合计": "Total", "页数": "Pages",
+    "工作表": "Sheet", "行号": "Row", "页码": "Page", "时间": "Time",
+    "来源": "Source", "目标": "Target", "建议": "Suggestion", "备注": "Remark",
+    # 状态值
+    "改了": "Changed", "只有左边": "Left only", "右边新加": "Right only",
+    "成功": "OK", "完成": "Done", "已完成": "Done", "失败": "Failed",
+    "跳过": "Skipped", "已跳过": "Skipped", "新增": "Added", "删除": "Removed",
+    "修改": "Modified", "一致": "Same", "不一致": "Different",
+    "重复": "Duplicate", "正常": "OK", "异常": "Abnormal", "警告": "Warning",
+    "错误": "Error", "不支持": "Unsupported", "已加密": "Encrypted",
+    "可删除": "Removable", "未变化": "Unchanged", "空文件": "Empty file",
+    "已解锁": "Unlocked", "已加密": "Encrypted", "已生成": "Created",
+    "提示": "Note", "完成": "Done", "警告": "Warning", "正在扫描": "Scanning",
+    "报告已生成": "Report created", "清单已导出": "List exported",
+    "已合并": "Merged", "已拆分": "Split", "对比完成": "Comparison done",
+    "空文件夹数": "Empty folders",
+    # 分类
+    "图片": "Images", "文档": "Documents", "表格": "Sheets", "压缩包": "Archives",
+    "音视频": "Media", "其他": "Others",
+}
+
+_OUT_RULES = [
+    (r"缺号 ([\d–\-]+)（共缺 (\d+) 个）", r"missing \1 (\2 missing)"),
+    (r"重号 ([^；]+)", r"duplicates \1"),
+    (re.compile(r"^(图片|文档|表格|PPT|压缩包|音视频|其他)\s+"),
+     lambda m: _OUT_EN.get(m.group(1), m.group(1)) + "  "),
+    (r"子文件夹共 (\d+) 个：含文件 (\d+) 个，不含文件 (\d+) 个。",
+     r"\1 subfolders: \2 with files, \3 without."),
+    (r"根目录下没有子文件夹。", "No subfolders in the root."),
+    (r"检查通过：序号连续，没有重号，没有空文件夹。",
+     "All good: numbering is continuous, no duplicates, no empty folders."),
+    (r"^需要处理：", "Needs attention: "),
+    (r"缺号 (\d+) 处", r"\1 numbering gap(s)"),
+    (r"重号 (\d+) 处", r"\1 duplicate number(s)"),
+    (r"空文件夹 (\d+) 个", r"\1 empty folder(s)"),
+    (r"（本层无文件，下级共 (\d+) 个）", r"(none here, \1 in subfolders)"),
+    (r"（无文件）", "(no files)"), (r"（根目录）", "(root)"),
+    (r"（从 (\d+) 开始）", r"(starts at \1)"),
+    (r"共缺 (\d+) 个", r"\1 missing"),
+    (r"(\d+) 类 · (\d+) 个文件", r"\1 types · \2 files"),
+    (r"^第 (\d+) 行$", r"Line \1"), (r"^第 (\d+) 页$", r"Page \1"),
+    (r"^第 (\d+) 段$", r"Paragraph \1"), (r"^第 (\d+) 卷$", r"Part \1"),
+    (r"^左边 (\d+) 段，右边 (\d+) 段$", r"Left \1 paragraphs, right \2"),
+    (r"^左边 (\d+) 个有字的格子，右边 (\d+) 个；(\d+) 张工作表$",
+     r"\1 filled cells left, \2 right; \3 sheet(s)"),
+    (r"^正在扫描：", "Scanning: "),
+    (r"^扫描报告\s+", "Scan report  "),
+    (r"^文件\s+(\d+)", r"Files \1"),
+    (r"(\d+) 个，共 (.+?) ｜ 子文件夹 (\d+) 个 ｜ 耗时 ([\d.]+) 秒",
+     r"\1 files, \2 total | \3 subfolders | \4 s"),
+    (r"(\d+) 类 · (\d+) 个文件", r"\1 types · \2 files"),
+    (r"^(\S+)\s+(\d+) 张$", r"\1  \2"),
+    (r"(\d+) 张；", r"\1; "),
+    (r"(\d+) 张", r"\1"),
+    (r"(\d+) 个，共 ", r"\1 files, total "),
+    (r"(\d+) 个（其中空 (\d+) 个）", r"\1 (\2 empty)"),
+    (r"([\d.]+) 秒", r"\1 s"),
+    (r"(\d+) 个文件", r"\1 files"),
+    (r"^(\S+)\s+(\d+) 张$", r"\1  \2"),
+    (r"^(\S+)\s+(\d+) 件$", r"\1  \2"),
+]
+_OUT_RULES = [(re.compile(p), r) for p, r in _OUT_RULES]
+_OUT_LABEL = re.compile(r"^([^\s：:]{2,8})[ \t]*[：:](.*)$", re.S)
+
+
+def _loc(s):
+    """按当前 OUT_LANG 翻一句导出文本；认得就翻，认不得原样返回。"""
+    if OUT_LANG == "zh" or not isinstance(s, str) or not s.strip():
+        return s
+    core = s.strip()
+    pad_l, pad_r = s[:len(s) - len(s.lstrip())], s[len(s.rstrip()):]
+    v = _OUT_EN.get(core)
+    if v is not None:
+        return pad_l + v + pad_r
+    if core.startswith("[") and "]" in core:
+        i = core.index("]")
+        return pad_l + "[" + _loc(core[1:i]) + "]" + _loc(core[i + 1:]) + pad_r
+    hit = core
+    for pat, rep in _OUT_RULES:
+        new = pat.sub(rep, hit)
+        if new != hit:
+            hit = new
+    m = _OUT_LABEL.match(hit)
+    if m and m.group(1) in _OUT_EN:
+        return pad_l + _OUT_EN[m.group(1)] + ": " + m.group(2).strip() + pad_r
+    return pad_l + hit + pad_r
+
+
+def _on(zh: str, en: str) -> str:
+    """输出文件/文件夹名：英文模式下给英文名。"""
+    return en if OUT_LANG == "en" else zh
+
+
+def _loc_rows(rows):
+    return [[_loc(c) if isinstance(c, str) else c for c in r] for r in rows]
+
+
+def _loc_sheets(sheets):
+    return [(_loc(str(n)), _loc_rows(rows)) for n, rows in sheets]
+
+
 def write_xlsx(path: Path, sheets: list) -> str:
     """优先 openpyxl（带样式），没有就用内置极简写入器。返回所用后端。"""
     path = Path(path)
+    sheets = _loc_sheets(sheets)
     try:
         from openpyxl import Workbook  # type: ignore
         from openpyxl.styles import Alignment, Font, PatternFill
@@ -1026,6 +1153,7 @@ def write_scan_docx(path: Path, lines: list[str]) -> None:
         return f"<w:p>{ppr}<w:r>{rpr}<w:t xml:space=\"preserve\">{_xml_esc(text)}</w:t></w:r></w:p>"
 
     body: list[str] = []
+    lines = [_loc(x) for x in lines]
     for i, raw in enumerate(lines):
         line = raw.rstrip()
         if not line.strip():
@@ -1069,8 +1197,8 @@ def write_scan_docx(path: Path, lines: list[str]) -> None:
 def _clean_old_reports(out_dir: Path, root_name: str, keep: int = 3) -> None:
     """同一个目录反复扫，报告会越堆越多，只留最近几份。"""
     try:
-        old = sorted([*out_dir.glob(f"扫描报告_{root_name}_*.docx"),
-                      *out_dir.glob(f"扫描报告_{root_name}_*.txt")],
+        old = sorted([*out_dir.glob(f"{_on('扫描报告', 'Scan report')}_{root_name}_*.docx"),
+                      *out_dir.glob(f"{_on('扫描报告', 'Scan report')}_{root_name}_*.txt")],
                      key=lambda p: p.stat().st_mtime)
     except OSError:
         return
@@ -1144,7 +1272,7 @@ def cmd_manifest(args) -> None:
 
     with open(out, "w", encoding="utf-8-sig", newline="") as fh:
         w = csv.writer(fh)
-        head = ["序号", "相对路径", "字节", "大小", "修改时间"]
+        head = [_loc(x) for x in ["序号", "相对路径", "字节", "大小", "修改时间"]]
         if do_hash:
             head.append("SHA-256")
         w.writerow(head)
@@ -1210,7 +1338,7 @@ def cmd_scan(args) -> None:
     else:
         # 默认放在被扫描文件夹的旁边，别把报告丢进人家自己的目录里
         out_dir = root.parent if root.parent != root else Path.home() / "Documents"
-        out_dir = out_dir / "FileToolbox 报告"
+        out_dir = out_dir / _on("FileToolbox 报告", "FileToolbox reports")
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -1225,7 +1353,7 @@ def cmd_scan(args) -> None:
         warn(f"扫描目录写不进去，报告改放到：{out_dir}")
 
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    docx_path = out_dir / f"扫描报告_{root.name}_{stamp}.docx"
+    docx_path = out_dir / f"{_on('扫描报告', 'Scan report')}_{root.name}_{stamp}.docx"
 
     L: list[str] = []
     add = L.append
@@ -1246,7 +1374,7 @@ def cmd_scan(args) -> None:
     for title, head, rows in secs:
         if not rows:
             continue
-        add(f"[{title}] {head}")
+        add(f"[{_loc(title)}] {_loc(head)}")
         for line in rows:
             add("  " + line if line.strip() else "")
         add("")
@@ -6318,7 +6446,7 @@ def cmd_word(args) -> None:
 
         # 没指定输出就放在第一个文件旁边（和 Excel/PDF 合并保持一致），别落到程序目录
         out = Path(args.out).expanduser().resolve() if args.out else unique_path(
-            chosen[0].parent / f"合并结果_{time.strftime('%Y%m%d_%H%M%S')}.docx"
+            chosen[0].parent / f"{_on('合并结果', 'Merged')}_{time.strftime('%Y%m%d_%H%M%S')}.docx"
         )
         # 用户常只写"合并"两字：没有 .docx 后缀 Word 就打不开，这里自动补上
         low = out.suffix.lower()
@@ -9124,7 +9252,7 @@ def cmd_xlsx_merge(args) -> None:
     mode = getattr(args, "mode", None) or "append"
     add_src = not getattr(args, "no_src", False)
     out = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else \
-        unique_path(files[0].parent / f"合并表格_{time.strftime('%Y%m%d_%H%M%S')}.xlsx")
+        unique_path(files[0].parent / f"{_on('合并表格', 'Merged sheets')}_{time.strftime('%Y%m%d_%H%M%S')}.xlsx")
     files = [f for f in files if f.resolve() != out]      # 别把输出文件自己又读回去
 
     if mode == "sheets":
@@ -9259,7 +9387,7 @@ def cmd_pdf_merge(args) -> None:
         die("这台机器没带 PDF 引擎（pypdf）。用 文件工具箱.bat 启动就自带。")
     files = _pick_files(args.paths, (".pdf",), "PDF 文件")
     out = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else \
-        unique_path(files[0].parent / f"合并PDF_{time.strftime('%Y%m%d_%H%M%S')}.pdf")
+        unique_path(files[0].parent / f"{_on('合并PDF', 'Merged PDF')}_{time.strftime('%Y%m%d_%H%M%S')}.pdf")
     files = [f for f in files if f.resolve() != out]
 
     writer = PdfWriter()
@@ -9587,7 +9715,7 @@ def cmd_pdf_images(args) -> None:
     if out_raw:
         outdir = Path(out_raw).expanduser().resolve()
         if outdir.is_file():
-            outdir = outdir.parent / (outdir.stem + "_图片")
+            outdir = outdir.parent / (outdir.stem + _on("_图片", "_images"))
         elif outdir.suffix and not outdir.is_dir():
             outdir = outdir.parent / outdir.stem
     else:
@@ -11312,6 +11440,9 @@ def _write_docx_table(path: Path, headers: list[str], rows: list[list[str]],
                 f'<w:p><w:r>{rpr}<w:t xml:space="preserve">{_xml_escape(str(text))}</w:t>'
                 "</w:r></w:p></w:tc>")
 
+    headers = [_loc(str(h)) for h in headers]
+    rows = _loc_rows(rows)
+    title = _loc(title)
     ncol = max(1, len(headers))
     grid = "<w:gridCol/>" * ncol
     trs = ["<w:tr>" + "".join(tc(h, True) for h in headers) + "</w:tr>"]
@@ -11693,7 +11824,7 @@ def _into_xlsx(src: Path, tpl: Path, cols, args) -> None:
     raw = Path(args.out).expanduser() if getattr(args, "out", None) else None
     if raw and raw.exists() and raw.resolve() == tpl.resolve():
         raw = None
-    out = unique_path(raw) if raw else unique_path(tpl.with_name(tpl.stem + "_已填充.xlsx"))
+    out = unique_path(raw) if raw else unique_path(tpl.with_name(tpl.stem + _on("_已填充", "_filled") + ".xlsx"))
     try:
         _xlsx_fill_cells(tpl, out, sheet, cells, lastr, maxc, copy_row_attrs_from=max(hrow, 1))
     except PermissionError:
@@ -11784,7 +11915,7 @@ def cmd_fill(args) -> None:
         rows = [[(picked[h][i] if i < len(picked[h]) else "") for h in heads] for i in range(n)]
 
         out = (Path(out_arg).expanduser().resolve() if out_arg
-               else src.with_name(src.stem + "_转Excel.xlsx"))
+               else src.with_name(src.stem + _on("_转Excel", "_to-Excel") + ".xlsx"))
         if out.exists():
             alt = unique_path(out)
             print(f" [提示] 已有同名文件，不覆盖，改存为：{alt.name}")
@@ -11831,7 +11962,7 @@ def cmd_fill(args) -> None:
                     mapping[h] = ans
     names = [mapping.get(h, h) or h for h in heads]
     out = (Path(out_arg).expanduser().resolve() if out_arg
-           else src.with_name(src.stem + "_转Word.docx"))
+           else src.with_name(src.stem + _on("_转Word", "_to-Word") + ".docx"))
     if out.exists():
         alt = unique_path(out)
         print(f" [提示] 已有同名文件，不覆盖，改存为：{alt.name}")
@@ -12014,7 +12145,7 @@ def cmd_menu(args) -> None:
                             print(" 已取消，什么都没动。")
                             continue
                         out_default = str(unique_path(Path(final[0]).parent /
-                                          f"合并结果_{time.strftime('%Y%m%d_%H%M%S')}.docx"))
+                                          f"{_on('合并结果', 'Merged')}_{time.strftime('%Y%m%d_%H%M%S')}.docx"))
                         cmd_word(argparse.Namespace(word_action="merge", order_file=None,
                                                    files=final, pos=None, pos2=None, all=False,
                                                    out=out_default, dry_run=False))
@@ -12215,7 +12346,7 @@ def cmd_menu(args) -> None:
                         out = _in(" 输出文件名（回车=存在第一个文件旁边，自动命名）：") or None
                         if not out:
                             out = str(Path(files[0]).parent /
-                                      f"合并结果_{time.strftime('%Y%m%d_%H%M%S')}.docx")
+                                      f"{_on('合并结果', 'Merged')}_{time.strftime('%Y%m%d_%H%M%S')}.docx")
                         cmd_word(argparse.Namespace(word_action="merge", order_file=None,
                                                    files=files, pos=None, pos2=None, all=False,
                                                    out=out, dry_run=False))
@@ -12584,7 +12715,7 @@ def cmd_drop(args) -> None:
             if got == "cancel":
                 print(" 已取消")
                 return
-            out = docx[0].parent / f"合并结果_{time.strftime('%Y%m%d_%H%M%S')}.docx"
+            out = docx[0].parent / f"{_on('合并结果', 'Merged')}_{time.strftime('%Y%m%d_%H%M%S')}.docx"
             backend = _merge_docx_files([Path(x) for x in got], out)
             ok(f"已合并 {len(got)} 个 → {out.name}（{backend}）")
             open_out(out)
@@ -13376,11 +13507,11 @@ def cmd_compare(args) -> None:
     n_chg, n_left, n_right = tally[T_CHG], tally[T_LEFT], tally[T_RIGHT]
 
     if not args.out:
-        out = unique_path(a.parent / f"对比_{a.stem}_vs_{b.stem}_{label}.docx")
+        out = unique_path(a.parent / f"{_on('对比', 'Diff')}_{a.stem}_vs_{b.stem}_{label}.docx")
     else:
         out = Path(str(args.out).strip().strip('"')).expanduser()
         if out.is_dir():
-            out = out / f"对比_{a.stem}_vs_{b.stem}_{label}.docx"
+            out = out / f"{_on('对比', 'Diff')}_{a.stem}_vs_{b.stem}_{label}.docx"
         out.parent.mkdir(parents=True, exist_ok=True)
 
     info = [f"左边：{a.name}", f"右边：{b.name}",

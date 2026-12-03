@@ -6,7 +6,7 @@ A single-file, offline file toolbox for Windows and Linux. No installer, no Pyth
 
 Made by **ZACRE** · izacre@163.com
 
-> The interface is currently in Chinese. An English UI is not implemented yet — the screenshots and the section names below describe what each page does.
+> The interface ships in Chinese and English. Switch with the **EN / 中** button in the top-right corner; the first launch follows your system language and the choice is remembered.
 
 ## Download
 
@@ -15,12 +15,13 @@ Grab the build for your system from the [Releases](../../releases) page.
 | File | Platform | How to run |
 |---|---|---|
 | `FileToolbox.exe` | Windows 10 / 11 (x64) | Double-click. A window opens, drag files straight into it. |
-| `FileToolbox-1.2-linux-x86_64.run` | Linux x86_64 | `chmod +x` then run it. It unpacks to `~/.cache/FileToolbox/1.2`. |
+| `FileToolbox-1.4-linux-x86_64.run` | Linux x86_64 | `chmod +x` then run it. It unpacks to `~/.cache/FileToolbox/1.4`. |
 
 Nothing is written outside your user profile, and nothing is registered system-wide. Delete the file and every trace is gone.
 
 ## What it does
 
+- **Bilingual UI (v1.3+)** — the interface speaks English or Chinese, one button in the top right. Reports and generated file names follow the same switch.
 - **Batch rename** — rules made of `{name} {n} {ext} {date} {parent}`, with a live preview before anything is touched. Also renames from a name list in Excel.
 - **Batch create folders** — one name per line, or from an Excel column, or with `{1-12}` style ranges.
 - **Archive / extract** — zip built in; 7z via 7-Zip or Bandizip's `bz.exe`; rar extraction only (creation is WinRAR-only, everywhere).
@@ -30,6 +31,7 @@ Nothing is written outside your user profile, and nothing is registered system-w
 - **Image to text** — uses the OCR component already present in Windows 10/11. No third-party engine, no download, no upload. Hidden on Linux and on trimmed Windows builds where the component is missing.
 - **Text encoding fix** — detects the encoding of dropped files and rewrites them in place.
 - **Split / merge PDF, images to PDF, audio and video conversion** — all local, via bundled binaries.
+- **Chinese / English interface** — one click to switch, remembered between runs.
 
 ## How it is built
 

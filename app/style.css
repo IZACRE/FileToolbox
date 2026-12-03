@@ -2204,3 +2204,11 @@ ul.preview.open { overflow-y: auto; padding-right: 4px; }
   text-align: left; cursor: pointer;
 }
 .fold-more:hover { color: var(--accent); }
+
+/* 语言切换 */
+.lang-btn { min-width: 34px; font-size: 12px; letter-spacing: .3px; }
+/* 英文普遍更长：给按钮和导航留一点余量，避免被挤压 */
+body.lang-en .nav-item { letter-spacing: 0; }
+body.lang-en .seg-btn { padding-left: 12px; padding-right: 12px; }
+body.lang-en .btn { letter-spacing: 0; }
+body.lang-en .hint-line { line-height: 1.6; }

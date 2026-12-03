@@ -55,6 +55,21 @@ _LOCK = threading.Lock()          # 同一时间只跑一个操作，别让两�
 
 # ---------------------------------------------------------------- 复用后端
 
+def _localize_result(result):
+    """把返回给界面的 msg / error 这类话翻一下；路径、文件名不动。"""
+    if not isinstance(result, dict) or getattr(F, "OUT_LANG", "zh") != "en":
+        return result
+    out = dict(result)
+    lg = out.get("log")
+    if isinstance(lg, str) and lg:
+        out["log"] = "\n".join(F._loc(line) for line in lg.split("\n"))
+    for k in ("msg", "error", "message", "note", "title"):
+        v = out.get(k)
+        if isinstance(v, str) and v:
+            out[k] = F._loc(v)
+    return out
+
+
 def _load_backend():
     import filetool
     return filetool
@@ -1853,6 +1868,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         q = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         if path == "/api/thumb":
+            _lg = (self.headers.get("X-Lang") or (q.get("lang") or ["zh"])[0]).lower()
+            F.OUT_LANG = "en" if str(_lg).startswith("en") else "zh"
             if (self.headers.get("X-Token") or q.get("t")) != _TOKEN:
                 self._send(403, b"no", "text/plain")
                 return
@@ -1905,9 +1922,12 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b"{}")
         except Exception:
             body = {}
+        lang = (self.headers.get("X-Lang") or "zh").lower()
+        F.OUT_LANG = "en" if lang.startswith("en") else "zh"
         try:
             with _LOCK:
                 result = fn(body)
+            result = _localize_result(result)
             payload = {"ok": True, **(result or {})}
         except BaseException as exc:          # SystemExit 也得兜住，否则浏览器那边只看到断连
             import traceback as _tb
@@ -1917,9 +1937,9 @@ class Handler(BaseHTTPRequestHandler):
             name = type(exc).__name__
             if isinstance(exc, (ValueError, FileNotFoundError, PermissionError,
                                 IsADirectoryError, NotADirectoryError, OSError)):
-                payload = {"ok": False, "error": str(exc) or "没成功"}
+                payload = {"ok": False, "error": F._loc(str(exc) or "没成功")}
             else:
-                payload = {"ok": False, "error": f"{name}: {exc}"}
+                payload = {"ok": False, "error": F._loc(f"{name}: {exc}")}
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send(200, data, "application/json; charset=utf-8")
 

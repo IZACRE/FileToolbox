@@ -58,7 +58,10 @@
   async function api(path, body) {
     const opt = {
       method: body === undefined ? 'GET' : 'POST',
-      headers: { 'X-Token': TOKEN },
+      headers: {
+        'X-Token': TOKEN,
+        'X-Lang': (document.documentElement.lang || '').toLowerCase().startsWith('en') ? 'en' : 'zh',
+      },
     };
     if (body !== undefined) {
       opt.headers['Content-Type'] = 'application/json';
