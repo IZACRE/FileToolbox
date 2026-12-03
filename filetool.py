@@ -3357,25 +3357,34 @@ def _rar_path() -> str:
 _ENGINE_SPECS = [
     {
         "key": "7zip", "name": "7-Zip", "probe": _seven_path,
-        "tabs": "压缩解压",
+        "tabs": "压缩解压", "tabs_en": "Archive",
         "gain": "多压出 7z / xz / tar 这些格式（内置只能出 zip），加密时连文件名一起锁；"
                 "解压走它自己的多线程引擎，大包比内置快 2–4 倍，也能解开 zip 压不动的坏包。",
+        "gain_en": "Packs 7z / xz / tar (the built-in engine only writes zip) and encrypts file names too; "
+                   "extraction runs on its own multithreaded engine, 2–4x faster on large archives, "
+                   "and it repairs zips the built-in one chokes on.",
     },
     {
         "key": "bandizip", "name": "Bandizip", "probe": _bz_path,
-        "tabs": "压缩解压",
+        "tabs": "压缩解压", "tabs_en": "Archive",
         "gain": "解开 rar / alz / egg 这些内置解不了的包；它的解压内核比内置 zip 快，大包明显。",
+        "gain_en": "Opens rar / alz / egg that the built-in engine cannot read, with a faster "
+                   "extraction core on large archives.",
     },
     {
         "key": "winrar", "name": "WinRAR", "probe": _rar_path,
-        "tabs": "压缩解压",
+        "tabs": "压缩解压", "tabs_en": "Archive",
         "gain": "打 rar、解 rar —— 这件事内置完全做不到，装了才有这个能力。",
+        "gain_en": "Creates and extracts rar — something the built-in engine cannot do at all.",
     },
     {
         "key": "magick", "name": "ImageMagick", "probe": lambda: ext_state().get("magick", ""),
-        "tabs": "图片处理",
+        "tabs": "图片处理", "tabs_en": "Images",
         "gain": "多认 PSD / TGA / DDS / ICO / EXR / HDR / PPM 这些内置打不开的图，也能转成它们；"
                 "批量转图交给它的多线程引擎，几百张比内置快一截，还会按照片方向自动摆正。",
+        "gain_en": "Reads and writes PSD / TGA / DDS / ICO / EXR / HDR / PPM the built-in engine cannot open; "
+                   "batch conversion runs on its multithreaded engine, much faster over hundreds of images, "
+                   "and it auto-rotates by photo orientation.",
     },
 ]
 # 文档转 PDF 不列进来：它不是在"增强"本工具，本工具就是让这台机器上
@@ -3470,7 +3479,7 @@ def scan_plugins(fresh: bool = False) -> dict:
     """
     global _PLUGIN_CACHE
     if _PLUGIN_CACHE is not None and not fresh:
-        return _PLUGIN_CACHE
+        return _plug_localize(_PLUGIN_CACHE)
     if fresh:
         find_archivers(fresh=True)
     items = []
@@ -3480,10 +3489,22 @@ def scan_plugins(fresh: bool = False) -> dict:
         except Exception:
             where = ""
         items.append({"key": sp["key"], "name": sp["name"], "on": bool(where),
-                      "where": where, "tabs": sp["tabs"], "gain": sp["gain"]})
+                      "where": where,
+                      "tabs_zh": sp["tabs"], "tabs_en": sp.get("tabs_en") or sp["tabs"],
+                      "gain_zh": sp["gain"], "gain_en": sp.get("gain_en") or sp["gain"]})
     res = {"items": items, "os": "windows" if os.name == "nt" else "other"}
     _PLUGIN_CACHE = res
-    return res
+    return _plug_localize(res)
+
+
+def _plug_localize(res: dict) -> dict:
+    """缓存里存的是双语原文，这里才按当前语言挑一套——否则先看英文的人会把
+    中文界面也带成英文。"""
+    en = OUT_LANG == "en"
+    return {"items": [{"key": i["key"], "name": i["name"], "on": i["on"], "where": i["where"],
+                       "tabs": i["tabs_en"] if en else i["tabs_zh"],
+                       "gain": i["gain_en"] if en else i["gain_zh"]} for i in res["items"]],
+            "os": res["os"]}
 
 
 def archiver_label() -> str:

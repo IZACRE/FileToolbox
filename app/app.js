@@ -227,6 +227,11 @@
   function finishBox(title, msg, detail) {
     const mask = $('#done-mask');
     if (!mask) return;
+    // 中文里「扫描 完成」这种夹空格看着别扭：汉字之间不留缝；英文照旧留着
+    if (document.documentElement.lang !== 'en') {
+      const _t = (x) => (x || '').replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, '$1');
+      title = _t(title); msg = _t(msg); detail = detail ? _t(detail) : detail;
+    }
     const t = $('#done-title'), m = $('#done-msg'), d = $('#done-detail'), open = $('#done-open');
     if (t) t.textContent = title || '搞定';
     if (m) m.textContent = msg || '';
@@ -344,7 +349,7 @@
             .map(x => x.replace(/^\s*[+·•]\s*/, '').trim()).join('、');
           head = head.replace(/[:：]$/, '：') + rest + (lines.length > 5 ? ' …' : '');
         }
-        if (head.length > 90) head = head.slice(0, 90) + '…';
+        if (head.length > 170) head = head.slice(0, 170) + '…';
         // 明细里去掉 [完成] 这类标签，跟摘要重复的那行也没必要再列一遍
         const detail = lines
           .map(x => x.replace(/^\[(完成|提示|错误|警告)\]\s*/, ''))

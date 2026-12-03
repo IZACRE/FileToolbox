@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import re as _re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,14 +47,15 @@ class Tr:
         core = text.strip()
         if core in self.d:
             return text.replace(core, self.d[core])
-        # 长句不硬拼：半翻半不翻会变成"英文Mode下"这种四不像，
-        # 宁可整句留原文（版本说明、长提示都属于这类）
-        if len(core) > 14:
-            return text
+        # 拼不出干净英文就不拼：半翻半留会变成"Format混了"这种四不像，
+        # 宁可整句留原文，由构建门禁把它揪出来再补译文
+        out = text
         for k, v in self.pairs:
-            if k in text:
-                text = text.replace(k, v)
-        return text
+            if k in out:
+                out = out.replace(k, v)
+        if re.search(r"[\u4e00-\u9fa5]", out):
+            return text
+        return out
 
 
 def translate_html(html: str, tr: Tr) -> str:
@@ -85,20 +87,50 @@ def translate_html(html: str, tr: Tr) -> str:
 
 
 def translate_js(js: str, tr: Tr) -> str:
-    # 只翻字符串字面量里的中文，不碰标识符
+    """只按「整个字符串字面量」查表，绝不做子串替换——子串替换会把长句啃成
+    "已Done" 这种半中半英的东西。"""
+    raw = json.loads((ROOT / ".build" / "en_tpl.json").read_text(encoding="utf-8"))
+    tpl = {}
+    for k, v in raw.items():
+        kk = k[1:-1] if k.startswith("`") and k.endswith("`") else k
+        vv = v[1:-1] if v.startswith("`") and v.endswith("`") else v
+        tpl[kk] = vv
+
     pat = re.compile(r"""(['"`])((?:(?!\1)[^\\\n]|\\.)*[\u4e00-\u9fa5](?:(?!\1)[^\\\n]|\\.)*)\1""")
 
     def one(m: re.Match) -> str:
         q, body = m.group(1), m.group(2)
+        if body in tpl:
+            return q + tpl[body] + q
+        if "${" in body:
+            return m.group(0)
         out = tr(body)
-        # 译文里的撇号/引号会把原字符串截断，必须转义（原文已有的转义不重复加）
+        if re.search(r"[\u4e00-\u9fa5]", out):
+            return m.group(0)
         guard = "\x00"
         out = out.replace("\\" + q, guard).replace(q, "\\" + q).replace(guard, "\\" + q)
-        if q == "`":
-            out = out.replace("${", "\\${")
         return q + out + q
 
     return pat.sub(one, js)
+
+
+def translate_doc(seg: str, table: dict) -> tuple[str, int]:
+    """把说明正文整段翻成英文：按整句对照，没配英文的原样保留（缺译会报数）。"""
+    missing = [0]
+
+    def repl(m):
+        raw = m.group(1)
+        core = raw.strip()
+        if not core or core not in table:
+            if core and _re.search(r"[\u4e00-\u9fff]", core):
+                missing[0] += 1
+            return m.group(0)
+        lead = raw[: raw.index(core)]
+        tail = raw[raw.index(core) + len(core):]
+        return ">" + lead + table[core] + tail + "<"
+
+    seg = _re.sub(r">([^<]+)<", repl, seg)
+    return seg, missing[0]
 
 
 def main() -> None:
@@ -111,13 +143,59 @@ def main() -> None:
     html = html.replace("<body>", '<body class="lang-en">', 1)
     # 浏览器取 app.js 时不会带 X-Lang，靠 query 告诉服务端要英文那份
     html = html.replace('src="app.js"', 'src="app.js?lang=en"')
+    # 版本说明整块单独处理：按整句对照表翻成英文，结构不动
+    doc_seg = ""
+    k = html.find('<div class="doc-body">')
+    if k >= 0:
+        depth, end = 0, len(html)
+        for m in re.finditer(r"<div\b|</div>", html[k:]):
+            depth += 1 if m.group(0) == "<div" else -1
+            if depth == 0:
+                end = k + m.end()
+                break
+        doc_seg = html[k:end]
+        html = html[:k] + "@@DOCBODY@@" + html[end:]
+
+    doc_en = json.loads((ROOT / ".build" / "en_doc.json").read_text(encoding="utf-8"))
+    if doc_seg:
+        doc_seg, miss = translate_doc(doc_seg, doc_en)
+        if miss:
+            print(f"    · 说明里有 {miss} 处还没配英文，已保留原文")
+
     html = translate_html(html, tr)
+    html = html.replace("@@DOCBODY@@", doc_seg)
     (OUT / "index.html").write_text(html, encoding="utf-8")
 
-    (OUT / "app.js").write_text(translate_js((APP / "app.js").read_text(encoding="utf-8"), tr),
-                                encoding="utf-8")
+    js_en = translate_js((APP / "app.js").read_text(encoding="utf-8"), tr)
+    js_en = js_en.replace(
+        "b.textContent = p.name;",
+        "b.textContent = ({'\\u684c\\u9762': 'Desktop', '\\u6587\\u6863': 'Documents', "
+        "'\\u4e0b\\u8f7d': 'Downloads'})[p.name] || p.name;")
+    (OUT / "app.js").write_text(js_en, encoding="utf-8")
 
-    left = re.findall(r">([^<>]*[\u4e00-\u9fa5][^<>]*)<", html)
+    # 硬门禁：英文页里只要还看得见中文，构建直接失败，逼着补译文
+    probe = re.sub(r"<!--.*?-->", "", html, flags=re.S)
+    probe = re.sub(r"<script\b[^>]*>.*?</script>", "", probe, flags=re.S)
+    probe = re.sub(r"<style\b[^>]*>.*?</style>", "", probe, flags=re.S)
+    left = [x.strip() for x in re.findall(r">([^<>]*[\u4e00-\u9fa5][^<>]*)<", probe) if x.strip()]
+    js_en = (APP / "en" / "app.js").read_text(encoding="utf-8")
+    js_probe = re.sub(r"/\*.*?\*/", "", js_en, flags=re.S)
+    js_probe = re.sub(r"(?m)//.*$", "", js_probe)
+    # 中文数字表（零壹贰…）是功能数据，不是界面文案，豁免
+    DIGITS = set("零壹贰叁肆伍陆柒捌玖拾佰仟一二三四五六七八九十百千万亿两")
+    js_left = []
+    for body in re.findall(r"""(['"`])((?:(?!\1)[^\\\n]|\\.)*[\u4e00-\u9fa5](?:(?!\1)[^\\\n]|\\.)*)\1""", js_probe):
+        t = body[1]
+        if set(t) <= DIGITS or "${" in t or "replace(/" in t:
+            continue
+        js_left.append(t)
+    if left or js_left:
+        print("  !! 英文页仍有中文，构建中止：")
+        for x in left[:10]:
+            print("     html:", x[:70])
+        for x in js_left[:10]:
+            print("     js  :", x[:40])
+        raise SystemExit(1)
     print(f"  英文界面已生成：app/en（词条 {len(d)} 条，可见文本余中文 {len(left)} 处）")
     for x in left[:6]:
         print("    ·", x.strip()[:70])

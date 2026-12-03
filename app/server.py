@@ -55,6 +55,19 @@ _LOCK = threading.Lock()          # 同一时间只跑一个操作，别让两�
 
 # ---------------------------------------------------------------- 复用后端
 
+_EN_PUNCT = str.maketrans({"\uff0c": ", ", "\uff1a": ": ", "\uff1b": "; ",
+                          "\uff08": "(", "\uff09": ")", "\u3001": ", ",
+                          "\u3002": ". ", "\uff01": "! ", "\uff1f": "? ",
+                          "\u300c": '"', "\u300d": '"', "\u300a": '"', "\u300b": '"'})
+
+
+def _en_punct(s):
+    """英文界面下把中文标点换成半角，别让报告里冒出全角括号句号。"""
+    if not isinstance(s, str) or not s:
+        return s
+    return re.sub(r" {2,}", " ", s.translate(_EN_PUNCT))
+
+
 def _localize_result(result):
     """把返回给界面的 msg / error 这类话翻一下；路径、文件名不动。"""
     if not isinstance(result, dict) or getattr(F, "OUT_LANG", "zh") != "en":
@@ -62,11 +75,11 @@ def _localize_result(result):
     out = dict(result)
     lg = out.get("log")
     if isinstance(lg, str) and lg:
-        out["log"] = "\n".join(F._loc(line) for line in lg.split("\n"))
+        out["log"] = _en_punct("\n".join(F._loc(line) for line in lg.split("\n")))
     for k in ("msg", "error", "message", "note", "title"):
         v = out.get(k)
         if isinstance(v, str) and v:
-            out[k] = F._loc(v)
+            out[k] = _en_punct(F._loc(v))
     return out
 
 
@@ -1867,6 +1880,16 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         q = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        if path in ("/", "/index.html"):
+            # 外壳的自绘弹窗（关窗确认、托盘菜单）靠这个文件知道自己该说哪国话
+            _l = (self.headers.get("X-Lang") or q.get("lang") or "zh").lower()
+            F.OUT_LANG = "en" if _l.startswith("en") else "zh"
+            for _d in {Path("lang.txt"), ROOT / "lang.txt"}:
+                try:
+                    _d.write_text(F.OUT_LANG, encoding="utf-8")
+                except OSError:
+                    pass
+
         if path == "/api/thumb":
             _lg = (self.headers.get("X-Lang") or (q.get("lang") or ["zh"])[0]).lower()
             F.OUT_LANG = "en" if str(_lg).startswith("en") else "zh"
@@ -1885,6 +1908,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         fn = ROUTES.get(path)
         if fn is not None:
+            # GET 也要认语言，否则插件列表这类走 GET 的接口永远回中文
+            _lg = (self.headers.get("X-Lang") or q.get("lang") or "zh").lower()
+            F.OUT_LANG = "en" if _lg.startswith("en") else "zh"
             if (self.headers.get("X-Token") or q.get("t")) != _TOKEN:
                 self._send(403, b'{"error":"token"}', "application/json; charset=utf-8")
                 return
@@ -1902,7 +1928,7 @@ class Handler(BaseHTTPRequestHandler):
             path = "/index.html"
         rel = path.lstrip("/")
         lg = str(self.headers.get("X-Lang") or q.get("lang") or "zh").lower()
-        if lg.startswith("en") and rel in ("index.html", "app.js", "langbtn.js"):
+        if lg.startswith("en") and rel in ("index.html", "app.js", "langbtn.js", "dict.js", "doctr.js"):
             pre = HERE / "en" / rel
             if pre.is_file():
                 self._send(200, pre.read_bytes(),

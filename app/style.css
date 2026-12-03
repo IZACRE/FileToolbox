@@ -1399,7 +1399,7 @@ select { height: 38px; }
 }
 .done-box .doc-head b { font-size: 14.5px; }
 .done-body { padding: 16px 20px 6px; }
-.done-msg { margin: 0 0 6px; font-size: 13.5px; line-height: 1.75; color: var(--ink-2); }
+.done-msg { margin: 0 0 6px; font-size: 13.5px; line-height: 1.7; color: var(--ink-2); word-break: break-word; }
 .done-detail {
   margin: 8px 0 0; padding: 10px 12px;
   border-radius: 10px; background: #f7f9fa;
@@ -2216,3 +2216,6 @@ body.lang-en .nav-item { letter-spacing: 0; }
 body.lang-en .seg-btn { padding-left: 12px; padding-right: 12px; }
 body.lang-en .btn { letter-spacing: 0; }
 body.lang-en .hint-line { line-height: 1.6; }
+
+.doc-tr-row { display: flex; justify-content: flex-end; padding: 0 22px 8px; }
+.doc-tr-row .iconbtn { font-size: 12px; }

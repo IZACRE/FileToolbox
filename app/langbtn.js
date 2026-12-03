@@ -19,9 +19,11 @@
     b.id = 'lang-btn';
     b.className = 'iconbtn lang-btn';
     b.type = 'button';
-    b.innerHTML = '<span class="lb">中</span><span class="lb-bar">|</span><span class="lb">EN</span>';
-    b.setAttribute('data-cur', cur());
-    b.title = 'Switch language / 切换语言';
+    var self = cur();
+    b.innerHTML = '<span class="lb">' + (self === 'en' ? 'ZH' : '中') +
+      '</span><span class="lb-bar">|</span><span class="lb">EN</span>';
+    b.setAttribute('data-cur', self);
+    b.title = self === 'en' ? 'Switch language' : 'Switch language / 切换语言';
     b.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();

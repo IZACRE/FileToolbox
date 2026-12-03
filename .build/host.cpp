@@ -204,6 +204,7 @@ typedef HRESULT (STDAPICALLTYPE *PFN_CREATE_ENV)(
 static PFN_CREATE_ENV g_create_env = nullptr;
 
 static wchar_t g_root[MAX_PATH * 2] = {0};
+static bool    g_ui_en = false;   // 界面语言：跟网页那边一致，读 lang.txt
 
 // 拖放进不来的时候，得有个东西能证明是"没到窗口"还是"到了没处理"。
 // 每次启动重写，用户把这几行发我就够定位了。
@@ -556,9 +557,9 @@ static void tray_back(HWND h) {
 static void tray_menu(HWND h) {
     HMENU m = CreatePopupMenu();
     if (!m) return;
-    AppendMenuW(m, MF_STRING, 1, L"打开 FileToolbox");
+    AppendMenuW(m, MF_STRING, 1, g_ui_en ? L"Open FileToolbox" : L"打开 FileToolbox");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 2, L"退出");
+    AppendMenuW(m, MF_STRING, 2, g_ui_en ? L"Quit" : L"退出");
     POINT pt;
     GetCursorPos(&pt);
     // 不先抢前台，点菜单外面它不会消失（老毛病）
@@ -577,6 +578,20 @@ static void tray_menu(HWND h) {
 #endif
 
 // ---------- 关窗之前问一句（自绘小窗，跟主界面一个调子） ----------
+static void ui_lang_load() {
+    if (!g_root[0]) { g_ui_en = false; return; }
+    wchar_t f[MAX_PATH * 2];
+    _snwprintf_s(f, _countof(f), _TRUNCATE, L"%s\\lang.txt", g_root);
+    HANDLE h = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { g_ui_en = false; return; }
+    char buf[16] = {0};
+    DWORD n = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &n, NULL);
+    CloseHandle(h);
+    g_ui_en = (n >= 2 && (buf[0] == 'e' || buf[0] == 'E'));
+}
+
 static HWND  g_q_dlg = nullptr;
 static int   g_q_pick = 0;        // 1 退出  2 缩小到右下角
 static int   g_q_hover = 0;       // 1 退出  2 缩小  3 右上角的叉
@@ -659,14 +674,18 @@ static void q_paint(HWND h) {
     // 标题
     RECT rt = {g_q_rc_icon.right + qS(12, dpi), g_q_rc_icon.top - qS(2, dpi),
                g_q_rc_close.left - qS(8, dpi), g_q_rc_icon.bottom + qS(2, dpi)};
-    q_text(dc, L"要关掉 FileToolbox 吗？", rt, Q_COL_TITLE, g_q_f_title,
+    q_text(dc, g_ui_en ? L"Close FileToolbox?" : L"要关掉 FileToolbox 吗？",
+           rt, Q_COL_TITLE, g_q_f_title,
            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
     // 一句说明，不啰嗦
-    RECT rb = {g_q_rc_icon.left, g_q_rc_icon.bottom + qS(16, dpi),
+    RECT rb = {g_q_rc_icon.left, g_q_rc_icon.bottom + qS(18, dpi),
                g_q_w - qS(26, dpi), g_q_rc_min.top - qS(12, dpi)};
-    q_text(dc, L"关掉就整个退出；只想先收起来，就选「缩小到右下角」。", rb,
-           Q_COL_BODY, g_q_f_body, DT_LEFT | DT_WORDBREAK);
+    q_text(dc, g_ui_en
+               ? L"Quit closes it completely. To keep it running in the background, "
+                 L"minimise it to the tray."
+               : L"退出就是整个关掉；想留着用，就收进右下角托盘。",
+           rb, Q_COL_BODY, g_q_f_body, DT_LEFT | DT_WORDBREAK);
 
     // 右上角的叉
     if (g_q_hover == 3) q_fill(dc, g_q_rc_close, Q_COL_SOFT, qS(8, dpi));
@@ -690,12 +709,13 @@ static void q_paint(HWND h) {
     // 退出（次要按钮，白底描边）
     q_fill(dc, g_q_rc_quit, (g_q_hover == 1) ? Q_COL_SOFT : RGB(255, 255, 255), rad);
     q_stroke(dc, g_q_rc_quit, (g_q_hover == 1) ? RGB(0xC9, 0xCE, 0xD6) : Q_COL_LINE, rad);
-    q_text(dc, L"退出", g_q_rc_quit, Q_COL_TEXT2, g_q_f_btn,
+    q_text(dc, g_ui_en ? L"Quit" : L"退出", g_q_rc_quit, Q_COL_TEXT2, g_q_f_btn,
            DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
     // 缩小到右下角（主按钮，实心）
     q_fill(dc, g_q_rc_min, (g_q_hover == 2) ? Q_COL_PRI_HOT : Q_COL_PRIMARY, rad);
-    q_text(dc, L"缩小到右下角", g_q_rc_min, RGB(255, 255, 255), g_q_f_btn,
+    q_text(dc, g_ui_en ? L"Minimise to tray" : L"缩小到右下角",
+           g_q_rc_min, RGB(255, 255, 255), g_q_f_btn,
            DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
     BitBlt(dc0, 0, 0, g_q_w, g_q_h, dc, 0, 0, SRCCOPY);
@@ -763,6 +783,7 @@ static LRESULT CALLBACK quit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static int ask_quit(HWND owner) {
     if (g_q_dlg) { SetForegroundWindow(g_q_dlg); return 0; }
 
+    ui_lang_load();
     UINT dpi = owner ? host_dpi(owner) : 96;
     HINSTANCE inst = GetModuleHandleW(NULL);
     g_q_dpi = dpi;
@@ -785,7 +806,7 @@ static int ask_quit(HWND owner) {
     if (!g_q_f_title) {
         LOGFONTW lf = {0};
         lf.lfCharSet = DEFAULT_CHARSET;
-        lstrcpyW(lf.lfFaceName, L"Microsoft YaHei UI");
+        lstrcpyW(lf.lfFaceName, g_ui_en ? L"Segoe UI" : L"Microsoft YaHei UI");
         lf.lfHeight = -qS(18, dpi);
         lf.lfWeight = FW_SEMIBOLD;
         g_q_f_title = CreateFontIndirectW(&lf);
@@ -796,15 +817,16 @@ static int ask_quit(HWND owner) {
         g_q_f_btn = CreateFontIndirectW(&lf);
     }
 
-    g_q_w = qS(432, dpi);
-    g_q_h = qS(196, dpi);
-    int pad = qS(26, dpi);
-    int ics = qS(36, dpi);
-    g_q_rc_icon = {pad, qS(24, dpi), pad + ics, qS(24, dpi) + ics};
+    g_q_w = qS(g_ui_en ? 486 : 444, dpi);
+    g_q_h = qS(206, dpi);
+    int pad = qS(28, dpi);
+    int ics = qS(40, dpi);
+    g_q_rc_icon = {pad, qS(26, dpi), pad + ics, qS(26, dpi) + ics};
     g_q_rc_close = {g_q_w - qS(14, dpi) - qS(30, dpi), qS(12, dpi),
                     g_q_w - qS(14, dpi), qS(12, dpi) + qS(30, dpi)};
-    int bh = qS(38, dpi), by = g_q_h - pad - bh;
-    int bw_quit = qS(88, dpi), bw_min = qS(150, dpi), gap = qS(10, dpi);
+    int bh = qS(40, dpi), by = g_q_h - pad - bh;
+    int bw_quit = qS(g_ui_en ? 96 : 88, dpi);
+    int bw_min = qS(g_ui_en ? 182 : 150, dpi), gap = qS(10, dpi);
     g_q_rc_min = {g_q_w - pad - bw_min, by, g_q_w - pad, by + bh};
     g_q_rc_quit = {g_q_rc_min.left - gap - bw_quit, by, g_q_rc_min.left - gap, by + bh};
 
