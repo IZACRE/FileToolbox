@@ -4374,6 +4374,8 @@
       if (m) m.classList.add('is-on');
       peekOpen = true;
       log(`${nm}：${j.count} 项，${size(j.bytes || 0)}，点「解出这 N 个」就开解`);
+      // 文件名通常不加密，所以能预览；但内容加密时，解压这一步必须输密码。
+      if (j.encrypted) log(`${nm}：这个包有密码，勾选后点解压会先让你输入`);
     } catch (e) {
       log('列不出来：' + e.message + '（那就直接点「开始解压」整包解）', 'l-err');
     }
@@ -4397,11 +4399,23 @@
     on('#uz-pop-go', 'click', async () => {
       const picked = [...peekSel];
       if (!picked.length) return log('一个都没勾', 'l-err');
+      const path = peekPath;
+      const flat = !!($('#uz-flat') && $('#uz-flat').checked);
       closePeek();
-      await run('解压', async () => (await api('/api/arcpick', {
-        path: peekPath, items: picked, out: null,
-        flat: !!($('#uz-flat') && $('#uz-flat').checked),
-      })).log);
+      await run('解压', async () => {
+        let pw = '', force = false;
+        for (let i = 0; i < 4; i++) {
+          const j = await api('/api/arcpick', {
+            path, items: picked, out: null, flat, password: pw, force,
+          });
+          if (!j.need_password) return j.log;
+          const ans = await askExtractPw(j);
+          if (ans === null) return '已经取消，压缩包没动';
+          if (ans === '') { force = true; pw = ''; continue; }   // 明确说没密码，硬试一次
+          pw = ans; force = false;
+        }
+        return '密码试了四次都不行';
+      });
     });
   }
 

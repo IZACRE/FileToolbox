@@ -4227,6 +4227,49 @@ def zip_safe_name(info: zipfile.ZipInfo) -> str:
     return "/".join(parts)
 
 
+def _zip_read_member(zf: zipfile.ZipFile, src: Path, info: zipfile.ZipInfo,
+                     password: str) -> bytes:
+    """读取 zip 内单个成员的明文，兼容 AES-256 与传统 ZipCrypto。
+
+    缺密码 / 密码错统一抛 ValueError（保留引擎原始措辞），上层用
+    _is_password_error_text 判定后转成 NeedPassword，避免把英文报错直接甩给用户。
+    """
+    if info.compress_type == 99:
+        with open(src, "rb") as fh:
+            fh.seek(info.header_offset)
+            lh = fh.read(30)
+            if len(lh) < 30:
+                raise ValueError("压缩包损坏")
+            nlen, elen = struct.unpack("<HH", lh[26:30])
+            fh.seek(info.header_offset + 30 + nlen + elen)
+            payload = fh.read(info.compress_size)
+        parsed = _zipaes_parse_extra(info.extra)
+        if not parsed:
+            raise ValueError("这个加密包不是标准的 AES 格式")
+        strength, method = parsed
+        slen = _ZIPAES_SALT[strength]
+        salt = payload[:slen]
+        verify = payload[slen:slen + 2]
+        mac = payload[-10:]
+        ct = payload[slen + 2:-10]
+        enc_key, auth_key, ver = _zipaes_derive(password or "", salt, strength)
+        if ver != verify:
+            raise ValueError("密码不对")
+        if hmac.new(auth_key, ct, hashlib.sha1).digest()[:10] != mac:
+            raise ValueError("密码不对，或文件被改过")
+        plain = _ZipAesCtrFast(enc_key).xor(ct)
+        if method == 8:
+            plain = zlib.decompress(plain, -15)
+        return plain
+    try:
+        # 传统 ZipCrypto 或未加密条目交给标准库；密码必须显式传入，
+        # 否则加密条目会直接抛 “password required”，哪怕密码是对的。
+        return zf.read(info, pwd=password.encode("utf-8") if password else None)
+    except RuntimeError as exc:
+        # 无密码：password required for extraction；密码错：Bad password
+        raise ValueError(str(exc)) from exc
+
+
 def zipaes_extract(src: Path, out_dir: Path, password: str) -> int:
     """解开 AES ZIP（也顺手支持普通 zip 条目）。返回解出的文件数。"""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -4241,38 +4284,7 @@ def zipaes_extract(src: Path, out_dir: Path, password: str) -> int:
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            if info.compress_type == 99:
-                with open(src, "rb") as fh:
-                    fh.seek(info.header_offset)
-                    lh = fh.read(30)
-                    if len(lh) < 30:
-                        raise ValueError("压缩包损坏")
-                    nlen, elen = struct.unpack("<HH", lh[26:30])
-                    fh.seek(info.header_offset + 30 + nlen + elen)
-                    payload = fh.read(info.compress_size)
-                parsed = _zipaes_parse_extra(info.extra)
-                if not parsed:
-                    raise ValueError("这个加密包不是标准的 AES 格式")
-                strength, method = parsed
-                slen = _ZIPAES_SALT[strength]
-                salt = payload[:slen]
-                verify = payload[slen:slen + 2]
-                mac = payload[-10:]
-                ct = payload[slen + 2:-10]
-                enc_key, auth_key, ver = _zipaes_derive(password, salt, strength)
-                if ver != verify:
-                    raise ValueError("密码不对")
-                if hmac.new(auth_key, ct, hashlib.sha1).digest()[:10] != mac:
-                    raise ValueError("密码不对，或文件被改过")
-                plain = _ZipAesCtrFast(enc_key).xor(ct)
-                if method == 8:
-                    plain = zlib.decompress(plain, -15)
-                target.write_bytes(plain)
-            else:
-                # 传统 ZipCrypto 或未加密条目交给标准库；密码必须显式传入，
-                # 否则加密条目会直接抛 “password required”，哪怕密码是对的。
-                data = zf.read(info, pwd=password.encode("utf-8") if password else None)
-                target.write_bytes(data)
+            target.write_bytes(_zip_read_member(zf, src, info, password))
             count += 1
     return count
 
@@ -9678,7 +9690,11 @@ def arc_list(path: Path) -> dict:
             for i in z.infolist():
                 items.append({"name": i.filename, "size": i.file_size,
                               "isdir": i.is_dir()})
-        return {"kind": "zip", "items": items, "note": note}
+            # 文件名通常不加密，所以加密包也能预览；但解压内容时必须要密码。
+            encrypted = any(i.compress_type == 99 or (i.flag_bits & 0x1)
+                            for i in z.infolist())
+        return {"kind": "zip", "items": items, "note": note,
+                "encrypted": encrypted}
     seven = find_7z()
     if not seven:
         raise RuntimeError("这个包要看内容得有 7-Zip（装一个 7-Zip 就能预览了；"
@@ -9711,32 +9727,54 @@ def arc_list(path: Path) -> dict:
 
 
 def arc_extract_pick(path: Path, names: list, out_dir: Path, password: str = "",
-                     flat: bool = False, beside_if_one: bool = False):
+                     flat: bool = False, beside_if_one: bool = False,
+                     force: bool = False):
     """只把点名的几个挑出来，别的留在包里。
 
     flat=True 就都放到一层；beside_if_one=True 且只出来一个文件时，
     不套文件夹，直接放到压缩包旁边（返回 (个数, 实际位置)）。
+
+    加密条目缺密码 / 密码错时抛 NeedPassword，由服务端转成前端密码框；
+    force=True（用户明确说“没密码，硬试”）时不再弹，按普通失败返回。
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     if zipfile.is_zipfile(path):
         n = 0
         with zipfile.ZipFile(path) as z:
             have = set(z.namelist())
-            used = set()
+            picked = []
             for nm in names:
-                if nm not in have or nm.endswith("/"):
-                    continue
+                if nm in have and not nm.endswith("/"):
+                    picked.append(z.getinfo(nm))
+            # 没给密码且选中的条目里有加密的：先统一要密码，
+            # 避免解到一半才失败、在目标目录留下半截文件。
+            if not force and not password:
+                locked = [i for i in picked
+                          if i.compress_type == 99 or (i.flag_bits & 0x1)]
+                if locked:
+                    raise NeedPassword([path.name], wrong=False, kind="archive")
+            used = set()
+            for info in picked:
+                rel = zip_safe_name(info) or PurePosixPath(info.filename).name
                 if flat:
-                    base = PurePosixPath(nm).name or "文件"
+                    base = PurePosixPath(rel).name or "文件"
                     stem, suf = os.path.splitext(base)
                     cand, k = base, 1
                     while cand in used:          # 平铺时要防重名
                         cand = f"{stem}_{k}{suf}"; k += 1
                     used.add(cand)
-                    with z.open(nm) as src, open(out_dir / cand, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
+                    target = out_dir / cand
                 else:
-                    z.extract(nm, out_dir)
+                    target = out_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    data = _zip_read_member(z, path, info, password)
+                except ValueError as exc:
+                    if not force and _is_password_error_text(str(exc)):
+                        raise NeedPassword([path.name], wrong=bool(password),
+                                           kind="archive")
+                    raise
+                target.write_bytes(data)
                 n += 1
         return _pick_settle(out_dir, n, beside_if_one)
     seven = find_7z()
@@ -9744,9 +9782,17 @@ def arc_extract_pick(path: Path, names: list, out_dir: Path, password: str = "",
         raise RuntimeError("挑着解要靠 7-Zip，装一个再试；现在只能整包解")
     args = [seven, "e" if flat else "x", f"-o{out_dir}", str(path)]
     args += [str(x) for x in names]
-    text = _seven_out(args, password=password)
+    try:
+        text = _seven_out(args, password=password)
+    except RuntimeError as exc:
+        if not force and _is_password_error_text(str(exc)):
+            raise NeedPassword([path.name], wrong=bool(password), kind="archive")
+        raise
     if "Everything is Ok" not in text and os.name == "nt":
-        raise RuntimeError("解压没成功：" + (text.strip().splitlines() or ["未知原因"])[-1][:120])
+        detail = (text.strip().splitlines() or ["未知原因"])[-1][:120]
+        if not force and _is_password_error_text(detail):
+            raise NeedPassword([path.name], wrong=bool(password), kind="archive")
+        raise RuntimeError("解压没成功：" + detail)
     return _pick_settle(out_dir, len(names), beside_if_one)
 
 

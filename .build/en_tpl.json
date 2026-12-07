@@ -175,6 +175,7 @@
  "文档密码不对，再试一次": "Wrong document password, try again",
  "这个压缩包有密码": "This archive is password-protected",
  "这个 Word/Excel 文档有打开密码": "This Word/Excel document has an open password",
+ "这个包有密码，勾选后点解压会先让你输入": "This archive is encrypted. You will be asked for the password when extracting the selected files.",
  "输入密码后解锁": "Enter the password to unlock",
  "输入密码": "Password",
  "没有密码": "No password",

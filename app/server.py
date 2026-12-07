@@ -2242,7 +2242,8 @@ def api_arc_list(body):
     items = info.get("items") or []
     total = sum(i.get("size") or 0 for i in items if not i.get("isdir"))
     return {"kind": info.get("kind"), "items": items[:2000],
-            "count": len(items), "bytes": total, "trunc": len(items) > 2000}
+            "count": len(items), "bytes": total, "trunc": len(items) > 2000,
+            "encrypted": bool(info.get("encrypted"))}
 
 
 def api_arc_pick(body):
@@ -2256,9 +2257,16 @@ def api_arc_pick(body):
         raise ValueError(f"这个包不在了：{f}")
     out = (body.get("out") or "").strip()
     outdir = Path(out) if out else pth.parent / pth.stem
+    pw = (body.get("password") or "").strip()
+    force = bool(body.get("force"))
     try:
-        n, where = F.arc_extract_pick(pth, names, outdir, (body.get("password") or ""),
-                                      bool(body.get("flat")), not bool(out))
+        n, where = F.arc_extract_pick(
+            pth, names, outdir, pw,
+            bool(body.get("flat")), not bool(out), force)
+    except F.NeedPassword as exc:
+        return {"need_password": True, "names": exc.names,
+                "wrong": getattr(exc, "wrong", False),
+                "kind": getattr(exc, "kind", "archive"), "log": ""}
     except RuntimeError as exc:
         raise ValueError(str(exc))
     shown = where.name if Path(where).is_file() else str(where)
