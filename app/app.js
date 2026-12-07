@@ -813,6 +813,43 @@
     document.addEventListener('keydown', e => { if (e.key === 'Escape') shut(); });
   })();
 
+  /* ---------- 回车 = 确定 ----------
+     ① 打开的模态弹窗里，回车点它的主确定按钮（知道了 / 解出来 / 就选这个）。
+     ② 主页面只给密码 / 凭证框开回车：填完密码直接提交对应的加密 / 解锁 / 加密打包。
+        其余主页面参数框（路径、序号、模板、页码等）回车不触发，一律点按钮——
+        那些是批处理、加解密，填表中途误按回车容易直接跑起来。
+     已有自己回车行为的框（目录跳转、筛选、命令、动态密码框），以及勾选/滑块/多行文本/下拉，这里不抢。 */
+  const PW_SUBMIT = {
+    'v-pw': 'vault',        // 保险柜加密
+    'vo-pw': 'vaultopen',   // 解锁密码
+    'vo-rec': 'vaultopen',  // 解锁恢复码
+    'zip-pw': 'zipmake',    // 加密打包
+  };
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.repeat) return;
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const tag = t.tagName;
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (t.closest('.ask-mask')) return;                              // 动态密码框自带回车/取消
+    if (t.closest('#dir-path,#dir-find,#uz-q,#con-cmd')) return;     // 专用框自有回车行为
+    if (tag === 'INPUT' && /^(checkbox|radio|range|number)$/.test(t.type)) return;
+    if (e.defaultPrevented) return;
+
+    // ① 静态弹窗：点弹窗里的主确定按钮
+    const mask = document.querySelector('.doc-mask.is-on');
+    if (mask) {
+      const btn = mask.querySelector('.btn.primary:not([disabled])');
+      if (btn) { e.preventDefault(); btn.click(); }
+      return;
+    }
+    // ② 主页面密码 / 凭证框：回车提交对应操作
+    if (tag === 'INPUT' && PW_SUBMIT[t.id]) {
+      const btn = document.querySelector(`[data-run="${PW_SUBMIT[t.id]}"]`);
+      if (btn && !btn.disabled) { e.preventDefault(); btn.click(); }
+    }
+  });
+
   /* ---------- 选择框 ---------- */
   // 文件夹和文件都用自带的浏览器：系统对话框在这台机器上要走 PowerShell，
   // 等两秒，还弹成英文的「选择文件」。这里一次 scandir 把子目录和文件一起列出来。

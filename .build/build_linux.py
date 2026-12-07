@@ -21,16 +21,20 @@ VER = _py_version()
 
 SKIP = {"ffmpeg.exe", "libsndfile_x64.dll", "WebView2Loader.dll"}
 
+def _cache(p: Path) -> bool:
+    """本地跑出来的字节码缓存，不进发布包。"""
+    return "__pycache__" in p.parts or p.suffix == ".pyc"
+
 def make_payload() -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tar:
         for name in ("filetool.py",):
             tar.add(ROOT / name, arcname=name)
         for p in sorted((ROOT / "pylibs").rglob("*")):
-            if p.is_file():
+            if p.is_file() and not _cache(p):
                 tar.add(p, arcname=str(p.relative_to(ROOT)))
         for p in sorted(APP.rglob("*")):
-            if p.is_file() and p.name not in SKIP:
+            if p.is_file() and p.name not in SKIP and not _cache(p):
                 tar.add(p, arcname=str(p.relative_to(ROOT)))
     return buf.getvalue()
 
