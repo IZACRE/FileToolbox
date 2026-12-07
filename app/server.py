@@ -106,6 +106,28 @@ _CLI_ALIAS = {
 }
 
 
+# 这些参数是敏感信息，后台日志一律打码，不回显原值
+_SENSITIVE = {"password", "recovery", "recovery_code_in", "rec", "pwd", "secret"}
+
+
+def _py_text(fn, kw):
+    """把一次界面操作还原成 Python 函数调用原貌，给后台页看。"""
+    name = getattr(fn, "__name__", "cmd")
+    args = []
+    for k, v in kw.items():
+        if v is None or v == "":
+            continue
+        if k in _SENSITIVE:
+            args.append(f"{k}='***'")
+        elif isinstance(v, bool):
+            args.append(f"{k}={v}")
+        elif isinstance(v, (list, tuple)):
+            args.append(f"{k}=[{', '.join(repr(str(x)) for x in v)}]")
+        else:
+            args.append(f"{k}={v!r}")
+    return f"{name}({', '.join(args)})"
+
+
 def _cli_text(fn, kw):
     """把一次界面操作翻译成一条等价命令行，给后台页看。"""
     name = _CLI_ALIAS.get(getattr(fn, "__name__", ""), getattr(fn, "__name__", "cmd"))
@@ -119,8 +141,8 @@ def _cli_text(fn, kw):
         elif isinstance(v, bool):
             if v:
                 parts.append(f"--{k}")
-        elif k in ("password",):
-            parts.append("--password ***")
+        elif k in _SENSITIVE:
+            parts.append(f"--{k} ***")
         else:
             parts.append(f'"{v}"' if isinstance(v, str) and " " in str(v) else str(v))
     return " ".join(parts)
@@ -132,7 +154,8 @@ def call(fn, **kw):
     这些老函数里到处是 input()，在服务里一调用就会挂住，所以先把 stdin 换成
     空流，让它问不到东西就直接结束 —— 调用方必须把参数备齐。
     """
-    _con_write(f"\n> {_cli_text(fn, kw)}\n")
+    _con_write(f"\n[py] {_py_text(fn, kw)}\n")
+    _con_write(f"> {_cli_text(fn, kw)}\n")
     buf = io.StringIO()
     old_stdin = sys.stdin
     sys.stdin = io.StringIO("")
@@ -148,7 +171,12 @@ def call(fn, **kw):
     except EOFError:
         buf.write("\n这个操作还需要更多参数，界面里没提供，先在命令行版里做。")
     except Exception as exc:
-        buf.write(f"\n出错：{exc}")
+        tb = traceback.extract_tb(exc.__traceback__)
+        loc = ""
+        if tb:
+            fr = tb[-1]
+            loc = f"（{os.path.basename(fr.filename)}:{fr.lineno}）"
+        buf.write(f"\n出错：{exc}{loc}")
         traceback.print_exc()
     finally:
         sys.stdin = old_stdin
@@ -323,10 +351,14 @@ def api_open_vault(body):
     # 数目录里的文件数会误判。只数「这次真写出来的那几个」。
     got = 0
     try:
+        # 直接按本次解锁记下的明文清单核对：记录目录下写出的文件还在不在。
+        # 不能拿「同名文件夹路径」去比对——单文件平铺时记录目录就是柜子父目录，
+        # 两者路径不等会被误判成一个文件都没取出，导致柜子不敢删。
         for item in (F._vault_state().get("open_sets") or []):
-            d = str(item.get("d") or "")
-            if d and Path(d).resolve() == F._vault_open_dir(boxed).resolve():
-                got = sum(1 for r in (item.get("f") or []) if (Path(d) / str(r)).is_file())
+            d = Path(str(item.get("d") or ""))
+            if not str(d):
+                continue
+            got += sum(1 for r in (item.get("f") or []) if (d / str(r)).is_file())
     except Exception:
         got = 0
     if boxed.suffix.lower() == ".fvault" and boxed.is_file():
@@ -1638,8 +1670,10 @@ def api_console_poll(body):
     with _CON_LOCK:
         items = [(s, t) for s, t in _CON_LINES if s > since]
         last = _CON_SEQ
-    return {"seq": last, "text": "".join(t for _s, t in items),
-            "running": _CON_RUNNING}
+    text = "".join(t for _s, t in items)
+    if getattr(F, "OUT_LANG", "zh") == "en":
+        text = _en_punct("\n".join(F._loc(line) for line in text.split("\n")))
+    return {"seq": last, "text": text, "running": _CON_RUNNING}
 
 
 def api_console_clear(_body):
@@ -2367,6 +2401,9 @@ def api_reveal(body):
     raw = (body.get("path") or "").strip().strip('"')
     if not raw:
         raise ValueError("不知道要打开哪")
+    # 兜底：结果文字里路径后面常跟「（N 个覆盖…）」这类说明，前端已剥，这里再剥一次，
+    # 免得把中文说明吃进路径导致误判"位置已经不在了"。
+    raw = re.split(r"[（(]", raw, 1)[0].strip().strip('"')
     q = Path(raw)
     if not q.exists():
         raise ValueError(f"这个位置已经不在了：{raw}")

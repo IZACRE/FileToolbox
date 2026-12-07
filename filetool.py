@@ -58,7 +58,7 @@ import zlib
 from pathlib import Path
 from pathlib import PurePosixPath
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 IS_WIN = os.name == "nt"
 
 # =============================================================================
@@ -180,6 +180,34 @@ def warn(msg: str) -> None:
 
 def info(msg: str) -> None:
     print(f"      {msg}")
+
+
+# ---- 外部引擎命令行回显（后台控制台可见；密码/密钥打码）----
+_EXT_SECRET_SW = re.compile(r'^(-(?:hp|p|P|K))(:?)(.*)$')
+
+
+def _ext_cmd_line(argv: list[str]) -> str:
+    """把外部命令拼成一行可读命令；密码/密钥开关后的取值一律打码，路径原样保留。"""
+    parts: list[str] = []
+    secret_next = False
+    for a in argv:
+        if secret_next:
+            parts.append("***")
+            secret_next = False
+            continue
+        m = _EXT_SECRET_SW.match(a)
+        if m:
+            if m.group(3):
+                a = f"{m.group(1)}{m.group(2)}***"
+            else:
+                secret_next = True      # 开关与值分开传，下一个参数就是密码/密钥
+        parts.append(f'"{a}"' if " " in a else a)
+    return " ".join(parts)
+
+
+def _log_ext(argv: list[str]) -> None:
+    """外部引擎实际要跑的命令行写进后台控制台（敏感值已打码）。"""
+    print(f"[ext] {_ext_cmd_line(argv)}")
 
 
 def ask_yes(question: str, default: bool = False) -> bool:
@@ -499,9 +527,34 @@ _OUT_EN = {
     # 分类
     "图片": "Images", "文档": "Documents", "表格": "Sheets", "压缩包": "Archives",
     "音视频": "Media", "其他": "Others",
+    # 保险柜后台日志
+    "柜子头": "Vault header", "凭据校验": "Credential check",
+    "落地方式": "Layout", "柜内": "Entries", "已写出": "Written",
+    "落地复核通过": "Verification passed", "取出": "Extracted",
+    "密码通过": "password OK", "恢复码通过": "recovery code OK",
+    "指定目录": "custom folder", "还原成同名文件夹": "restore as same-name folder",
+    "单文件平铺到柜子旁边（不套文件夹）": "single file beside the vault (no wrapper folder)",
+    "柜子旁同名文件夹": "same-name folder beside the vault",
+    "覆盖原有同名文件": "overwrote existing",
+    "个条目": "entries", "个文件均已写盘": "files written to disk",
+    "合计": "total", "旧版残留的空文件夹": "legacy empty folder",
 }
 
 _OUT_RULES = [
+    # 保险柜后台日志（带变量整句，先于宽泛规则匹配）
+    (r"柜子头：v(.+?)，kdf=(.+?)，(\d+) 个条目，共 (.+)",
+     r"Vault header: v\1, kdf=\2, \3 entries, \4 total"),
+    (r"凭据校验：密码通过", "Credential check: password OK"),
+    (r"凭据校验：恢复码通过", "Credential check: recovery code OK"),
+    (r"柜内 (\d+) 个条目，共 (.+?)；落地目录：(.+)",
+     r"\1 entries, \2 total; output dir: \3"),
+    (r"已写出：(.+)（(.+?)），覆盖原有同名文件", r"Written: \1 (\2), overwrote existing"),
+    (r"已写出：(.+)（(.+?)），新增", r"Written: \1 (\2), added"),
+    (r"落地复核通过：(\d+) 个文件均已写盘，合计 (.+)",
+     r"Verification passed: \1 files written, \2 total"),
+    (r"已清理旧版残留的空文件夹：(.+)", r"Removed legacy empty folder: \1"),
+    (r"取出 (\d+) 个文件到：(.+)", r"Extracted \1 file(s) to: \2"),
+    (r"（(\d+) 个覆盖了原有的同名文件）", r" (\1 overwrote existing)"),
     (r"缺号 ([\d–\-]+)（共缺 (\d+) 个）", r"missing \1 (\2 missing)"),
     (r"重号 ([^；]+)", r"duplicates \1"),
     (re.compile(r"^(图片|文档|表格|PPT|压缩包|音视频|其他)\s+"),
@@ -564,7 +617,7 @@ def _loc(s):
             hit = new
     m = _OUT_LABEL.match(hit)
     if m and m.group(1) in _OUT_EN:
-        return pad_l + _OUT_EN[m.group(1)] + ": " + m.group(2).strip() + pad_r
+        return pad_l + _OUT_EN[m.group(1)] + ": " + _loc(m.group(2).strip()) + pad_r
     return pad_l + hit + pad_r
 
 
@@ -2701,7 +2754,9 @@ class _OpenSSLEcb:
             raise RuntimeError("openssl 自检失败")
 
     def _raw(self, data: bytes) -> bytes:
-        p = subprocess.run([self.exe, "enc", "-" + self.algo, "-nopad", "-K", self.key.hex()],
+        argv = [self.exe, "enc", "-" + self.algo, "-nopad", "-K", self.key.hex()]
+        _log_ext(argv)
+        p = subprocess.run(argv,
                            input=data, capture_output=True)
         if p.returncode != 0:
             raise RuntimeError(p.stderr.decode("utf-8", "ignore")[:120])
@@ -3525,11 +3580,11 @@ def archiver_encrypt(inputs: list, target_dir: Path, base_name: str, password: s
         if kind == "7z":
             cmd = [exe, "a", "-t7z", "-mhe=on", f"-p{password}", "-mx=5", str(part)] + srcs
         elif kind == "winrar":
-            cmd = [exe, "a", "-r", "-y", "-hp", f"-p{password}", str(part)] + srcs
+            cmd = [exe, "a", "-r", "-y", f"-hp{password}", str(part)] + srcs
         else:
             cmd = [exe, "c", f"-p:{password}", "-y", str(part)] + srcs
         done, msg = _run_pack_tool(cmd)
-        if done and part.exists():
+        if done and part.exists() and part.stat().st_size > 0:
             _commit(part, out)
             note = "，文件名也加密" if kind != "bandizip" else ""
             ok(f"已生成 {out.name}（用 {_ARCH_LABEL[kind]} 加密{note}）")
@@ -3560,6 +3615,11 @@ def archiver_extract(src: Path, out_dir: Path, password: str = "") -> str:
         done, msg = _run_pack_tool(cmd)
         if done:
             return _ARCH_LABEL[kind]
+        low = (msg or "").lower()
+        # 引擎报的是密码问题（缺密码 / 密码错 / 加密包），交回前端弹框要密码，
+        # 而不是笼统报一句“解压失败”。
+        if any(h in low for h in ("password", "encrypted", "enter password", "密码", "加密")):
+            raise NeedPassword([src.name])
         errs.append(f"{_ARCH_LABEL[kind]}: {(msg or '无输出').splitlines()[-1][:120]}")
     raise RuntimeError("解压失败（多半是密码不对）—— " + " ｜ ".join(errs))
 
@@ -3609,6 +3669,7 @@ def _packer_for(fmt: str) -> tuple[str, str]:
 
 def _run_pack_tool(argv: list[str], timeout: int = 1800) -> tuple[bool, str]:
     """压缩软件在无控制台环境里会等 stdin 卡住，统一断开；超时就连它一起收掉。"""
+    _log_ext(argv)
     kw = {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": timeout}
     if os.name == "nt":
         kw["creationflags"] = 0x08000000          # CREATE_NO_WINDOW
@@ -3649,8 +3710,8 @@ def pack_archive(inputs: list, out: Path, fmt: str = "7z", password: str = "") -
                 cmd += [f"-hp{password}"]
             cmd += [str(part)] + srcs
         else:
-            # Bandizip 的格式开关是 -t:7z，不是 7-Zip 那套 -t7z
-            cmd = [exe, "c", f"-t:{fmt}", "-l:5", "-y"]
+            # Bandizip 的格式开关是 -fmt:7z（不是 7-Zip 的 -t7z；-t 在 Bandizip 里是测试完整性）
+            cmd = [exe, "c", f"-fmt:{fmt}", "-l:5", "-y"]
             if password:
                 cmd += [f"-p:{password}"]
             cmd += [str(part)] + srcs
@@ -4332,13 +4393,14 @@ def seven_encrypt(inputs: list, out_7z: Path, password: str, seven: str) -> Path
         out_7z = unique_path(out_7z)
     part = _atomic_target(out_7z)
     cmd = [seven, "a", "-t7z", "-mhe=on", f"-p{password}", "-mx=5", str(part)] + [str(p) for p in inputs]
+    _log_ext(cmd)
     import subprocess
 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"7-Zip 失败：{proc.stderr.strip() or proc.stdout.strip()}")
-        if not part.exists():
+        if not part.exists() or part.stat().st_size == 0:
             raise RuntimeError("7-Zip 没有生成文件")
         _commit(part, out_7z)
     except BaseException:
@@ -5246,6 +5308,7 @@ def cmd_decrypt(args) -> None:
     for item in inputs:
         target = out_dir if out_dir else item.parent
         suffix = item.suffix.lower()
+        extracted = False
         try:
             if suffix == ".toolenc":
                 out_path, flags = toolenc_decrypt(item, target, password, args.name)
@@ -5263,6 +5326,7 @@ def cmd_decrypt(args) -> None:
                 safe = _extract_dir_for(item, target)
                 zip_decrypt(item, safe, password)     # 普通包和 AES 包都走内置，不起外部程序
                 target = safe
+                extracted = True
                 print(f"[完成] 已解压到：{target}")
             elif looks_like_archive(item):
                 # 装了哪个压缩软件，就放开它认识的全部格式：tar / iso / gz / 分卷都走这条
@@ -5277,9 +5341,17 @@ def cmd_decrypt(args) -> None:
                     hint = "" if system_tar() else "（这台机器连系统自带的 tar.exe 都没有，是很老的系统）"
                     die(f"解这种包需要压缩软件：7-Zip / WinRAR / Bandizip 装一个即可{hint}")
                 target = safe
+                extracted = True
                 print(f"[完成] 已解压到：{target}（{used}）")
             else:
                 warn(f"跳过不认识的文件：{item.name}")
+            # 没勾「解完保留压缩包」：解压成功后删掉原包；失败/跳过不删。
+            if extracted and not getattr(args, "keep_archive", False):
+                try:
+                    item.unlink()
+                    print(f"[完成] 已删除原压缩包：{item.name}")
+                except OSError as exc:
+                    warn(f"原压缩包没能自动删掉，请手动删除：{item.name}（{_explain_error(exc)}）")
         except ValueError as exc:
             die(f"{item.name}：{exc}")
         except Exception as exc:
@@ -7648,6 +7720,7 @@ def ext_state() -> dict[str, str]:
 
 
 def _run_tool(argv: list[str], timeout: int | None = None) -> tuple[bool, str]:
+    _log_ext(argv)
     try:
         cp = subprocess.run(argv, capture_output=True, timeout=timeout)
     except Exception as exc:
@@ -7662,6 +7735,7 @@ def _run_tool3(argv: list[str], timeout: int | None = None) -> tuple[int, str, s
     必须分开的原因：PowerShell 的报错总是排在正常输出后面，
     混在一起再取最后一行，中文提示就会被英文报错顶掉。
     """
+    _log_ext(argv)
     try:
         cp = subprocess.run(argv, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -7985,6 +8059,8 @@ foreach ($row in $lines) {
     })
     out = err = ""
     try:
+        _log_ext(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                  "Bypass", "-EncodedCommand", "<内联脚本>"])
         cp = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
              "-EncodedCommand", b64],
@@ -8173,7 +8249,7 @@ def cmd_imgzip(args) -> None:
         dst = unique_path(_d) if _d.exists() else _d
         okk, msg = _run_tool([mg, str(src), "-auto-orient", "-resize", f"{side}x{side}>",
                               "-quality", str(quality), str(dst)], timeout=120)
-        if okk and dst.exists():
+        if okk and dst.exists() and dst.stat().st_size > 0:
             done += 1
             before += src.stat().st_size
             after += dst.stat().st_size
@@ -8998,7 +9074,7 @@ def cmd_ocr(args) -> None:
         base = src.with_suffix("")
         okk, msg = _run_tool([t, str(src), str(base), "-l", lang], timeout=300)
         txt_file = base.with_suffix(".txt")
-        if okk and txt_file.exists():
+        if okk and txt_file.exists() and txt_file.stat().st_size > 0:
             merged.append(f"===== {src.name} =====")
             merged.append(txt_file.read_text(encoding="utf-8", errors="ignore").strip())
             merged.append("")
@@ -9376,6 +9452,8 @@ def cmd_xlsx_merge(args) -> None:
 
     if not header:
         die("这些表都是空的，没东西可合并")
+    if not rows_all:
+        die("这些表都没有可合并的数据行（只有表头或全空）")
 
     wb_out = openpyxl.Workbook()
     ws = wb_out.active
@@ -9516,15 +9594,21 @@ def _seven_out(args: list, password: str = "", timeout: int = 300) -> str:
     if password:
         cmd.insert(1, f"-p{password}")
     cmd.insert(1, "-y")
+    _log_ext(cmd)
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        timeout=timeout)
     raw = p.stdout or b""
     for enc in ("utf-8", "mbcs" if os.name == "nt" else "utf-8", "gbk"):
         try:
-            return raw.decode(enc)
+            out = raw.decode(enc)
+            break
         except Exception:
             continue
-    return raw.decode("utf-8", "replace")
+    else:
+        out = raw.decode("utf-8", "replace")
+    if p.returncode != 0:
+        raise RuntimeError((out.strip().splitlines() or ["压缩软件返回错误"])[-1][:160])
+    return out
 
 
 def arc_list(path: Path) -> dict:
@@ -9846,7 +9930,7 @@ def cmd_topdf(args) -> None:
                 msg = msg2 if not okk else ""
             finally:
                 shutil.rmtree(tmpdir, ignore_errors=True)
-        if okk and target.exists():
+        if okk and target.exists() and target.stat().st_size > 0:
             done += 1
             if first_out is None:
                 first_out = target
@@ -10488,6 +10572,19 @@ def _new_recovery_code() -> str:
     return "-".join(raw[i:i + 4] for i in range(0, len(raw), 4))
 
 
+_REC_ALPHA = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+
+
+def _looks_recovery_code(s: str) -> bool:
+    """贴进密码框的内容看着像恢复码（24 位 base32，横线空格不算）。
+
+    恢复码是 6 组 ×4 位；用户常常懒得切到恢复码框，直接把整串贴进密码框，
+    这里认出来就按恢复码走，不用再来回切。
+    """
+    norm = "".join(ch for ch in str(s).upper() if ch.isalnum())
+    return len(norm) == 24 and all(c in _REC_ALPHA for c in norm)
+
+
 def _vault_rec_key(code: str, salt: bytes, iters: int) -> bytes:
     """恢复码 → 32 字节。去掉横线、全大写，手抄时多打的空格横线都不影响。"""
     norm = "".join(ch for ch in str(code).upper() if ch.isalnum())
@@ -10498,6 +10595,10 @@ def _vault_rec_key(code: str, salt: bytes, iters: int) -> bytes:
 
 def _vault_load(container: Path, password: str,
                 recovery: str | None = None) -> tuple[dict, bytes]:
+    # 密码框里贴的若是恢复码，自动挪到恢复码通道，别让用户再切一次框
+    if password and _looks_recovery_code(password):
+        recovery = recovery or password
+        password = ""
     with open(container, "rb") as f:
         if f.read(8) != _VAULT_MAGIC:
             raise RuntimeError("这不是保险柜文件（文件头不对）")
@@ -10507,6 +10608,10 @@ def _vault_load(container: Path, password: str,
         hdr = json.loads(f.read(ln).decode("utf-8"))
     want = hdr["verifier"]
     master = None
+    _files = hdr.get("files", [])
+    _total = sum(e.get("s", 0) for e in _files)
+    info(f"柜子头：v{hdr.get('v')}，kdf={hdr.get('kdf', 'pbkdf2')}，"
+         f"{len(_files)} 个条目，共 {_vault_human(_total)}")
 
     # ① 先按密码开
     if password:
@@ -10519,6 +10624,7 @@ def _vault_load(container: Path, password: str,
                               p=int(hdr.get("p") or 0))
             if _vault_h(m, b"verify")[:8].hex() == want:
                 master = m
+                info("凭据校验：密码通过")
         except Exception:
             master = None
 
@@ -10532,6 +10638,7 @@ def _vault_load(container: Path, password: str,
                          zip(bytes.fromhex(hdr["rec_sealed"]), rkey))
             if _vault_h(cand, b"verify")[:8].hex() == want:
                 master = cand
+                info("凭据校验：恢复码通过")
         except Exception:
             master = None
 
@@ -10835,14 +10942,17 @@ def _vault_extract(container: Path, master: bytes, entries: list[dict],
     done_base = 0
     rels: list[str] = []
     over = 0
+    info(f"柜内 {len(entries)} 个条目，共 {_vault_human(all_bytes)}；落地目录：{out_dir}")
     with open(container, "rb") as f:
         for e in entries:
             rel = _vault_out_rel(e["n"])
             if strip_top and rel.startswith(strip_top + "/"):
                 rel = rel[len(strip_top) + 1:]
             dest = out_dir / rel
+            existed = False
             try:
                 if dest.exists():
+                    existed = True
                     over += 1
             except OSError:
                 pass
@@ -10857,11 +10967,39 @@ def _vault_extract(container: Path, master: bytes, entries: list[dict],
                 raise
             total += e["s"]
             done_base += e["s"]
+            info(f"  已写出：{rel}（{_vault_human(e['s'])}）"
+                 + ("，覆盖原有同名文件" if existed else "，新增"))
     _progress_end()
+    # 落地复核：文件没真正写盘就别报完成。以前出现过「提示取出成功、目录却是空的」，
+    # 多半是安全软件拦了写入或目标目录只读；这种情况当场报错，不让用户对着空目录找。
+    missing = [r for r in rels
+               if not (out_dir / r).is_file() or (out_dir / r).stat().st_size == 0]
+    if missing:
+        raise RuntimeError(f"有 {len(missing)} 个文件没落盘（目录只读或被安全软件拦截）：{missing[0]}")
+    info(f"落地复核通过：{len(entries)} 个文件均已写盘，合计 {_vault_human(total)}")
     if note is not None:
         note["rels"] = rels
         note["over"] = over
     return len(entries), total
+
+
+def _cleanup_empty_legacy_dir(container: Path) -> None:
+    """单文件平铺时，清掉旧版本留下的同名空文件夹残留。
+
+    旧逻辑会给单文件也套一层同名文件夹；改成平铺后，旧空壳不会自动消失。
+    只删「空」的同名文件夹，里面只要有东西（用户自己的文件或子目录）就保留。
+    """
+    cand = container.parent / container.stem
+    try:
+        if not cand.is_dir():
+            return
+        if not any(cand.iterdir()):
+            cand.rmdir()
+            info(f"已清理旧版残留的空文件夹：{cand.name}")
+        else:
+            info(f"旁边有同名文件夹「{cand.name}」，里面有内容，未自动删除")
+    except OSError:
+        pass
 
 
 def _vault_open_dir(container: Path) -> Path:
@@ -11051,18 +11189,24 @@ def cmd_vault(args) -> None:
         top = _vault_vault_top(picks)
         if getattr(args, "out", None):
             out_dir = Path(args.out).expanduser()
+            info("落地方式：指定目录")
         elif top:
             # 柜子装的是一个文件夹，就直接还原成那个文件夹本身
             out_dir = container.parent / top
             out_dir.mkdir(parents=True, exist_ok=True)
+            info("落地方式：还原成同名文件夹")
         elif len(picks) == 1 and "/" not in _vault_out_rel(picks[0]["n"]):
             # 柜子里就一个文件：解回柜子旁边，不要再套一层同名文件夹
             out_dir = container.parent
+            info("落地方式：单文件平铺到柜子旁边（不套文件夹）")
         else:
             out_dir = _vault_open_dir(container)
+            info("落地方式：柜子旁同名文件夹")
         note: dict = {}
         n, total = _vault_extract(container, master, picks, out_dir, note=note,
                                   strip_top=top)
+        if not top and len(picks) == 1 and "/" not in _vault_out_rel(picks[0]["n"]):
+            _cleanup_empty_legacy_dir(container)
         extra = f"（{note['over']} 个覆盖了原有的同名文件）" if note.get("over") else ""
         ok(f"取出 {n} 个文件到：{out_dir}{extra}")
         _vault_note_open(out_dir, note.get("rels") or [])
@@ -12150,7 +12294,7 @@ def cmd_menu(args) -> None:
                                     [so, "--headless", "--norestore", "--convert-to", "docx",
                                      "--outdir", str(src.parent), str(src)], timeout=600)
                                 new = src.with_suffix(".docx")
-                                if done_ok and new.exists():
+                                if done_ok and new.exists() and new.stat().st_size > 0:
                                     if str(new) not in picked:
                                         picked.append(str(new))
                                     print(f"   已转换：{src.name} → {new.name}")
@@ -12643,7 +12787,9 @@ def _arc_needs_password(p: Path) -> bool:
         except Exception:
             return True
     if suf in (".7z", ".rar"):
-        return True
+        # 头里没有可靠的加密标志可直接读，预先下结论只会把无密码包也误弹密码框。
+        # 先按无密码试解；真加密时由压缩软件报错，archiver_extract 再抛 NeedPassword。
+        return False
     return False
 
 

@@ -213,10 +213,10 @@
       if (m) tagged.push(m[1]);
     });
     const rest = [];
-    (text.match(/[A-Za-z]:\\[^\r\n"'<>|*?，。；、]+/g) || []).forEach((x) => rest.push(x));
-    (text.match(/\\\\[^\r\n"'<>|*?，。；、]+/g) || []).forEach((x) => rest.push(x));
-    (text.match(/\/(?:[^\s"'<>|*?，。；、\\/]+\/)+[^\s"'<>|*?，。；、\\/]+/g) || []).forEach((x) => rest.push(x));
-    const clean = (x) => String(x).trim().replace(/[。，；、)\]]+$/, '');
+    (text.match(/[A-Za-z]:\\[^\r\n"'<>|*?，。；、()（）]+/g) || []).forEach((x) => rest.push(x));
+    (text.match(/\\\\[^\r\n"'<>|*?，。；、()（）]+/g) || []).forEach((x) => rest.push(x));
+    (text.match(/\/(?:[^\s"'<>|*?，。；、\\/()（）]+\/)+[^\s"'<>|*?，。；、\\/()（）]+/g) || []).forEach((x) => rest.push(x));
+    const clean = (x) => String(x).trim().replace(/[。，；、)）\]]+$/, '');
     const looks = (x) => x && /[\\/]/.test(x) && !/[；，。、]/.test(x);
     const t = tagged.map(clean).filter(looks);
     if (t.length) return t[t.length - 1];
@@ -2607,8 +2607,9 @@
 
     // 用了恢复码，或者已经在框里填了密码：直接开
     if (rec || typed) {
+      const typedRec = looksRecoveryCode(typed) ? typed : '';
       await run('解锁', async () => (await api('/api/vault/open', {
-        container: box, password: typed, recovery: rec, out,
+        container: box, password: typedRec ? '' : typed, recovery: rec || typedRec, out,
       })).log);
       return;
     }
@@ -3532,6 +3533,12 @@
     return typeof p === 'string' && /^[A-Za-z]:[\\/]|^\\\\|^\//.test(p);
   }
 
+  /* 看着像恢复码：24 位 base32（横线空格不计）。贴进密码框也能直接开。 */
+  function looksRecoveryCode(s) {
+    const n = (s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return n.length === 24 && /^[A-Z2-7]{24}$/.test(n);
+  }
+
   /* 拖一个 .fvault 进来，或者点「解锁解出」都走这里：
      问密码 → 开柜 → 错了再问。返回给 run() 的文字。 */
   async function openVaultFlow(box) {
@@ -3544,7 +3551,10 @@
       if (pw === null) return '已经取消，柜子没动';
       if (!pw) { log('柜子必须有密码才能开', 'l-err'); return ''; }
       try {
-        const j = await api('/api/vault/open', { container: box, password: pw });
+        const rec = looksRecoveryCode(pw) ? pw : null;
+        const j = await api('/api/vault/open', {
+          container: box, password: rec ? '' : pw, recovery: rec,
+        });
         return j.log;
       } catch (e) {
         if (/密码|口令|password|校验|MAC/i.test(e.message || '')) { wrong = true; continue; }
