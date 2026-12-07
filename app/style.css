@@ -2018,6 +2018,14 @@ body.dark .seg-btn.is-on { background: rgba(255, 255, 255, .13); }
 body.dark .orderlist li, body.dark .filelist li, body.dark .dir-row { border-color: #202a35; }
 body.dark .dir-row:hover { background: rgba(255, 255, 255, .06); }
 body.dark .dir-list { border-color: #2b3644; }
+/* 键值表（自检 / 系统配置 / 磁盘测速）：亮色是白底，暗色必须换成深底浅字，
+   否则行底仍为 #fff、值却用了暗色浅灰，会糊成一片看不清。 */
+body.dark .kv { background: var(--line-2); }
+body.dark .kv-row { background: rgba(255, 255, 255, .03); }
+body.dark .kv-row:nth-child(odd) { background: rgba(255, 255, 255, .055); }
+body.dark .kv-k { color: var(--dim); }
+body.dark .kv-v { color: var(--ink-2); }
+body.dark .kv-full .kv-v { color: var(--ink); }
 body.dark .pill.ok, body.dark .pill.busy {
   background: rgba(var(--brand-rgb, 18, 165, 148), .9);
   color: #05201d;

@@ -1234,7 +1234,18 @@
       items.forEach(it => { plugOn[it.key] = !!it.on; });
       const canMg = !!plugOn.magick;
       const mgGroup = $('#im-to .mg-only');
-      if (mgGroup) mgGroup.disabled = !canMg;
+      if (mgGroup) {
+        // 没装 ImageMagick 时整组隐藏（WEBP/PSD 等 Windows 内置 GDI+ 不支持），
+        // 不能只灰着让用户选了才报错；若当前选中的正是扩展格式，回退到 JPG。
+        mgGroup.disabled = !canMg;
+        mgGroup.hidden = !canMg;
+        if (!canMg) {
+          const imSel = $('#im-to');
+          if (imSel && mgGroup.querySelector('option[value="' + imSel.value + '"]')) {
+            imSel.value = 'jpg';
+          }
+        }
+      }
       const live = items.filter(i => i.on);
       const miss = items.filter(i => !i.on);
       if (!items.length) { box.textContent = '这台机器没认出能借用的软件，内置的照样能用。'; return; }

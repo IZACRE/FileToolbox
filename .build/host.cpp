@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 // REFIID 是引用，GUID 结构体没有 ==，不能比地址；必须按内容 memcmp
 static bool iid_eq(REFIID a, REFIID b) {
@@ -246,6 +247,190 @@ static bool g_dpi_aware = false;   // 进程是否真的被系统认成 DPI 感�
 static void apply_scale(HWND h);   // 定义在后面，构造函数里要用
 static void sync_bounds(HWND h);
 
+// ---------- 启动 LOGO 画面 ----------
+// 解压运行时、起本地服务、WebView2 首屏渲染都要等，期间主窗口还是白底。
+// 用独立线程先弹一个无边框 LOGO 窗，自己跑消息泵和旋转动画；网页首次导航完成后
+// 由 NavDone 通知关闭。任何一步失败都不影响主流程，另有 30 秒超时兜底，避免卡死。
+static HANDLE g_splashEvt = NULL;
+static HANDLE g_splashThread = NULL;
+static volatile LONG g_splashClosed = 0;
+static HICON g_splashIcon = NULL;
+static int g_splashDpi = 96;
+
+static void close_splash() {
+    if (InterlockedExchange(&g_splashClosed, 1) == 0 && g_splashEvt)
+        SetEvent(g_splashEvt);
+}
+
+class NavDone : public ICoreWebView2NavigationCompletedEventHandler {
+    LONG ref_ = 1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown ||
+            riid == IID_ICoreWebView2NavigationCompletedEventHandler) {
+            *ppv = static_cast<ICoreWebView2NavigationCompletedEventHandler *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG c = InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return (ULONG)c;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *sender,
+                                    ICoreWebView2NavigationCompletedEventArgs *args) override {
+        (void)sender;
+        (void)args;
+        close_splash();
+        return S_OK;
+    }
+};
+
+static LRESULT CALLBACK splash_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)GetTickCount64());
+        SetTimer(h, 1, 30, NULL);
+        return 0;
+    case WM_TIMER: {
+        bool done = false;
+        if (g_splashEvt && WaitForSingleObject(g_splashEvt, 0) == WAIT_OBJECT_0)
+            done = true;
+        LONG_PTR t0 = GetWindowLongPtrW(h, GWLP_USERDATA);
+        if (!done && t0 && GetTickCount64() - (ULONG64)t0 > 30000)
+            done = true;
+        if (done) {
+            KillTimer(h, 1);
+            DestroyWindow(h);
+        } else {
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        int W = rc.right, H = rc.bottom;
+        HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+        SetBkMode(hdc, TRANSPARENT);
+
+        int isz = MulDiv(92, g_splashDpi, 96);
+        int ix = (W - isz) / 2;
+        int iy = MulDiv(30, g_splashDpi, 96);
+        if (g_splashIcon)
+            DrawIconEx(hdc, ix, iy, g_splashIcon, isz, isz, 0, NULL, DI_NORMAL);
+
+        HFONT fTitle = CreateFontW(MulDiv(20, g_splashDpi, 96), 0, 0, 0,
+            FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
+            L"Microsoft YaHei UI");
+        HFONT oldf = (HFONT)SelectObject(hdc, fTitle);
+        SetTextColor(hdc, RGB(31, 41, 55));
+        RECT tr = {0, MulDiv(132, g_splashDpi, 96), W, MulDiv(162, g_splashDpi, 96)};
+        DrawTextW(hdc, L"FileToolbox", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldf);
+        DeleteObject(fTitle);
+
+        HFONT fSub = CreateFontW(MulDiv(12, g_splashDpi, 96), 0, 0, 0,
+            FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
+            L"Microsoft YaHei UI");
+        oldf = (HFONT)SelectObject(hdc, fSub);
+        SetTextColor(hdc, RGB(107, 114, 128));
+        RECT sr = {0, MulDiv(164, g_splashDpi, 96), W, MulDiv(186, g_splashDpi, 96)};
+        DrawTextW(hdc, L"正在启动，请稍候…", -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldf);
+        DeleteObject(fSub);
+
+        int r = MulDiv(11, g_splashDpi, 96);
+        int cx = W / 2, cy = MulDiv(210, g_splashDpi, 96);
+        int penW = MulDiv(3, g_splashDpi, 96);
+        HPEN pBg = CreatePen(PS_SOLID, penW, RGB(229, 231, 235));
+        HPEN pFg = CreatePen(PS_SOLID, penW, RGB(13, 148, 136));
+        HGDIOBJ oldpen = SelectObject(hdc, pBg);
+        HBRUSH oldbr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+        SelectObject(hdc, pFg);
+        int ang = (int)((GetTickCount() / 12) % 360);
+        double a0 = (ang - 90) * 3.14159265358979 / 180.0;
+        double a1 = (ang - 90 + 270) * 3.14159265358979 / 180.0;
+        int x0 = cx + (int)(r * cos(a0)), y0 = cy + (int)(r * sin(a0));
+        int x1 = cx + (int)(r * cos(a1)), y1 = cy + (int)(r * sin(a1));
+        Arc(hdc, cx - r, cy - r, cx + r, cy + r, x0, y0, x1, y1);
+        SelectObject(hdc, oldpen);
+        SelectObject(hdc, oldbr);
+        DeleteObject(pBg);
+        DeleteObject(pFg);
+
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static DWORD WINAPI splash_thread(LPVOID param) {
+    HINSTANCE inst = (HINSTANCE)param;
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = splash_wndproc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+    wc.lpszClassName = L"FileToolboxSplash";
+    RegisterClassW(&wc);
+
+    int W = MulDiv(340, g_splashDpi, 96);
+    int H = MulDiv(250, g_splashDpi, 96);
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+    RECT wa;
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+        x = wa.left + ((wa.right - wa.left) - W) / 2;
+        y = wa.top + ((wa.bottom - wa.top) - H) / 2;
+    }
+    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        L"FileToolboxSplash", L"", WS_POPUP | WS_VISIBLE,
+        x, y, W, H, NULL, NULL, inst, NULL);
+    if (!h) return 0;
+
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    return 0;
+}
+
+static void start_splash(HINSTANCE inst) {
+    if (g_splashThread) return;
+    HDC hdc = GetDC(NULL);
+    if (hdc) {
+        int d = GetDeviceCaps(hdc, LOGPIXELSX);
+        ReleaseDC(NULL, hdc);
+        if (d >= 96) g_splashDpi = d;
+    }
+    g_splashIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        MulDiv(92, g_splashDpi, 96), MulDiv(92, g_splashDpi, 96), LR_DEFAULTCOLOR);
+    g_splashEvt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_splashThread = CreateThread(NULL, 0, splash_thread, inst, 0, NULL);
+    if (!g_splashThread) {
+        if (g_splashEvt) { CloseHandle(g_splashEvt); g_splashEvt = NULL; }
+    }
+}
+
 // ---------- 把拖进来的路径发给网页 ----------
 static void js_escape(const wchar_t *in, wchar_t *out, size_t cap) {
     size_t j = 0;
@@ -476,6 +661,11 @@ public:
             diag(L"allow-external-drop: qi=0x%08X 失败，控件不支持，走备用方案", (unsigned)hq);
         }
 
+        if (g_view) {
+            EventRegistrationToken navTok;
+            HRESULT hrNav = g_view->add_NavigationCompleted(new NavDone(), &navTok);
+            diag(L"nav-completed add=0x%08X", (unsigned)hrNav);
+        }
         if (g_view && g_url) g_view->Navigate(g_url);
         // 控制器一就绪就先挂一次，不等 1.8 秒定时器
         register_drop_children(g_hwnd);
@@ -1050,6 +1240,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         CloseHandle(mtx);
         return 0;
     }
+
+    // 先弹 LOGO 启动画面：解压运行时、起服务、首屏渲染期间都有反馈
+    start_splash(inst);
 
     wchar_t py[MAX_PATH * 2], entry[MAX_PATH * 2];
     _snwprintf_s(py, _countof(py), _TRUNCATE, L"%s\\runtime\\python.exe", root);

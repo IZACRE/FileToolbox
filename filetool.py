@@ -5345,6 +5345,9 @@ def cmd_decrypt(args) -> None:
         suffix = item.suffix.lower()
         extracted = False
         remove_source = True     # 解压成功后是否按“删除原包”处理；Office 去密码保留原件
+        safe = None              # 本次解压实际落到的子目录（可能是压缩软件提前建的）
+        safe_pre = False         # 该目录在解压前是否已存在（区分用户旧目录，不能删）
+        pw_failed = False        # 本次是否因缺密码/密码错而中止（用于清理空壳目录）
         try:
             if suffix == ".toolenc":
                 out_path, flags = toolenc_decrypt(item, target, password, args.name)
@@ -5370,6 +5373,7 @@ def cmd_decrypt(args) -> None:
             elif suffix == ".zip" or _zip_encrypted(item) is True:
                 # 普通 zip、AES/ZipCrypto 加密 zip，以及改了后缀的加密 zip，都走内置解压
                 safe = _extract_dir_for(item, target)
+                safe_pre = safe.exists()
                 zip_decrypt(item, safe, password)
                 target = safe
                 extracted = True
@@ -5377,6 +5381,7 @@ def cmd_decrypt(args) -> None:
             elif looks_like_archive(item):
                 # 装了哪个压缩软件，就放开它认识的全部格式：tar / iso / gz / 分卷都走这条
                 safe = _extract_dir_for(item, target)
+                safe_pre = safe.exists()
                 used = ""
                 if find_archivers():
                     used = archiver_extract(item, safe, password)
@@ -5404,6 +5409,7 @@ def cmd_decrypt(args) -> None:
                     warn(f"原压缩包没能自动删掉，请手动删除：{item.name}（{_explain_error(exc)}）")
         except NeedPassword:
             # 密码异常必须冒泡给服务端，由前端弹框；不能被下面的宽 except 吞掉
+            pw_failed = True
             raise
         except ValueError as exc:
             # 内置 zip（AES/ZipCrypto）或 Office 解密缺密码/密码错时抛 ValueError，
@@ -5411,6 +5417,7 @@ def cmd_decrypt(args) -> None:
             if (getattr(args, "no_prompt", False)
                     and not getattr(args, "force", False)
                     and _is_password_error_text(str(exc))):
+                pw_failed = True
                 kind = "office" if _has_office_encryption(item) else "archive"
                 raise NeedPassword([item.name], wrong=bool(password), kind=kind)
             die(f"{item.name}：{exc}")
@@ -5425,8 +5432,19 @@ def cmd_decrypt(args) -> None:
                     and not getattr(args, "force", False)
                     and (_is_password_error_text(detail)
                          or _is_password_error_text(str(exc)))):
+                pw_failed = True
                 kind = "office" if _has_office_encryption(item) else "archive"
                 raise NeedPassword([item.name], wrong=bool(password), kind=kind)
+        finally:
+            # 缺密码/密码错时，压缩软件或内置解压可能已经建好空输出目录。
+            # 只删“本次新建且仍为空”的目录：用户原有目录（safe_pre）和有内容的
+            # 目录绝不动。这样第二次带密码重试时不会因撞名生成 (1) 文件夹。
+            if pw_failed and safe is not None and not safe_pre:
+                try:
+                    if safe.is_dir() and not any(safe.iterdir()):
+                        safe.rmdir()
+                except OSError:
+                    pass
     if inputs:
         open_out(inputs[-1].parent if not out_dir else out_dir)
 
@@ -8241,11 +8259,11 @@ def cmd_imgconv(args) -> None:
     if not to:
         to = _in(" 转成什么格式？jpg / png / bmp / gif / tif（回车=jpg）：").strip().lower().lstrip(".") or "jpg"
     if to not in _IMG_TO and not (mg and to in _MG_TO):
-        tip = "jpg / png / bmp / gif / tif / webp"
+        tip = "jpg / png / bmp / gif / tif"
         if mg:
-            tip += " / psd / tga / dds / ico / exr / hdr / ppm"
+            tip += " / webp / psd / tga / dds / ico / exr / hdr / ppm"
         else:
-            tip += "（装了 ImageMagick 还能转 psd / tga / dds / ico / exr / hdr / ppm）"
+            tip += "（装了 ImageMagick 还能转 webp / psd / tga / dds / ico / exr / hdr / ppm）"
         die(f"不支持的格式：{to}（可选 {tip}）")
     ext = _IMG_TO[to][2] if to in _IMG_TO else _MG_TO[to]
     side = int(getattr(args, "side", None) or 0)
@@ -8284,8 +8302,10 @@ def cmd_imgconv(args) -> None:
                     cmd = [mg, str(src), "-auto-orient"]
                     if side:
                         cmd += ["-resize", f"{side}x{side}>"]
+                    if to in ("jpg", "jpeg", "webp"):
+                        cmd += ["-quality", str(quality)]
                     if to in ("jpg", "jpeg"):
-                        cmd += ["-quality", str(quality), "-background", "white", "-alpha", "remove"]
+                        cmd += ["-background", "white", "-alpha", "remove"]
                     cmd.append(str(dst))
                     good, msg = _run_tool(cmd, timeout=180)
                     if not good or not dst.exists():

@@ -1835,8 +1835,23 @@ def api_img(body):
     quality = int(body.get("quality") or 88)
     if not 1 <= quality <= 100:
         raise ValueError("质量要在 1 到 100 之间")
+    # 内置 Windows GDI+ 只编码 jpg/png/bmp/gif/tif；WEBP/PSD 等必须有 ImageMagick。
+    # 前端在没装 IM 时已隐藏这些选项，这里再兜底，避免绕过界面直接调接口得到笼统报错。
+    mg_only = {"webp", "psd", "tga", "dds", "ico", "exr", "hdr"}
+    has_mg = False
+    try:
+        has_mg = bool(F.ext_state().get("magick"))
+    except Exception:
+        has_mg = False
     if to not in ("jpg", "png", "bmp", "gif", "tif"):
-        raise ValueError("只支持转 jpg / png / bmp / gif / tif")
+        # 扩展格式（WEBP/PSD…）只有检测到 ImageMagick 才放行，交给 cmd_imgconv 走 IM；
+        # 没装时给明确提示，而不是笼统的“只支持 jpg…”。
+        if not (has_mg and to in mg_only):
+            if to in mg_only:
+                raise ValueError(
+                    f"这台电脑没装 ImageMagick，不能转 {to.upper()}；"
+                    "可改用 JPG / PNG，或在「设置 - 插件」里安装 ImageMagick")
+            raise ValueError("只支持转 jpg / png / bmp / gif / tif")
 
     imgs = _collect_imgs(paths)
     if not imgs:
