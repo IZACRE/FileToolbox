@@ -26,6 +26,10 @@ import traceback
 import webbrowser
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# 本机回环直连，不让系统代理（加速器 / VPN）把 127.0.0.1 的请求拐走
+os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost,::1")
+os.environ.setdefault("no_proxy", "127.0.0.1,localhost,::1")
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent     # .../app
@@ -1497,8 +1501,8 @@ _BYE_SEQ = 0            # 每次喊 bye 自增；期间只要收到心跳就作�
 
 def api_bye(_body):
     """窗口关掉时前端会喊一嗓子。
-    但 F5 刷新也会触发 pagehide，所以不当场退出：
-    等 1.5 秒，这段时间里没有新页面来打招呼，才真的收摊。"""
+    但 F5 刷新、切语言整页跳转也会触发 pagehide，所以不当场退出：
+    等 7 秒（长于 5 秒心跳周期），新页面打过招呼就不退了。"""
     global _BYE_SEQ
     import threading as _th
     _BYE_SEQ += 1
@@ -1512,7 +1516,7 @@ def api_bye(_body):
         except Exception:
             pass
 
-    _th.Timer(1.5, _die).start()
+    _th.Timer(7.0, _die).start()
     return {"bye": True}
 
 

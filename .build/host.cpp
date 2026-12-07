@@ -236,6 +236,46 @@ static bool g_dpi_aware = false;   // 进程是否真的被系统认成 DPI 感�
 static void apply_scale(HWND h);   // 定义在后面，构造函数里要用
 static void sync_bounds(HWND h);
 
+// ---------- WebView2 环境选项：禁用系统代理，本地回环直连 ----------
+// 加速器 / VPN 开了系统代理后，127.0.0.1 的本地请求会被代理拐走，
+// 表现为卡顿、连接拒绝、拖放失灵。这个工具纯本地、不联网，直接不让内核走代理。
+static const IID IID_ENV_OPTIONS =
+    {0x2fde08a8, 0x1e9a, 0x4766, {0x8c, 0x05, 0x95, 0xa9, 0xce, 0xb9, 0xd1, 0xc5}};
+
+class EnvOptions : public ICoreWebView2EnvironmentOptions {
+    LONG ref_ = 1;
+    wchar_t *args_ = nullptr;
+public:
+    EnvOptions() { args_ = _wcsdup(L"--no-proxy-server"); }
+    ~EnvOptions() { free(args_); }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ENV_OPTIONS) {
+            *ppv = static_cast<ICoreWebView2EnvironmentOptions *>(this);
+            AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG c = InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return c;
+    }
+    HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR *v) override {
+        *v = args_ ? _wcsdup(args_) : _wcsdup(L""); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR v) override {
+        free(args_); args_ = v ? _wcsdup(v) : nullptr; return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Language(LPWSTR *v) override { *v = nullptr; return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR *v) override { *v = nullptr; return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL *a) override { *a = FALSE; return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL) override { return S_OK; }
+};
+
 // ---------- 把拖进来的路径发给网页 ----------
 static void js_escape(const wchar_t *in, wchar_t *out, size_t cap) {
     size_t j = 0;
@@ -1149,7 +1189,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         TerminateProcess(pi.hProcess, 1);
         fail(L"WebView2Loader.dll 版本不对。");
     }
-    g_create_env(nullptr, root, nullptr, new EnvDone());
+    g_create_env(nullptr, root, new EnvOptions(), new EnvDone());
 
     // 关键：注册拖放，窗口自己接 Windows 给的真路径。
     // 三条通道一起上，因为 WebView2 那层的表现不稳定：

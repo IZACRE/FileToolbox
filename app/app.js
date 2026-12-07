@@ -3847,7 +3847,8 @@
   if (window.chrome && window.chrome.webview
       && typeof window.chrome.webview.addEventListener === 'function') {
     window.chrome.webview.addEventListener('message', (e) => {
-      const d = e && e.data;
+      let d = e && e.data;
+      if (typeof d === 'string') { try { d = JSON.parse(d); } catch { return; } }
       if (!d) return;
       if (d.type === 'drag-enter') { showVeil(true); return; }
       if (d.type === 'drag-leave') { showVeil(false); return; }
@@ -4395,6 +4396,8 @@
 
   (async () => {
     if (logEl) logEl.dataset.empty = '1';
+    // 整页跳转 / 刷新回来先打个招呼，取消后端可能挂着的待退出定时器
+    api('/api/ping').catch(() => {});
     go('batch');
     try {
       const info = await api('/api/info');
