@@ -12,6 +12,12 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
+
+// REFIID 是引用，GUID 结构体没有 ==，不能比地址；必须按内容 memcmp
+static bool iid_eq(REFIID a, REFIID b) {
+    return memcmp(&a, &b, sizeof(IID)) == 0;
+}
 
 #define PAYLOAD_MAGIC  0x3142544659585A4CULL   // "LZXYFTB1" 反写，只是个别名而已
 #define APP_VER        L"1"
@@ -240,46 +246,6 @@ static bool g_dpi_aware = false;   // 进程是否真的被系统认成 DPI 感�
 static void apply_scale(HWND h);   // 定义在后面，构造函数里要用
 static void sync_bounds(HWND h);
 
-// ---------- WebView2 环境选项：禁用系统代理，本地回环直连 ----------
-// 加速器 / VPN 开了系统代理后，127.0.0.1 的本地请求会被代理拐走，
-// 表现为卡顿、连接拒绝、拖放失灵。这个工具纯本地、不联网，直接不让内核走代理。
-static const IID IID_ENV_OPTIONS =
-    {0x2fde08a8, 0x1e9a, 0x4766, {0x8c, 0x05, 0x95, 0xa9, 0xce, 0xb9, 0xd1, 0xc5}};
-
-class EnvOptions : public ICoreWebView2EnvironmentOptions {
-    LONG ref_ = 1;
-    wchar_t *args_ = nullptr;
-public:
-    EnvOptions() { args_ = _wcsdup(L"--no-proxy-server"); }
-    ~EnvOptions() { free(args_); }
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ENV_OPTIONS) {
-            *ppv = static_cast<ICoreWebView2EnvironmentOptions *>(this);
-            AddRef(); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        LONG c = InterlockedDecrement(&ref_);
-        if (c == 0) delete this;
-        return c;
-    }
-    HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR *v) override {
-        *v = args_ ? _wcsdup(args_) : _wcsdup(L""); return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR v) override {
-        free(args_); args_ = v ? _wcsdup(v) : nullptr; return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE get_Language(LPWSTR *v) override { *v = nullptr; return S_OK; }
-    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR *v) override { *v = nullptr; return S_OK; }
-    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL *a) override { *a = FALSE; return S_OK; }
-    HRESULT STDMETHODCALLTYPE put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL) override { return S_OK; }
-};
-
 // ---------- 把拖进来的路径发给网页 ----------
 static void js_escape(const wchar_t *in, wchar_t *out, size_t cap) {
     size_t j = 0;
@@ -332,7 +298,7 @@ class DropTarget : public IDropTarget {
 public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+        if (iid_eq(riid, IID_IUnknown) || iid_eq(riid, IID_IDropTarget)) {
             *ppv = static_cast<IDropTarget *>(this);
             AddRef();
             return S_OK;
@@ -1195,8 +1161,19 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         TerminateProcess(pi.hProcess, 1);
         fail(L"WebView2Loader.dll 版本不对。");
     }
-    HRESULT he = g_create_env(nullptr, root, new EnvOptions(), new EnvDone());
+    // 第三参必须是 nullptr：曾传自定义 EnvironmentOptions，部分机器上
+    // CreateEnvironment 会同步返回 E_INVALIDARG(0x80070057)，回调不触发、窗口全白。
+    // 本地回环直连改由后端 NO_PROXY 环境变量保证，不依赖内核启动参数。
+    HRESULT he = g_create_env(nullptr, root, nullptr, new EnvDone());
     diag(L"CreateEnvironment 调用返回 0x%08X", (unsigned)he);
+    if (FAILED(he)) {
+        TerminateProcess(pi.hProcess, 1);
+        fail(L"界面内核初始化失败（错误码 0x%08X）。\n\n"
+             L"请安装或修复微软 WebView2 Runtime（Win11 一般自带）：\n"
+             L"https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
+             L"若已安装仍提示失败，请把下面目录里的 drag.log 发给作者：\n%s",
+             (unsigned)he, root);
+    }
 
     // 关键：注册拖放，窗口自己接 Windows 给的真路径。
     // 三条通道一起上，因为 WebView2 那层的表现不稳定：
