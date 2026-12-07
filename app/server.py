@@ -260,7 +260,8 @@ def api_extract(body):
     try:
         log = call(F.cmd_decrypt, **kw)
     except F.NeedPassword as exc:
-        return {"need_password": True, "names": exc.names, "log": ""}
+        return {"need_password": True, "names": exc.names,
+                "wrong": getattr(exc, "wrong", False), "log": ""}
 
     text = _clean_log(log)
     low = text.lower()

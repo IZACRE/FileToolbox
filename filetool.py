@@ -3617,9 +3617,9 @@ def archiver_extract(src: Path, out_dir: Path, password: str = "") -> str:
             return _ARCH_LABEL[kind]
         low = (msg or "").lower()
         # 引擎报的是密码问题（缺密码 / 密码错 / 加密包），交回前端弹框要密码，
-        # 而不是笼统报一句“解压失败”。
+        # 而不是笼统报一句“解压失败”。给过密码还失败就标 wrong，让前端提示重输。
         if any(h in low for h in ("password", "encrypted", "enter password", "密码", "加密")):
-            raise NeedPassword([src.name])
+            raise NeedPassword([src.name], wrong=bool(password))
         errs.append(f"{_ARCH_LABEL[kind]}: {(msg or '无输出').splitlines()[-1][:120]}")
     raise RuntimeError("解压失败（多半是密码不对）—— " + " ｜ ".join(errs))
 
@@ -5352,11 +5352,24 @@ def cmd_decrypt(args) -> None:
                     print(f"[完成] 已删除原压缩包：{item.name}")
                 except OSError as exc:
                     warn(f"原压缩包没能自动删掉，请手动删除：{item.name}（{_explain_error(exc)}）")
+        except NeedPassword:
+            # 密码异常必须冒泡给服务端，由前端弹框；不能被下面的宽 except 吞掉
+            raise
         except ValueError as exc:
             die(f"{item.name}：{exc}")
         except Exception as exc:
-            print(f"[失败] {item.name}：{_explain_error(exc)}", file=sys.stderr)
+            detail = _explain_error(exc)
+            print(f"[失败] {item.name}：{detail}", file=sys.stderr)
             print(f"        （技术信息：{type(exc).__name__}: {exc}）", file=sys.stderr)
+            # 界面模式、用户没明说“没密码”时：7z/rar 读不到可靠加密标志，
+            # Bandizip 又常静默失败（无输出、只回“操作没有完成”），
+            # 只要不是明确的文件/权限/磁盘/损坏错误，就回去弹密码框，
+            # 而不是直接判“解压没做成”。给过密码仍失败则标 wrong 提示重输。
+            if (getattr(args, "no_prompt", False)
+                    and not getattr(args, "force", False)
+                    and item.suffix.lower() in _PWD_GUESS_SUFFIX
+                    and not _looks_like_hard_archive_error(detail)):
+                raise NeedPassword([item.name], wrong=bool(password))
     if inputs:
         open_out(inputs[-1].parent if not out_dir else out_dir)
 
@@ -12765,11 +12778,32 @@ class NeedPassword(Exception):
     """界面在跑解压时，碰到加密包用它把话传回去，让前端弹输入框。
 
     命令行版不走这条路（那边直接问），只有服务端会用到。
+    wrong=True 表示已经给过密码但没解开，前端应提示“密码不对”而不是首次询问。
     """
 
-    def __init__(self, names):
+    def __init__(self, names, wrong=False):
         self.names = list(names or [])
+        self.wrong = bool(wrong)
         super().__init__("需要密码：" + "、".join(self.names))
+
+
+# 7z/rar 头部没有可靠的加密标志可预读，只能在“试解失败”后兜底问密码。
+_PWD_GUESS_SUFFIX = {".7z", ".rar", ".zip", ".001", ".002", ".003"}
+
+# 这些是明确的“不是密码问题”的硬错误，命中就别再弹密码框误导用户。
+_HARD_ERR_MARKS = (
+    "找不到", "不存在", "无法找到", "系统找不到", "没有这个文件", "路径不存在",
+    "拒绝访问", "权限不足", "没有权限", "文件被占用", "另一个程序", "正在使用",
+    "磁盘空间", "空间不足", "磁盘已满", "没有足够的空间",
+    "已损坏", "文件损坏", "不是有效的", "不是压缩", "无法识别的格式", "格式不支持",
+    "文件名太长", "路径太长", "超时", "timed out", "timeout",
+    "磁盘错误", "读取错误", "写入错误", "设备未就绪",
+)
+
+
+def _looks_like_hard_archive_error(text: str) -> bool:
+    t = (text or "").lower()
+    return any(m.lower() in t for m in _HARD_ERR_MARKS)
 
 
 def _arc_needs_password(p: Path) -> bool:
