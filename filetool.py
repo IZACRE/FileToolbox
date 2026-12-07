@@ -4269,7 +4269,10 @@ def zipaes_extract(src: Path, out_dir: Path, password: str) -> int:
                     plain = zlib.decompress(plain, -15)
                 target.write_bytes(plain)
             else:
-                target.write_bytes(zf.read(info))
+                # 传统 ZipCrypto 或未加密条目交给标准库；密码必须显式传入，
+                # 否则加密条目会直接抛 “password required”，哪怕密码是对的。
+                data = zf.read(info, pwd=password.encode("utf-8") if password else None)
+                target.write_bytes(data)
             count += 1
     return count
 
@@ -5290,17 +5293,37 @@ def looks_like_archive(p: Path) -> bool:
     return False
 
 
+def office_decrypt_to_file(src: Path, out_dir: Path, password: str) -> Path:
+    """把带打开密码的 Office 文档（OLE 标准加密）解成无密码副本。
+
+    写到 out_dir、文件名不变，撞名自动换名；绝不覆盖原件。
+    密码错误时 _doc_agile_decrypt 抛 ValueError，由调用方转成 NeedPassword。
+    """
+    streams = _doc_cfb_read(src.read_bytes())
+    plain = _doc_agile_decrypt(
+        streams["EncryptionInfo"], streams["EncryptedPackage"], password,
+        label=src.name)
+    if not zipfile.is_zipfile(io.BytesIO(plain)):
+        raise ValueError("解密结果不是有效的 Office 文档，密码可能不对")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = unique_path(out_dir / src.name)
+    dest.write_bytes(plain)
+    return dest
+
+
 def cmd_decrypt(args) -> None:
     inputs = [Path(p).expanduser().resolve() for p in args.paths]
     missing = [p for p in inputs if not p.exists()]
     if missing:
         die(f"路径不存在：{missing[0]}")
-    need_pw = any(_arc_needs_password(i) for i in inputs)
+    locked = [i for i in inputs if _arc_needs_password(i)]
     password = getattr(args, "password", None) or ""
-    if need_pw and not password:
+    if locked and not password:
         # 界面来的：先回去要密码；用户明说「没有密码」时（force）就照常试着解
         if getattr(args, "no_prompt", False) and not getattr(args, "force", False):
-            raise NeedPassword([i.name for i in inputs if _arc_needs_password(i)])
+            first = locked[0]
+            kind = "office" if _has_office_encryption(first) else "archive"
+            raise NeedPassword([i.name for i in locked], kind=kind)
         if not getattr(args, "force", False):
             password = _ask_password(args, "输入", confirm=False)
     out_dir = Path(args.out).expanduser().resolve() if args.out else None
@@ -5309,6 +5332,7 @@ def cmd_decrypt(args) -> None:
         target = out_dir if out_dir else item.parent
         suffix = item.suffix.lower()
         extracted = False
+        remove_source = True     # 解压成功后是否按“删除原包”处理；Office 去密码保留原件
         try:
             if suffix == ".toolenc":
                 out_path, flags = toolenc_decrypt(item, target, password, args.name)
@@ -5322,9 +5346,19 @@ def cmd_decrypt(args) -> None:
                         _extract_zip_with_progress(zf, extract_dir)
                     out_path.unlink()
                     print(f"[完成] 已解包到文件夹：{extract_dir}")
-            elif suffix in (".zip",):
+            elif _has_office_encryption(item):
+                # Word/Excel/PPT 打开密码：解成无密码副本，不覆盖、不删除原件
+                if not password and getattr(args, "no_prompt", False) and not getattr(args, "force", False):
+                    raise NeedPassword([item.name], kind="office")
+                dest = office_decrypt_to_file(item, target, password)
+                print(f"[完成] 已去除打开密码，生成副本：{dest}")
+                print("       原加密文件保留，确认副本能正常打开后可自行删除原件。")
+                extracted = True
+                remove_source = False
+            elif suffix == ".zip" or _zip_encrypted(item) is True:
+                # 普通 zip、AES/ZipCrypto 加密 zip，以及改了后缀的加密 zip，都走内置解压
                 safe = _extract_dir_for(item, target)
-                zip_decrypt(item, safe, password)     # 普通包和 AES 包都走内置，不起外部程序
+                zip_decrypt(item, safe, password)
                 target = safe
                 extracted = True
                 print(f"[完成] 已解压到：{target}")
@@ -5343,10 +5377,14 @@ def cmd_decrypt(args) -> None:
                 target = safe
                 extracted = True
                 print(f"[完成] 已解压到：{target}（{used}）")
+            elif suffix in (".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm",
+                            ".doc", ".xls", ".ppt", ".odt", ".ods", ".odp"):
+                # 未加密的 Office 文档本身就是 zip，但不能当压缩包解出一堆 XML
+                warn(f"{item.name} 是 Office 文档、不是压缩包，未解压；它没有打开密码。")
             else:
                 warn(f"跳过不认识的文件：{item.name}")
-            # 没勾「解完保留压缩包」：解压成功后删掉原包；失败/跳过不删。
-            if extracted and not getattr(args, "keep_archive", False):
+            # 没勾「解完保留压缩包」：解压成功后删掉原包；失败/跳过/Office 去密码不删。
+            if extracted and remove_source and not getattr(args, "keep_archive", False):
                 try:
                     item.unlink()
                     print(f"[完成] 已删除原压缩包：{item.name}")
@@ -5356,26 +5394,27 @@ def cmd_decrypt(args) -> None:
             # 密码异常必须冒泡给服务端，由前端弹框；不能被下面的宽 except 吞掉
             raise
         except ValueError as exc:
-            # 内置 zip（AES/ZipCrypto）缺密码或密码错时抛 ValueError，
+            # 内置 zip（AES/ZipCrypto）或 Office 解密缺密码/密码错时抛 ValueError，
             # 界面模式下转成 NeedPassword 让前端弹框，而不是直接判失败。
             if (getattr(args, "no_prompt", False)
                     and not getattr(args, "force", False)
                     and _is_password_error_text(str(exc))):
-                raise NeedPassword([item.name], wrong=bool(password))
+                kind = "office" if _has_office_encryption(item) else "archive"
+                raise NeedPassword([item.name], wrong=bool(password), kind=kind)
             die(f"{item.name}：{exc}")
         except Exception as exc:
             detail = _explain_error(exc)
             print(f"[失败] {item.name}：{detail}", file=sys.stderr)
             print(f"        （技术信息：{type(exc).__name__}: {exc}）", file=sys.stderr)
-            # 界面模式、用户没明说“没密码”时：7z/rar 读不到可靠加密标志，
-            # Bandizip 又常静默失败（无输出、只回“操作没有完成”），
-            # 只要不是明确的文件/权限/磁盘/损坏错误，就回去弹密码框，
-            # 而不是直接判“解压没做成”。给过密码仍失败则标 wrong 提示重输。
+            # 只有明确报“需要密码/密码错”时才弹框；损坏、占用、权限、磁盘等
+            # 普通失败直接显示，绝不靠“后缀+非硬错误”去猜密码（那会误弹）。
+            # detail 可能被翻译成中文，所以原始异常文本也要一起匹配。
             if (getattr(args, "no_prompt", False)
                     and not getattr(args, "force", False)
-                    and item.suffix.lower() in _PWD_GUESS_SUFFIX
-                    and not _looks_like_hard_archive_error(detail)):
-                raise NeedPassword([item.name], wrong=bool(password))
+                    and (_is_password_error_text(detail)
+                         or _is_password_error_text(str(exc)))):
+                kind = "office" if _has_office_encryption(item) else "archive"
+                raise NeedPassword([item.name], wrong=bool(password), kind=kind)
     if inputs:
         open_out(inputs[-1].parent if not out_dir else out_dir)
 
@@ -12785,34 +12824,22 @@ class NeedPassword(Exception):
 
     命令行版不走这条路（那边直接问），只有服务端会用到。
     wrong=True 表示已经给过密码但没解开，前端应提示“密码不对”而不是首次询问。
+    kind="office" 表示 Word/Excel/PPT 的打开密码；其余为压缩包密码。
     """
 
-    def __init__(self, names, wrong=False):
+    def __init__(self, names, wrong=False, kind="archive"):
         self.names = list(names or [])
         self.wrong = bool(wrong)
+        self.kind = kind if kind in ("archive", "office") else "archive"
         super().__init__("需要密码：" + "、".join(self.names))
 
 
-# 7z/rar 头部没有可靠的加密标志可预读，只能在“试解失败”后兜底问密码。
-_PWD_GUESS_SUFFIX = {".7z", ".rar", ".zip", ".001", ".002", ".003"}
-
-# 这些是明确的“不是密码问题”的硬错误，命中就别再弹密码框误导用户。
-_HARD_ERR_MARKS = (
-    "找不到", "不存在", "无法找到", "系统找不到", "没有这个文件", "路径不存在",
-    "拒绝访问", "权限不足", "没有权限", "文件被占用", "另一个程序", "正在使用",
-    "磁盘空间", "空间不足", "磁盘已满", "没有足够的空间",
-    "已损坏", "文件损坏", "不是有效的", "不是压缩", "无法识别的格式", "格式不支持",
-    "文件名太长", "路径太长", "超时", "timed out", "timeout",
-    "磁盘错误", "读取错误", "写入错误", "设备未就绪",
-)
-
-
-def _looks_like_hard_archive_error(text: str) -> bool:
-    t = (text or "").lower()
-    return any(m.lower() in t for m in _HARD_ERR_MARKS)
-
-
 def _is_password_error_text(text: str) -> bool:
+    """引擎或内置解压报的错里，明确是密码问题的措辞。
+
+    只认明确字样，不做“解压失败就猜成要密码”——那会把损坏、占用、权限、
+    磁盘等普通失败误弹成密码框，逼用户点“没有密码”。
+    """
     t = (text or "").lower()
     return any(h in t for h in (
         "密码不对", "密码错误", "密码不正确", "密码错", "需要密码", "输入密码",
@@ -12821,24 +12848,37 @@ def _is_password_error_text(text: str) -> bool:
     ))
 
 
+def _zip_encrypted(p: Path):
+    """zip 容器且条目带加密（AES 或传统 ZipCrypto）返回 True；
+    是 zip 但未加密返回 False；根本不是 zip 返回 None。
+
+    不看后缀：把加密压缩包改成 .docx 之类，只要文件头是 PK 也能识别。
+    """
+    try:
+        if not zipfile.is_zipfile(p):
+            return None
+        if zipaes_has_aes(p):
+            return True
+        with zipfile.ZipFile(p) as zf:
+            return any(i.flag_bits & 0x1 for i in zf.infolist())
+    except Exception:
+        # 中央目录都读不出来：可能损坏，也可能加密到无法枚举，交给后续解压报错
+        return None
+
+
 def _arc_needs_password(p: Path) -> bool:
-    """这个包里到底有没有密码。判断不了的一律当真（宁可多问一句，别静默失败）。"""
+    """解压前预判是否需要密码。
+
+    7z/rar 头部没有可靠加密标志，这里不猜：先按无密码试解，真加密时由
+    压缩软件报错，archiver_extract 再按明确的密码关键字抛 NeedPassword。
+    """
     suf = p.suffix.lower()
     if suf in (".toolenc", ".ftenc"):
         return True
-    if suf == ".zip":
-        try:
-            if zipaes_has_aes(p):
-                return True
-            # 传统 ZipCrypto 加密：每个条目的 flag_bits 第 0 位是加密标志
-            with zipfile.ZipFile(p) as zf:
-                return any(i.flag_bits & 0x1 for i in zf.infolist())
-        except Exception:
-            return True
-    if suf in (".7z", ".rar"):
-        # 头里没有可靠的加密标志可直接读，预先下结论只会把无密码包也误弹密码框。
-        # 先按无密码试解；真加密时由压缩软件报错，archiver_extract 再抛 NeedPassword。
-        return False
+    if _has_office_encryption(p):
+        return True
+    if _zip_encrypted(p) is True:
+        return True
     return False
 
 
@@ -12863,11 +12903,12 @@ _OLE_ENC_MARKS = tuple(
 )
 
 
-def _is_office_locked(p: Path) -> bool:
-    """真加密的 Office 文件是 OLE 容器，且带 EncryptionInfo/EncryptedPackage 流。
-    光看 OLE 头不够——老的 .doc/.xls 本身就是 OLE，会被误判成"有密码"。"""
-    if p.suffix.lower() not in _DROP_DOC:
-        return False
+def _has_office_encryption(p: Path) -> bool:
+    """OLE 复合文档且带 Office 加密流（EncryptionInfo/EncryptedPackage）。
+
+    不限制后缀：docx/docm/xlsx/pptx 甚至改了后缀的加密 Office 文档都能识别。
+    光看 OLE 头不够——老的 .doc/.xls 本身就是 OLE，必须再看到加密流。
+    """
     try:
         with open(p, "rb") as fh:
             if fh.read(8) != _OLE_MAGIC:
@@ -12877,6 +12918,13 @@ def _is_office_locked(p: Path) -> bool:
     except OSError:
         return False
     return any(mark in head for mark in _OLE_ENC_MARKS)
+
+
+def _is_office_locked(p: Path) -> bool:
+    """拖放分类用：只认常见 Office 后缀，避免把别的 OLE 文件误当加密文档。"""
+    if p.suffix.lower() not in _DROP_DOC:
+        return False
+    return _has_office_encryption(p)
 
 
 def cmd_drop(args) -> None:

@@ -2488,7 +2488,7 @@
       box.className = 'ask-box';
       const t = document.createElement('div');
       t.className = 'ask-title';
-      t.textContent = wrong ? '密码不对，再试一次' : (title || '这个压缩包有密码');
+      t.textContent = title || (wrong ? '密码不对，再试一次' : '这个压缩包有密码');
       const sub = document.createElement('div');
       sub.className = 'ask-sub';
       sub.textContent = (names && names.length) ? names.join('、') : '输入密码后解锁';
@@ -2545,6 +2545,16 @@
     });
   }
 
+  /* 解压/解密密码弹窗：Office 文档与压缩包用不同标题；
+     Office 加密是确定的，不提供“没有密码”出口（避免误点）。 */
+  function askExtractPw(j) {
+    const office = j.kind === 'office';
+    const title = j.wrong
+      ? (office ? '文档密码不对，再试一次' : '密码不对，再试一次')
+      : (office ? '这个 Word/Excel 文档有打开密码' : '这个压缩包有密码');
+    return askPassword(j.names, !!j.wrong, title, { noEmpty: office });
+  }
+
   /* 确认后真正去解，带密码重试 */
   async function extractNow(paths, out) {
     await run('解压', async () => {
@@ -2552,7 +2562,7 @@
       for (let i = 0; i < 4; i++) {
         const j = await api('/api/extract', { paths, out, password: pw, keep: false, force });
         if (!j.need_password) return j.log;
-        const ans = await askPassword(j.names, !!j.wrong);
+        const ans = await askExtractPw(j);
         if (ans === null) return '已经取消，压缩包没动';
         if (ans === '') { force = true; pw = ''; continue; }
         pw = ans; force = false;
@@ -2578,7 +2588,7 @@
       for (let i = 0; i < 4; i++) {
         const j = await api('/api/extract', { paths, out, password: pw, keep, force });
         if (!j.need_password) return j.log;
-        const ans = await askPassword(j.names, !!j.wrong);
+        const ans = await askExtractPw(j);
         if (ans === null) return '已经取消，压缩包没动';
         if (ans === '') { force = true; pw = ''; continue; }   // 我说没密码，你直接试
         force = false; pw = ans;
@@ -2787,7 +2797,7 @@
       for (let i = 0; i < 3; i++) {
         const j = await api('/api/pdfsplit', { file: one, pages, every, out, password: pw });
         if (!j.need_password) return j.log;
-        const ans = await askPassword(j.names, !!j.wrong);
+        const ans = await askExtractPw(j);
         if (ans === null) return '已经取消，PDF 没动';
         if (ans === '') return '这个 PDF 不给密码拆不开';
         pw = ans;
