@@ -2478,7 +2478,7 @@
   /* ---------- 解压 ---------- */
 
   /* 密码框：不提前摆出来。解压碰到加密包，后端回一句「要密码」，
-     这里才弹。三个出口——填密码 / 没有密码直接试 / 取消。 */
+     这里才弹。确定加密的场景只给「填密码 / 取消」，不提供空密码硬试。 */
   function askPassword(names, wrong, title, opts) {
     const noEmpty = !!(opts && opts.noEmpty);
     return new Promise(resolve => {
@@ -2517,6 +2517,14 @@
       };
       const done = v => {
         if (closed) return;
+        // 确定需要密码的场景（noEmpty）不允许空提交：空密码点解锁/回车时
+        // 留在弹窗里、红框提示，而不是被当成“没密码，硬试一次”。
+        if (noEmpty && v === '') {
+          inp.style.borderColor = 'var(--danger,#e5484d)';
+          try { inp.focus(); } catch (_) {}
+          setTimeout(() => { inp.style.borderColor = ''; }, 600);
+          return;
+        }
         closed = true;
         document.removeEventListener('keydown', onKey, true);
         mask.remove();
@@ -2552,20 +2560,21 @@
     const title = j.wrong
       ? (office ? '文档密码不对，再试一次' : '密码不对，再试一次')
       : (office ? '这个 Word/Excel 文档有打开密码' : '这个压缩包有密码');
-    return askPassword(j.names, !!j.wrong, title, { noEmpty: office });
+    // 能走到这里都是已确定加密（标志位/AES/引擎明确报密码错），
+    // 不再给“没有密码”出口；没加密的包根本不会弹这个框。
+    return askPassword(j.names, !!j.wrong, title, { noEmpty: true });
   }
 
   /* 确认后真正去解，带密码重试 */
   async function extractNow(paths, out) {
     await run('解压', async () => {
-      let pw = '', force = false;
+      let pw = '';
       for (let i = 0; i < 4; i++) {
-        const j = await api('/api/extract', { paths, out, password: pw, keep: false, force });
+        const j = await api('/api/extract', { paths, out, password: pw, keep: false });
         if (!j.need_password) return j.log;
         const ans = await askExtractPw(j);
         if (ans === null) return '已经取消，压缩包没动';
-        if (ans === '') { force = true; pw = ''; continue; }
-        pw = ans; force = false;
+        pw = ans;
       }
       return '密码试了四次都不行';
     });
@@ -2584,14 +2593,13 @@
     const out = null;   // 一律解到包旁边，不让人先挑位置
     const keep = !!($('#uz-keep') && $('#uz-keep').checked);
     await run('解压', async () => {
-      let pw = '', force = false;
+      let pw = '';
       for (let i = 0; i < 4; i++) {
-        const j = await api('/api/extract', { paths, out, password: pw, keep, force });
+        const j = await api('/api/extract', { paths, out, password: pw, keep });
         if (!j.need_password) return j.log;
         const ans = await askExtractPw(j);
         if (ans === null) return '已经取消，压缩包没动';
-        if (ans === '') { force = true; pw = ''; continue; }   // 我说没密码，你直接试
-        force = false; pw = ans;
+        pw = ans;
       }
       return '密码试了四次都不对，先停下';
     });
@@ -4403,16 +4411,15 @@
       const flat = !!($('#uz-flat') && $('#uz-flat').checked);
       closePeek();
       await run('解压', async () => {
-        let pw = '', force = false;
+        let pw = '';
         for (let i = 0; i < 4; i++) {
           const j = await api('/api/arcpick', {
-            path, items: picked, out: null, flat, password: pw, force,
+            path, items: picked, out: null, flat, password: pw,
           });
           if (!j.need_password) return j.log;
           const ans = await askExtractPw(j);
           if (ans === null) return '已经取消，压缩包没动';
-          if (ans === '') { force = true; pw = ''; continue; }   // 明确说没密码，硬试一次
-          pw = ans; force = false;
+          pw = ans;
         }
         return '密码试了四次都不行';
       });

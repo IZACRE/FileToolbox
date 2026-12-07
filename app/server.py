@@ -1369,14 +1369,26 @@ def api_zipmake(body):
     if missing:
         raise ValueError("这些找不到了：" + "、".join(missing[:3]))
     base = paths[0].parent
-    stamp = time.strftime("%Y%m%d_%H%M%S")
     fmt = (body.get("fmt") or "zip").strip().lower().lstrip(".") or "zip"
     if fmt not in ("zip", "7z", "rar"):
         raise ValueError("只支持 zip / 7z / rar")
     name = (body.get("out") or "").strip()
-    out = Path(name) if name else base / f"打包_{stamp}.{fmt}"
+    if name:
+        out = Path(name)
+    else:
+        # 默认沿用源名，不再用“打包_时间码”：单个文件用去后缀的文件名，
+        # 单个文件夹用文件夹名；多个且在同一目录时用父文件夹名，否则退化为“打包”。
+        if len(paths) == 1:
+            stem = paths[0].stem if paths[0].is_file() else paths[0].name
+        else:
+            parents = {p.parent for p in paths}
+            stem = (paths[0].parent.name if len(parents) == 1 else "") or "打包"
+        out = base / f"{stem}.{fmt}"
     if out.suffix.lower() != "." + fmt:
         out = out.with_suffix("." + fmt)
+    if not name:
+        # 自动命名时同名加 (1)，绝不覆盖已有压缩包（内置 zip 是 "w" 覆盖写）
+        out = F.unique_path(out)
     pw = (body.get("password") or "").strip()
 
     # 7z / rar 交给本机压缩软件，认不到就直接说不支持
