@@ -701,8 +701,17 @@
     $$('#p-vault .inp-wrap.has-x').forEach(w => w.classList.remove('has-x'));
   }
 
+  /* 打包/解压页的密码框同样用完即清：打包成功后、切走页面时都不留明文。 */
+  function pwWipe() {
+    ['#zip-pw', '#uz-pw'].forEach(sel => {
+      const el = $(sel);
+      if (el) el.value = '';
+    });
+  }
+
   function go(page) {
     if (page && page !== 'vault') vaultWipe();
+    if (page) pwWipe();
     if (page && page !== 'scan') resetScan();   // 去了别的功能，上次的扫描结果就别留着了
     if (page) g_page = page;
     touchRecent(page);
@@ -3335,9 +3344,13 @@
     const pw = ($('#zip-pw') && $('#zip-pw').value) || '';
     const on = $('#zip-fmt .seg-btn.is-on');
     const fmt = (on && on.dataset.fmt) || 'zip';
-    await run('打包', async () => (await api('/api/zipmake', {
-      paths, password: pw, fmt,
-    })).log);
+    await run('打包', async () => {
+      const j = await api('/api/zipmake', { paths, password: pw, fmt });
+      // 打包成功后立即抹掉密码，不在输入框里留着；失败则保留以便改了重试
+      const zp = $('#zip-pw');
+      if (zp) zp.value = '';
+      return j.log;
+    });
   });
 
   /* ---------- 本机状况 ---------- */

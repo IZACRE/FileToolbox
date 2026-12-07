@@ -5356,6 +5356,12 @@ def cmd_decrypt(args) -> None:
             # 密码异常必须冒泡给服务端，由前端弹框；不能被下面的宽 except 吞掉
             raise
         except ValueError as exc:
+            # 内置 zip（AES/ZipCrypto）缺密码或密码错时抛 ValueError，
+            # 界面模式下转成 NeedPassword 让前端弹框，而不是直接判失败。
+            if (getattr(args, "no_prompt", False)
+                    and not getattr(args, "force", False)
+                    and _is_password_error_text(str(exc))):
+                raise NeedPassword([item.name], wrong=bool(password))
             die(f"{item.name}：{exc}")
         except Exception as exc:
             detail = _explain_error(exc)
@@ -12804,6 +12810,15 @@ _HARD_ERR_MARKS = (
 def _looks_like_hard_archive_error(text: str) -> bool:
     t = (text or "").lower()
     return any(m.lower() in t for m in _HARD_ERR_MARKS)
+
+
+def _is_password_error_text(text: str) -> bool:
+    t = (text or "").lower()
+    return any(h in t for h in (
+        "密码不对", "密码错误", "密码不正确", "密码错", "需要密码", "输入密码",
+        "bad password", "wrong password", "password required", "enter password",
+        "encrypted", "is encrypted",
+    ))
 
 
 def _arc_needs_password(p: Path) -> bool:
