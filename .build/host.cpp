@@ -17,12 +17,16 @@
 #define APP_VER        L"1"
 #define TITLE          L"FileToolbox"
 
+static void diag(const wchar_t *fmt, ...);
+
 static void fail(const wchar_t *fmt, ...) {
     wchar_t buf[1024];
     va_list ap;
     va_start(ap, fmt);
     _vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, ap);
     va_end(ap);
+    // 先落日志：错误弹窗可能被主窗口挡住，日志里得能查到原因
+    diag(L"FAIL: %s", buf);
     MessageBoxW(NULL, buf, TITLE, MB_ICONERROR | MB_OK);
     ExitProcess(1);
 }
@@ -440,6 +444,7 @@ public:
         return (ULONG)c;
     }
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller *ctrl) override {
+        diag(L"CtrlDone 控制器回调 hr=0x%08X ctrl=%p", (unsigned)hr, (void *)ctrl);
         if (FAILED(hr) || !ctrl) {
             fail(L"界面内核没起来（WebView2）。\n\nWin11 自带，按理说不用装；\n"
                  L"实在不行去微软下个「WebView2 Runtime」装一下。");
@@ -479,6 +484,7 @@ public:
 };
 
 HRESULT STDMETHODCALLTYPE EnvDone::Invoke(HRESULT hr, ICoreWebView2Environment *env) {
+    diag(L"EnvDone 环境回调 hr=0x%08X env=%p", (unsigned)hr, (void *)env);
     if (FAILED(hr) || !env) {
         fail(L"WebView2 环境创建失败。\n\n这台机器可能没装 WebView2 运行时。");
         return S_OK;
@@ -1189,7 +1195,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         TerminateProcess(pi.hProcess, 1);
         fail(L"WebView2Loader.dll 版本不对。");
     }
-    g_create_env(nullptr, root, new EnvOptions(), new EnvDone());
+    HRESULT he = g_create_env(nullptr, root, new EnvOptions(), new EnvDone());
+    diag(L"CreateEnvironment 调用返回 0x%08X", (unsigned)he);
 
     // 关键：注册拖放，窗口自己接 Windows 给的真路径。
     // 三条通道一起上，因为 WebView2 那层的表现不稳定：

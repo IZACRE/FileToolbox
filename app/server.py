@@ -2461,4 +2461,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        # 后端是静默拉起的，崩溃时把 traceback 落盘，便于在本机日志里查到原因
+        try:
+            import traceback as _tb
+            from pathlib import Path as _BP
+            (_BP("boot.log")).write_text(
+                "后端启动失败：\n" + _tb.format_exc(), encoding="utf-8")
+        except Exception:
+            pass
+        raise
