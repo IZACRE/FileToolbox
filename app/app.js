@@ -3816,6 +3816,7 @@
     }
   }
 
+  let _lastDropSig = '', _lastDropAt = 0;
   function handleDrop(item) {
     let entries = item.entries || (item.paths || []).map(p => ({ path: p, isdir: false }));
     entries = entries.filter(e => isRealPath(e.path));
@@ -3823,6 +3824,13 @@
       log('拖进来的不是文件，没认出来（试试从资源管理器里拖文件）', 'l-err');
       return;
     }
+    // 外壳会同时走 WebMessage 即时推送和 drop.txt 轮询两条通道，
+    // 同一批文件可能在几秒内各到一次，这里按路径签名短期去重，避免重复填充。
+    const sig = entries.map(e => e.path).sort().join('|');
+    const nowMs = Date.now();
+    if (sig === _lastDropSig && nowMs - _lastDropAt < 3000) return;
+    _lastDropSig = sig;
+    _lastDropAt = nowMs;
     // 按菜单栏来：你停在哪一页，拖进去就进哪一页。
     // 只有 .fvault 例外（那是自家柜子，拖进来就是要解密，直接跳到保险柜）。
     // 以前是按扩展名乱跳，拖个 Excel 想压缩却飞去了「合并成一份」。

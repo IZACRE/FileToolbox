@@ -263,15 +263,16 @@ static void send_flag(const wchar_t *json) {
 }
 
 static void send_drop(HDROP drop) {
-    send_flag(L"{\"type\":\"drag-leave\"}");
-    if (!g_view) return;
+    if (g_view) send_flag(L"{\"type\":\"drag-leave\"}");
     UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    diag(L"Drop 命中，文件数=%u", (unsigned)n);
     if (n == 0) return;
 
     const size_t CAP = 65536;
     wchar_t *json = (wchar_t *)malloc(CAP * sizeof(wchar_t));
-    if (!json) return;
-    size_t used = 0;
+    wchar_t *cmd  = (wchar_t *)malloc(CAP * sizeof(wchar_t));
+    if (!json || !cmd) { free(json); free(cmd); return; }
+    size_t used = 0, cused = 0;
     used += (size_t)swprintf_s(json + used, CAP - used, L"{\"type\":\"drop\",\"entries\":[");
 
     for (UINT i = 0; i < n && used + 2048 < CAP; i++) {
@@ -284,12 +285,21 @@ static void send_drop(HDROP drop) {
         used += (size_t)swprintf_s(json + used, CAP - used,
                                    L"%s{\"path\":\"%s\",\"isdir\":%s}",
                                    i ? L"," : L"", esc, isdir ? L"true" : L"false");
+        // 同时按命令行格式累积，写进 drop.txt 让后端轮询兜底
+        cused += (size_t)swprintf_s(cmd + cused, CAP - cused, L"\"%s\" ", path);
     }
-    if (used + 32 < CAP) {
+    if (used + 32 < CAP && g_view) {
         used += (size_t)swprintf_s(json + used, CAP - used, L"]}");
         g_view->PostWebMessageAsJson(json);
     }
+    // 兜底通道：后端监听 drop.txt 的 mtime，解析后推给前端轮询
+    if (cused > 0) {
+        wchar_t df[MAX_PATH * 2];
+        _snwprintf_s(df, _countof(df), _TRUNCATE, L"%s\\drop.txt", g_root);
+        write_utf8_file(df, cmd);
+    }
     free(json);
+    free(cmd);
 }
 
 // ---------- 拖放目标：Windows 把真路径交到这里 ----------
@@ -344,6 +354,29 @@ public:
         return S_OK;
     }
 };
+
+// WebView2 内核窗口铺满客户区，只给主窗口注册时，文件落在内核子窗口上，
+// 宿主根本收不到（表现为只有窗口最顶部一条能拖）。递归给每一层子窗口都挂上。
+static int g_drop_ticks = 0;
+static BOOL CALLBACK register_one_child(HWND c, LPARAM) {
+    wchar_t cls[128] = {0};
+    GetClassNameW(c, cls, _countof(cls));
+    DropTarget *t = new DropTarget();
+    HRESULT hr = RegisterDragDrop(c, t);
+    if (SUCCEEDED(hr)) {
+        diag(L"子窗口 %p [%s] 已挂拖放", (void *)c, cls);
+        DragAcceptFiles(c, TRUE);
+    } else {
+        t->Release();
+        // 0x80040101 = DRAGDROP_E_ALREADYREGISTERED，重试时属正常，不刷日志
+        if (hr != 0x80040101)
+            diag(L"子窗口 %p [%s] 注册拖放失败 0x%08X", (void *)c, cls, (unsigned)hr);
+    }
+    return TRUE;
+}
+static void register_drop_children(HWND parent) {
+    if (parent) EnumChildWindows(parent, register_one_child, 0);
+}
 
 // ---------- WebView2 回调 ----------
 class EnvDone : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
@@ -444,6 +477,8 @@ public:
         }
 
         if (g_view && g_url) g_view->Navigate(g_url);
+        // 控制器一就绪就先挂一次，不等 1.8 秒定时器
+        register_drop_children(g_hwnd);
         SetTimer(g_hwnd, 2, 1600, NULL);   // 等页面出来再问缩放比
         return S_OK;
     }
@@ -943,17 +978,10 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == 1) {
-            KillTimer(h, 1);
-            // 必须递归挂满整棵子窗口树。
-            // 网页控件把客户区铺满了，只挂窗口本身的话，拖放落在控件上
-            // 宿主根本收不到 —— 表现就是「只有窗口顶部那一条能拖进来」。
-            EnumChildWindows(h, [](HWND c, LPARAM) -> BOOL {
-                DropTarget *t = new DropTarget();
-                if (FAILED(RegisterDragDrop(c, t))) t->Release();
-                else diag(L"子窗口 %p 已挂上拖放", c);
-                DragAcceptFiles(c, TRUE);   // 老式通道也一起挂在子窗口上
-                return TRUE;
-            }, 0);
+            // 内核子窗口可能在启动后数秒才建好（杀软扫描、冷启动），
+            // 只挂一次会漏。每 1.2 秒补挂，最多 15 次（约 18 秒）。
+            register_drop_children(h);
+            if (++g_drop_ticks >= 15) KillTimer(h, 1);
         }
         return 0;
     case WM_DESTROY:
@@ -1181,7 +1209,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     DragAcceptFiles(g_hwnd, TRUE);
     HRESULT hrDrop = RegisterDragDrop(g_hwnd, new DropTarget());
     diag(L"窗口拖放注册: 0x%08X", (unsigned)hrDrop);
-    SetTimer(g_hwnd, 1, 1800, NULL);
+    SetTimer(g_hwnd, 1, 1200, NULL);
 
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
