@@ -181,6 +181,7 @@
  "没有密码": "No password",
  "解锁": "Unlock",
  "已经取消，压缩包没动": "Cancelled; the archive is untouched",
+ "已取消，没有预览这个包": "Cancelled; the archive was not previewed",
  "密码试了四次都不行": "Four password attempts failed",
  "先选压缩包": "Pick an archive first",
  "密码试了四次都不对，先停下": "Four wrong passwords; stopping",

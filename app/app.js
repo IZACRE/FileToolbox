@@ -4322,6 +4322,9 @@
 
   /* ---------- 解压前先看包里有什么 ---------- */
   let peekPath = '', peekItems = [], peekSel = new Set(), peekOpen = false;
+  // 预览时验证通过的密码只留在内存里，按包路径缓存，供紧接着的勾选解压复用；
+  // 解压成功立即删除，不落盘、不跨进程。
+  const peekPwCache = {};
 
   function peekRender() {
     const box = $('#uz-pop-list');
@@ -4379,8 +4382,27 @@
     peekPath = f;
     peekSel.clear();
     peekItems = [];
-    try {
-      const j = await api('/api/arclist', { path: f });
+    // 加密包：先输对密码才列内容，避免预览半天、解压时才失败并留下空目录。
+    let pw = peekPwCache[f] || '';
+    let listed = false;
+    for (let i = 0; i < 4; i++) {
+      let j;
+      try {
+        j = await api('/api/arclist', { path: f, password: pw });
+      } catch (e) {
+        log('列不出来：' + e.message + '（那就直接点「开始解压」整包解）', 'l-err');
+        return;
+      }
+      if (j.need_password) {
+        const ans = await askExtractPw(j);
+        if (ans === null) {
+          log('已取消，没有预览这个包', 'l-dim');
+          return;
+        }
+        pw = ans;
+        peekPwCache[f] = pw;
+        continue;
+      }
       peekItems = j.items || [];
       if (!peekItems.length) {
         log(`${nm}：这个包是空的`, 'l-err');
@@ -4393,11 +4415,11 @@
       if (m) m.classList.add('is-on');
       peekOpen = true;
       log(`${nm}：${j.count} 项，${size(j.bytes || 0)}，点「解出这 N 个」就开解`);
-      // 文件名通常不加密，所以能预览；但内容加密时，解压这一步必须输密码。
-      if (j.encrypted) log(`${nm}：这个包有密码，勾选后点解压会先让你输入`);
-    } catch (e) {
-      log('列不出来：' + e.message + '（那就直接点「开始解压」整包解）', 'l-err');
+      if (j.encrypted) log(`${nm}：密码正确，已列出内容`, 'l-ok');
+      listed = true;
+      break;
     }
+    if (!listed) log(`${nm}：密码试了四次都不对`, 'l-err');
   }
 
   if ($('#uz-peek')) {
@@ -4422,15 +4444,20 @@
       const flat = !!($('#uz-flat') && $('#uz-flat').checked);
       closePeek();
       await run('解压', async () => {
-        let pw = '';
+        // 预览阶段已验证过密码，直接复用，不再重复弹框。
+        let pw = peekPwCache[path] || '';
         for (let i = 0; i < 4; i++) {
           const j = await api('/api/arcpick', {
             path, items: picked, out: null, flat, password: pw,
           });
-          if (!j.need_password) return j.log;
+          if (!j.need_password) {
+            delete peekPwCache[path];   // 解压成功，密码用完即清
+            return j.log;
+          }
           const ans = await askExtractPw(j);
           if (ans === null) return '已经取消，压缩包没动';
           pw = ans;
+          peekPwCache[path] = pw;
         }
         return '密码试了四次都不行';
       });

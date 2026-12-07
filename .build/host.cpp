@@ -262,6 +262,20 @@ static void close_splash() {
         SetEvent(g_splashEvt);
 }
 
+// 主窗口只在首帧渲染完成后显示一次，避免“白框 + 小 LOGO”。
+static volatile LONG g_main_shown = 0;
+static void show_main_window() {
+    if (InterlockedExchange(&g_main_shown, 1) != 0) return;
+    if (g_hwnd) {
+        KillTimer(g_hwnd, 3);   // 12 秒兜底定时器
+        KillTimer(g_hwnd, 4);   // 首帧延迟显示定时器
+        ShowWindow(g_hwnd, SW_SHOW);
+        UpdateWindow(g_hwnd);
+        SetFocus(g_hwnd);
+    }
+    close_splash();
+}
+
 class NavDone : public ICoreWebView2NavigationCompletedEventHandler {
     LONG ref_ = 1;
 public:
@@ -286,7 +300,11 @@ public:
                                     ICoreWebView2NavigationCompletedEventArgs *args) override {
         (void)sender;
         (void)args;
-        close_splash();
+        // 首次导航完成后再等 300ms 让 WebView2 合成首帧，然后才弹出主窗口；
+        // 期间 LOGO 启动窗继续置顶，用户看不到白框。
+        if (g_main_shown) return S_OK;
+        if (g_hwnd) SetTimer(g_hwnd, 4, 300, NULL);
+        else close_splash();
         return S_OK;
     }
 };
@@ -1161,6 +1179,18 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
+        if (wp == 4) {
+            // 首帧合成完毕，弹出主窗口并关掉 LOGO 启动窗
+            KillTimer(h, 4);
+            show_main_window();
+            return 0;
+        }
+        if (wp == 3) {
+            // 兜底：导航回调因极端情况没来，12 秒后也得把窗口显示出来
+            KillTimer(h, 3);
+            show_main_window();
+            return 0;
+        }
         if (wp == 2) {
             KillTimer(h, 2);
             // 页面这时候基本渲染完了，问它真实的缩放比
@@ -1403,11 +1433,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     HRESULT hrDrop = RegisterDragDrop(g_hwnd, new DropTarget());
     diag(L"窗口拖放注册: 0x%08X", (unsigned)hrDrop);
     SetTimer(g_hwnd, 1, 1200, NULL);
+    // 导航完成回调若因极端情况不来，12 秒后强制显示，避免只剩启动窗。
+    SetTimer(g_hwnd, 3, 12000, NULL);
 
-    ShowWindow(g_hwnd, SW_SHOW);
-    UpdateWindow(g_hwnd);
-    SetFocus(g_hwnd);
-
+    // 先不显示主窗口：等 WebView2 首帧渲染完成（NavDone→timer4）再弹出，
+    // 避免“白框 + 小 LOGO”。等待期间由独立的 LOGO 启动窗占位。
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
         TranslateMessage(&msg);

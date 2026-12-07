@@ -2255,15 +2255,23 @@ ROUTES["/api/caps"] = api_caps
 
 
 def api_arc_list(body):
-    """不解压，先看看包里有啥。"""
+    """不解压，先看看包里有啥。加密包必须先给对密码才返回列表。"""
     f = (body.get("path") or "").strip()
     if not f:
         raise ValueError("先挑一个压缩包")
     pth = Path(f)
     if not pth.is_file():
         raise ValueError(f"这个包不在了：{f}")
+    pw = (body.get("password") or "").strip()
     try:
-        info = F.arc_list(pth)
+        info = F.arc_list(pth, pw)
+    except F.NeedPassword as exc:
+        # 200 + need_password：前端据此弹密码框，密码错时 wrong=True 重弹。
+        return {"need_password": True, "names": exc.names,
+                "wrong": getattr(exc, "wrong", False),
+                "kind": getattr(exc, "kind", "archive"),
+                "items": [], "count": 0, "bytes": 0, "trunc": False,
+                "encrypted": True}
     except RuntimeError as exc:
         raise ValueError(str(exc))
     items = info.get("items") or []

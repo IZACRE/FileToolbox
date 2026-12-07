@@ -4271,9 +4271,15 @@ def _zip_read_member(zf: zipfile.ZipFile, src: Path, info: zipfile.ZipInfo,
 
 
 def zipaes_extract(src: Path, out_dir: Path, password: str) -> int:
-    """解开 AES ZIP（也顺手支持普通 zip 条目）。返回解出的文件数。"""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """解开 AES ZIP（也顺手支持普通 zip 条目）。返回解出的文件数。
+
+    关键：目录一律在“第一个文件成功读出（密码正确）”之后才创建。
+    密码错时 _zip_read_member 先抛异常，输出目录根本不会出现，
+    也就不会有“空文件夹闪一下 / 重试生成 (1)”的问题。
+    """
     count = 0
+    made = False
+    empty_dirs: list[Path] = []
     with zipfile.ZipFile(src) as zf:
         for info in zf.infolist():
             rel = zip_safe_name(info)
@@ -4281,11 +4287,24 @@ def zipaes_extract(src: Path, out_dir: Path, password: str) -> int:
                 continue
             target = out_dir / rel
             if info.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
+                # 先记着，等所有文件密码都通过后再补建纯空目录。
+                empty_dirs.append(target)
                 continue
+            data = _zip_read_member(zf, src, info, password)
+            if not made:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                made = True
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(_zip_read_member(zf, src, info, password))
+            target.write_bytes(data)
             count += 1
+        # 能走到这里说明密码全部正确；补建包里的空文件夹条目。
+        if empty_dirs:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for d in empty_dirs:
+                try:
+                    d.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
     return count
 
 
@@ -5382,15 +5401,26 @@ def cmd_decrypt(args) -> None:
                 # 装了哪个压缩软件，就放开它认识的全部格式：tar / iso / gz / 分卷都走这条
                 safe = _extract_dir_for(item, target)
                 safe_pre = safe.exists()
+                # 先解到同盘隐藏暂存目录：密码错 / 取消时最终目录 safe 从未创建，
+                # 不会出现“包名空文件夹闪一下、重试又生成 (1)”。成功后同盘改名提交。
+                stage = Path(tempfile.mkdtemp(prefix=".fttmp_", dir=str(target)))
                 used = ""
-                if find_archivers():
-                    used = archiver_extract(item, safe, password)
-                elif tar_extract(item, safe):
-                    # Win10 1803+ 自带 tar.exe 能读 7z / 部分 rar，不用装任何软件
-                    used = "系统自带 tar"
-                else:
-                    hint = "" if system_tar() else "（这台机器连系统自带的 tar.exe 都没有，是很老的系统）"
-                    die(f"解这种包需要压缩软件：7-Zip / WinRAR / Bandizip 装一个即可{hint}")
+                try:
+                    if find_archivers():
+                        used = archiver_extract(item, stage, password)
+                    elif tar_extract(item, stage):
+                        # Win10 1803+ 自带 tar.exe 能读 7z / 部分 rar，不用装任何软件
+                        used = "系统自带 tar"
+                    else:
+                        hint = "" if system_tar() else "（这台机器连系统自带的 tar.exe 都没有，是很老的系统）"
+                        die(f"解这种包需要压缩软件：7-Zip / WinRAR / Bandizip 装一个即可{hint}")
+                    if safe.exists():
+                        # 极小概率撞名（unique 已避让）：换个唯一名字再提交
+                        safe = Path(unique_path(safe))
+                    stage.rename(safe)
+                except BaseException:
+                    shutil.rmtree(stage, ignore_errors=True)
+                    raise
                 target = safe
                 extracted = True
                 print(f"[完成] 已解压到：{target}（{used}）")
@@ -9701,25 +9731,52 @@ def _seven_out(args: list, password: str = "", timeout: int = 300) -> str:
     return out
 
 
-def arc_list(path: Path) -> dict:
-    """看一眼包里有什么，不解开。zip 用内置，7z/rar 借本机的 7-Zip。"""
+def arc_list(path: Path, password: str = "") -> dict:
+    """看一眼包里有什么，不解开。zip 用内置，7z/rar 借本机的 7-Zip。
+
+    加密包必须先给对密码才返回文件列表：前端在预览前先弹密码框，
+    避免“预览了半天、勾选解压才报密码错并留下空文件夹”。
+    没给密码 / 密码错统一抛 NeedPassword，由服务端转成前端密码框。
+    """
     items: list[dict] = []
     note = ""
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as z:
-            for i in z.infolist():
+            infos = z.infolist()
+            for i in infos:
                 items.append({"name": i.filename, "size": i.file_size,
                               "isdir": i.is_dir()})
-            # 文件名通常不加密，所以加密包也能预览；但解压内容时必须要密码。
             encrypted = any(i.compress_type == 99 or (i.flag_bits & 0x1)
-                            for i in z.infolist())
+                            for i in infos)
+            if encrypted:
+                if not password:
+                    raise NeedPassword([path.name], wrong=False, kind="archive")
+                # 试读第一个加密文件条目即可验证口令（AES 校验码 / ZipCrypto），
+                # 不写盘；密码错在这里抛出，目标目录根本还没创建。
+                probe = next((i for i in infos if not i.is_dir() and
+                               (i.compress_type == 99 or (i.flag_bits & 0x1))),
+                              None)
+                if probe is not None:
+                    try:
+                        _zip_read_member(z, path, probe, password)
+                    except ValueError as exc:
+                        if _is_password_error_text(str(exc)):
+                            raise NeedPassword([path.name], wrong=True,
+                                               kind="archive")
+                        raise
         return {"kind": "zip", "items": items, "note": note,
                 "encrypted": encrypted}
     seven = find_7z()
     if not seven:
         raise RuntimeError("这个包要看内容得有 7-Zip（装一个 7-Zip 就能预览了；"
                            "只有 WinRAR 的话只能整包解）")
-    text = _seven_out([seven, "l", "-slt", str(path)])
+    try:
+        text = _seven_out([seven, "l", "-slt", str(path)], password=password)
+    except RuntimeError as exc:
+        if _is_password_error_text(str(exc)):
+            raise NeedPassword([path.name], wrong=bool(password),
+                               kind="archive")
+        raise
     cur = None
     for raw in text.splitlines():
         line = raw.rstrip()
@@ -9743,7 +9800,14 @@ def arc_list(path: Path) -> dict:
     # 第一块是包自己，去掉
     if items and items[0]["name"].lower().endswith(path.name.lower()):
         items = items[1:]
-    return {"kind": "7z", "items": items, "note": note}
+    # 7z -slt 对加密条目输出 “Encrypted = +”；文件名加密时可能一条都列不出。
+    encrypted = "Encrypted = +" in text
+    if encrypted and not password:
+        raise NeedPassword([path.name], wrong=False, kind="archive")
+    if not items and _is_password_error_text(text):
+        raise NeedPassword([path.name], wrong=bool(password), kind="archive")
+    return {"kind": "7z", "items": items, "note": note,
+            "encrypted": encrypted}
 
 
 def arc_extract_pick(path: Path, names: list, out_dir: Path, password: str = "",
@@ -9757,7 +9821,7 @@ def arc_extract_pick(path: Path, names: list, out_dir: Path, password: str = "",
     加密条目缺密码 / 密码错时抛 NeedPassword，由服务端转成前端密码框；
     force=True（用户明确说“没密码，硬试”）时不再弹，按普通失败返回。
     """
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # 不在函数开头建 out_dir：密码错 / 没密码时，最终目录根本不该出现。
     if zipfile.is_zipfile(path):
         n = 0
         with zipfile.ZipFile(path) as z:
@@ -9774,6 +9838,7 @@ def arc_extract_pick(path: Path, names: list, out_dir: Path, password: str = "",
                 if locked:
                     raise NeedPassword([path.name], wrong=False, kind="archive")
             used = set()
+            made = False
             for info in picked:
                 rel = zip_safe_name(info) or PurePosixPath(info.filename).name
                 if flat:
@@ -9786,7 +9851,6 @@ def arc_extract_pick(path: Path, names: list, out_dir: Path, password: str = "",
                     target = out_dir / cand
                 else:
                     target = out_dir / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     data = _zip_read_member(z, path, info, password)
                 except ValueError as exc:
@@ -9794,6 +9858,11 @@ def arc_extract_pick(path: Path, names: list, out_dir: Path, password: str = "",
                         raise NeedPassword([path.name], wrong=bool(password),
                                            kind="archive")
                     raise
+                # 密码验证通过、真正要写盘时才建目录。
+                if not made:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    made = True
+                target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
                 n += 1
         return _pick_settle(out_dir, n, beside_if_one)
@@ -9802,23 +9871,46 @@ def arc_extract_pick(path: Path, names: list, out_dir: Path, password: str = "",
         raise RuntimeError("挑着解要靠 7-Zip，装一个再试；现在只能整包解")
     args = [seven, "e" if flat else "x", f"-o{out_dir}", str(path)]
     args += [str(x) for x in names]
+    # 外部内核可能在密码校验前就建好输出目录；记下它原本是否存在，
+    # 密码失败时只回收“本次新建且仍为空”的目录，绝不碰用户原有文件夹。
+    existed = out_dir.exists()
     try:
         text = _seven_out(args, password=password)
     except RuntimeError as exc:
         if not force and _is_password_error_text(str(exc)):
+            _remove_empty_new_dir(out_dir, existed)
             raise NeedPassword([path.name], wrong=bool(password), kind="archive")
         raise
     if "Everything is Ok" not in text and os.name == "nt":
         detail = (text.strip().splitlines() or ["未知原因"])[-1][:120]
         if not force and _is_password_error_text(detail):
+            _remove_empty_new_dir(out_dir, existed)
             raise NeedPassword([path.name], wrong=bool(password), kind="archive")
         raise RuntimeError("解压没成功：" + detail)
     return _pick_settle(out_dir, len(names), beside_if_one)
 
 
+def _remove_empty_new_dir(d: Path, existed: bool) -> None:
+    """密码失败后回收“本次新建且仍为空”的输出目录。
+
+    原本就存在、或里面已经有文件的目录一律不删，避免误伤用户数据。
+    """
+    try:
+        if existed or not d.is_dir():
+            return
+        if any(d.iterdir()):
+            return
+        d.rmdir()
+    except OSError:
+        pass
+
+
 def _pick_settle(out_dir: Path, n: int, beside_if_one: bool):
     """挑出来只有一个文件时，从文件夹里挪到包旁边，别让用户多点一层。"""
     if not beside_if_one:
+        return n, out_dir
+    if not out_dir.exists():
+        # 一个文件都没写出来（例如没勾选条目）时，目录可能根本没建。
         return n, out_dir
     files = [p for p in out_dir.rglob("*") if p.is_file()]
     if len(files) != 1:
