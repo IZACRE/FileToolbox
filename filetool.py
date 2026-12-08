@@ -4408,32 +4408,29 @@ def _extract_dir_for(pkg: Path, target: Path) -> Path:
     return target
 
 
-def _flatten_single_file(stage: Path, parent: Path) -> Path | None:
-    """外部引擎（7z/rar/Bandizip）解到临时目录后，若根下只有一个散文件，
-    就把它挪到压缩包所在目录 parent，避免“一个文件也套一层同名文件夹”。
-
-    根下有多个条目、或自带顶层文件夹（stage 里是一个目录）时返回 None，
-    由调用方按“文件夹整体提交”，不拆包内本来的目录结构。
+def _settle_single_top(stage: Path, parent: Path) -> Path | None:
+    """外部引擎（7z/rar/Bandizip）解到系统 TEMP 后，若根下只有一个条目，
+    就把它直接挪到压缩包所在目录 parent，避免“一个文件也套一层同名文件夹”
+    以及“包名/包名”双层目录：
+      - 唯一散文件：平铺到 parent；
+      - 唯一文件夹：保留包内自带的顶层目录名（不再额外套压缩包同名目录）。
+    根下有多个条目时返回 None，由调用方把整个 stage 提交为“包同名文件夹”。
     """
     try:
         entries = list(stage.iterdir())
     except OSError:
         return None
-    files = [p for p in entries if p.is_file()]
-    dirs = [p for p in entries if p.is_dir()]
-    if len(entries) == 1 and len(files) == 1 and not dirs:
-        src = files[0]
-        dst = unique_path(parent / src.name)
-        try:
-            shutil.move(str(src), str(dst))
-        except OSError:
-            return None
-        try:
-            stage.rmdir()
-        except OSError:
-            pass
-        return dst
-    return None
+    if len(entries) != 1:
+        return None
+    only = entries[0]
+    dst = unique_path(parent / only.name)
+    try:
+        shutil.move(str(only), str(dst))
+    except OSError:
+        return None
+    # 唯一条目已移走，清掉 TEMP 里的空壳（顺带处理可能的隐藏占位文件）。
+    shutil.rmtree(stage, ignore_errors=True)
+    return dst
 
 
 def zip_decrypt(src: Path, out_dir: Path, password: str) -> None:
@@ -5429,9 +5426,11 @@ def cmd_decrypt(args) -> None:
                 # 装了哪个压缩软件，就放开它认识的全部格式：tar / iso / gz / 分卷都走这条
                 safe = _extract_dir_for(item, target)
                 safe_pre = safe.exists()
-                # 先解到同盘隐藏暂存目录：密码错 / 取消时最终目录 safe 从未创建，
-                # 不会出现“包名空文件夹闪一下、重试又生成 (1)”。成功后同盘改名提交。
-                stage = Path(tempfile.mkdtemp(prefix=".fttmp_", dir=str(target)))
+                # 中间目录必须放在系统临时盘，不能放输出目录（桌面）：
+                # Windows 上“.”开头的文件夹并不会自动隐藏，放桌面会在解压时
+                # 闪一下临时文件夹；密码错/取消时还会留下空壳。解压全程只写 TEMP，
+                # 成功后才一次性搬到目标位置，桌面不会出现“先建后删/改名”的过程。
+                stage = Path(tempfile.mkdtemp(prefix="ft_extract_"))
                 used = ""
                 try:
                     if find_archivers():
@@ -5442,16 +5441,18 @@ def cmd_decrypt(args) -> None:
                     else:
                         hint = "" if system_tar() else "（这台机器连系统自带的 tar.exe 都没有，是很老的系统）"
                         die(f"解这种包需要压缩软件：7-Zip / WinRAR / Bandizip 装一个即可{hint}")
-                    # 外部引擎无法预知包内结构：若解出来根下只有一个散文件，
-                    # 直接平铺到输出目录，不套“压缩包同名文件夹”。
-                    flat = _flatten_single_file(stage, target)
-                    if flat is not None:
-                        target = flat
+                    # 外部引擎无法预知包内结构：根下只有一个散文件就平铺、
+                    # 只有一个自带顶层文件夹就直接采用，都不额外套同名目录。
+                    settled = _settle_single_top(stage, target)
+                    if settled is not None:
+                        target = settled
                     else:
                         if safe.exists():
                             # 极小概率撞名（unique 已避让）：换个唯一名字再提交
                             safe = Path(unique_path(safe))
-                        stage.rename(safe)
+                        # TEMP 与目标可能不在同一盘（如 TEMP 在 C:、桌面在 E:），
+                        # 不能用 rename（跨卷会 EXDEV）；move 同盘原子改名、跨盘复制后删源。
+                        shutil.move(str(stage), str(safe))
                         target = safe
                 except BaseException:
                     shutil.rmtree(stage, ignore_errors=True)
@@ -6547,6 +6548,22 @@ def _same_path(a: Path, b: Path) -> bool:
         return str(a) == str(b)
 
 
+def _merge_output_path(first: Path, out_arg, ext: str) -> Path:
+    """合并结果的落盘位置（Word/Excel/PDF 共用）。
+
+    - 没指定输出：放到第一个源文件旁边，文件名沿用第一份（xxx_合并.ext），撞名自动避让；
+    - 指定成一个已存在的文件夹：放进该文件夹并使用默认文件名，别把文件夹名当成文件名；
+    - 指定成文件路径：原样返回（缺扩展名由各格式调用方补全）。
+    """
+    default_name = f"{first.stem}_{_on('合并', 'Merged')}{ext}"
+    if out_arg:
+        out = Path(out_arg).expanduser().resolve()
+        if out.is_dir():
+            return unique_path(out / default_name)
+        return out
+    return unique_path(first.parent / default_name)
+
+
 def cmd_word(args) -> None:
     kind = getattr(args, "kind", None) or "word"
     order_path = _order_file(args.order_file)
@@ -6689,10 +6706,8 @@ def cmd_word(args) -> None:
             warn("预览模式，未生成文件。去掉 --dry-run 即开始合并")
             return
 
-        # 没指定输出就放在第一个文件旁边（和 Excel/PDF 合并保持一致），别落到程序目录
-        out = Path(args.out).expanduser().resolve() if args.out else unique_path(
-            chosen[0].parent / f"{_on('合并结果', 'Merged')}_{time.strftime('%Y%m%d_%H%M%S')}.docx"
-        )
+        # 默认放第一个源文件旁边、沿用源名（xxx_合并.docx）；指定成文件夹时在里面命名。
+        out = _merge_output_path(chosen[0], args.out, ".docx")
         # 用户常只写"合并"两字：没有 .docx 后缀 Word 就打不开，这里自动补上
         low = out.suffix.lower()
         if low != ".docx":
@@ -9502,8 +9517,7 @@ def cmd_xlsx_merge(args) -> None:
     files = _pick_files(args.paths, (".xlsx", ".xlsm"), "Excel 文件")
     mode = getattr(args, "mode", None) or "append"
     add_src = not getattr(args, "no_src", False)
-    out = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else \
-        unique_path(files[0].parent / f"{_on('合并表格', 'Merged sheets')}_{time.strftime('%Y%m%d_%H%M%S')}.xlsx")
+    out = _merge_output_path(files[0], getattr(args, "out", None), ".xlsx")
     files = [f for f in files if f.resolve() != out]      # 别把输出文件自己又读回去
 
     if mode == "sheets":
@@ -9639,8 +9653,7 @@ def cmd_pdf_merge(args) -> None:
     except ImportError:
         die("这台机器没带 PDF 引擎（pypdf）。用 文件工具箱.bat 启动就自带。")
     files = _pick_files(args.paths, (".pdf",), "PDF 文件")
-    out = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else \
-        unique_path(files[0].parent / f"{_on('合并PDF', 'Merged PDF')}_{time.strftime('%Y%m%d_%H%M%S')}.pdf")
+    out = _merge_output_path(files[0], getattr(args, "out", None), ".pdf")
     files = [f for f in files if f.resolve() != out]
 
     writer = PdfWriter()

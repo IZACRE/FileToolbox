@@ -98,23 +98,15 @@
 
   const logEl = $('#log');
   const dock = $('#dock');
-  // 折叠状态记在本机，重开程序还是你上次的选择
-  const DOCK_KEY = 'ftb.dock.fold';
-  function setDockFolded(fold, save) {
+  // 运行记录每次启动都默认收起：只有用户本次手动点箭头才展开。
+  // 不再把“展开”持久化——否则上次展开过，下次打开/刷新没点它也会自动摊开。
+  function setDockFolded(fold) {
     if (!dock) return;
     dock.classList.toggle('is-folded', !!fold);
     syncDockLast();
-    if (save) {
-      try { localStorage.setItem(DOCK_KEY, fold ? '1' : '0'); } catch (e) {}
-    }
   }
   function initDockFold() {
-    let v = '1';
-    try {
-      const got = localStorage.getItem(DOCK_KEY);
-      if (got === '0' || got === '1') v = got;
-    } catch (e) {}
-    setDockFolded(v === '1', false);
+    setDockFolded(true);
   }
   const pill = $('#pill');
   const dot = $('.dot');
@@ -1473,14 +1465,9 @@
     if (mfiles.length < 2) return log('至少要 2 个文件才能合', 'l-err');
     if (k === 'mixed' || !k) return log('现在混着好几种格式，同样格式的放一起才能合', 'l-err');
     await run('合并', async () => {
-      // 没填存成哪就按设置里的导出文件夹走，名字用第一个文件推
-      let out = ($('#mg-out') && $('#mg-out').value.trim()) || '';
-      if (!out) {
-        const dir = stOut();
-        const first = (mfiles[0].path || '').split(/[\\/]/).pop();
-        const m = first.match(/\.([A-Za-z0-9]{1,6})$/);
-        if (dir && m) out = `${dir.replace(/[\\/]$/, '')}/${first.slice(0, -(m[0].length))}_合并${m[0]}`;
-      }
+      // 输出框留空：后端默认放到第一个源文件旁边、沿用源名（xxx_合并）。
+      // 只有用户显式选/填了路径才传；若填的是文件夹，后端会在里面自动命名。
+      const out = ($('#mg-out') && $('#mg-out').value.trim()) || '';
       const j = await api('/api/merge', {
         kind: k,
         files: mfiles.map(f => f.path),
@@ -4501,7 +4488,7 @@
 
   on('#dock-toggle', 'click', () => {
     if (!dock) return;
-    setDockFolded(!dock.classList.contains('is-folded'), true);
+    setDockFolded(!dock.classList.contains('is-folded'));
   });
   on('#dock-clear', 'click', () => {
     if (!logEl) return;
