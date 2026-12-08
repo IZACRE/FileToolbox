@@ -215,6 +215,7 @@ static PFN_CREATE_ENV g_create_env = nullptr;
 
 static wchar_t g_root[MAX_PATH * 2] = {0};
 static bool    g_ui_en = false;   // 界面语言：跟网页那边一致，读 lang.txt
+static DWORD   g_t0 = 0;          // 进程启动时刻，diag 每行打相对毫秒
 
 // 拖放进不来的时候，得有个东西能证明是"没到窗口"还是"到了没处理"。
 // 每次启动重写，用户把这几行发我就够定位了。
@@ -225,12 +226,15 @@ static void diag(const wchar_t *fmt, ...) {
     HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
-    wchar_t buf[1024];
+    wchar_t body[900];
     va_list ap;
     va_start(ap, fmt);
-    _vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, ap);
+    _vsnwprintf_s(body, _countof(body), _TRUNCATE, fmt, ap);
     va_end(ap);
-    wcscat_s(buf, L"\r\n");
+    wchar_t buf[1024];
+    DWORD el = g_t0 ? (GetTickCount64() - g_t0) : 0;
+    _snwprintf_s(buf, _countof(buf), _TRUNCATE,
+                 L"[+%4ums] %s\r\n", (unsigned)el, body);
     DWORD w = 0;
     WriteFile(f, buf, (DWORD)(wcslen(buf) * sizeof(wchar_t)), &w, NULL);
     CloseHandle(f);
@@ -238,6 +242,9 @@ static void diag(const wchar_t *fmt, ...) {
 
 static ICoreWebView2Controller *g_ctrl = nullptr;
 static ICoreWebView2 *g_view = nullptr;
+static ICoreWebView2Environment *g_env = nullptr;
+static volatile LONG g_env_ready = 0;    // 环境创建完成（可能早于窗口）
+static volatile LONG g_ctrl_started = 0;  // 控制器只允许创建一次
 static HWND g_hwnd = nullptr;
 static const wchar_t *g_url = nullptr;
 static double g_dpr = 0.0;         // 网页报上来的真实 devicePixelRatio
@@ -490,7 +497,14 @@ HRESULT STDMETHODCALLTYPE EnvDone::Invoke(HRESULT hr, ICoreWebView2Environment *
         fail(L"WebView2 环境创建失败。\n\n这台机器可能没装 WebView2 运行时。");
         return S_OK;
     }
-    env->CreateCoreWebView2Controller(g_hwnd, new CtrlDone());
+    g_env = env;
+    env->AddRef();
+    InterlockedExchange(&g_env_ready, 1);
+    // 环境可能在窗口建好之前就回来了（与 Python 启动并行）：
+    // 那时只存环境，等 WinMain 建好窗口再建控制器；窗口已在则立即建。
+    if (g_hwnd && InterlockedCompareExchange(&g_ctrl_started, 1, 0) == 0) {
+        env->CreateCoreWebView2Controller(g_hwnd, new CtrlDone());
+    }
     return S_OK;
 }
 
@@ -992,9 +1006,15 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-// 等 Python 把地址写出来
+// 等 Python 把地址写出来。等待期间顺手泵消息，让并行初始化的
+// WebView2 环境回调（EnvDone）能在这时候执行，而不是干等到窗口建好。
 static BOOL wait_url(const wchar_t *file, wchar_t *out, size_t cap) {
-    for (int i = 0; i < 120; i++) {          // 最多等 24 秒
+    for (int i = 0; i < 480; i++) {          // 最多等 24 秒（50ms 一轮）
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
         HANDLE f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (f != INVALID_HANDLE_VALUE) {
@@ -1007,13 +1027,14 @@ static BOOL wait_url(const wchar_t *file, wchar_t *out, size_t cap) {
                 if (w > 0) return TRUE;
             }
         }
-        Sleep(200);
+        Sleep(50);
     }
     return FALSE;
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     (void)prev; (void)cmdline; (void)show;
+    g_t0 = GetTickCount64();
     enable_dpi();   // 必须在建任何窗口之前
 
     wchar_t self[MAX_PATH * 2];
@@ -1088,7 +1109,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
             wchar_t cmd[4096];
             _snwprintf_s(cmd, _countof(cmd), _TRUNCATE,
                          L"\"%s\\System32\\tar.exe\" -xzf \"%s\" -C \"%s\"", windir, tgz, root);
+            diag(L"开始解压内置运行时（更新后首次启动较慢属正常）");
             run_and_wait(cmd);
+            diag(L"内置运行时解压完成");
             DeleteFileW(tgz);
             if (!file_exists(py))
                 fail(L"内置运行时没解压出来。\n\n可能被杀毒软件拦了。\n目录：%s", root);
@@ -1123,6 +1146,38 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     if (!CreateProcessW(NULL, run, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                         NULL, root, &si, &pi))
         fail(L"界面服务启动失败。\n\nPython：%s", py);
+    diag(L"Python 进程已拉起，等待地址（同时初始化 WebView2）");
+
+    // 与 Python 冷启动并行：先把 WebView2 环境拉起来（异步，回调在 wait_url
+    // 的消息泵里派发）。此时还没有窗口，EnvDone 只缓存环境，等窗口建好再建控制器。
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    OleInitialize(nullptr);
+
+    wchar_t loader[MAX_PATH * 2];
+    _snwprintf_s(loader, _countof(loader), _TRUNCATE, L"%s\\WebView2Loader.dll", root);
+    HMODULE mod = LoadLibraryW(loader);
+    if (!mod) {
+        TerminateProcess(pi.hProcess, 1);
+        fail(L"缺少界面内核文件 WebView2Loader.dll。\n\n"
+             L"它本该解压到：\n%s\n\n重新跑一次这个 exe 试试。", root);
+    }
+    g_create_env = (PFN_CREATE_ENV)GetProcAddress(mod, "CreateCoreWebView2EnvironmentWithOptions");
+    if (!g_create_env) {
+        TerminateProcess(pi.hProcess, 1);
+        fail(L"WebView2Loader.dll 版本不对。");
+    }
+    // 第三参必须是 nullptr：曾传自定义 EnvironmentOptions，部分机器上
+    // CreateEnvironment 会同步返回 E_INVALIDARG(0x80070057)，回调不触发、窗口全白。
+    HRESULT he = g_create_env(nullptr, root, nullptr, new EnvDone());
+    diag(L"CreateEnvironment 调用返回 0x%08X", (unsigned)he);
+    if (FAILED(he)) {
+        TerminateProcess(pi.hProcess, 1);
+        fail(L"界面内核初始化失败（错误码 0x%08X）。\n\n"
+             L"请安装或修复微软 WebView2 Runtime（Win11 一般自带）：\n"
+             L"https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
+             L"若已安装仍提示失败，请把下面目录里的 drag.log 发给作者：\n%s",
+             (unsigned)he, root);
+    }
 
     wchar_t url[1024];
     if (!wait_url(urlfile, url, _countof(url))) {
@@ -1130,9 +1185,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         fail(L"界面没起来（服务没有报出地址）。\n\n可能是端口全被占了，或者被杀毒软件拦了。");
     }
     g_url = url;
-
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    OleInitialize(nullptr);
+    diag(L"Python 地址就绪：%s", url);
 
     WNDCLASSEXW wc = {0};
     wc.cbSize = sizeof(wc);
@@ -1176,31 +1229,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
                  (LPARAM)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, cxs, cys, LR_DEFAULTCOLOR));
     diag(L"系统 DPI=%u, 窗口 %dx%d", sysdpi, winw, winh);
 
-    wchar_t loader[MAX_PATH * 2];
-    _snwprintf_s(loader, _countof(loader), _TRUNCATE, L"%s\\WebView2Loader.dll", root);
-    HMODULE mod = LoadLibraryW(loader);
-    if (!mod) {
-        TerminateProcess(pi.hProcess, 1);
-        fail(L"缺少界面内核文件 WebView2Loader.dll。\n\n"
-             L"它本该解压到：\n%s\n\n重新跑一次这个 exe 试试。", root);
-    }
-    g_create_env = (PFN_CREATE_ENV)GetProcAddress(mod, "CreateCoreWebView2EnvironmentWithOptions");
-    if (!g_create_env) {
-        TerminateProcess(pi.hProcess, 1);
-        fail(L"WebView2Loader.dll 版本不对。");
-    }
-    // 第三参必须是 nullptr：曾传自定义 EnvironmentOptions，部分机器上
-    // CreateEnvironment 会同步返回 E_INVALIDARG(0x80070057)，回调不触发、窗口全白。
-    // 本地回环直连改由后端 NO_PROXY 环境变量保证，不依赖内核启动参数。
-    HRESULT he = g_create_env(nullptr, root, nullptr, new EnvDone());
-    diag(L"CreateEnvironment 调用返回 0x%08X", (unsigned)he);
-    if (FAILED(he)) {
-        TerminateProcess(pi.hProcess, 1);
-        fail(L"界面内核初始化失败（错误码 0x%08X）。\n\n"
-             L"请安装或修复微软 WebView2 Runtime（Win11 一般自带）：\n"
-             L"https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
-             L"若已安装仍提示失败，请把下面目录里的 drag.log 发给作者：\n%s",
-             (unsigned)he, root);
+    // 环境在等 Python 地址期间已并行初始化。窗口建好后若环境就绪，立刻建控制器；
+    // 若环境还没回来，EnvDone 会在消息循环里建（g_ctrl_started 保证只建一次）。
+    if (g_env_ready && g_env &&
+        InterlockedCompareExchange(&g_ctrl_started, 1, 0) == 0) {
+        g_env->CreateCoreWebView2Controller(g_hwnd, new CtrlDone());
     }
 
     // 关键：注册拖放，窗口自己接 Windows 给的真路径。
@@ -1214,6 +1247,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
     SetFocus(g_hwnd);
+    diag(L"主窗口已显示，等待 WebView2 首帧");
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
