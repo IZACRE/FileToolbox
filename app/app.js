@@ -2577,11 +2577,11 @@
   }
 
   /* 确认后真正去解，带密码重试 */
-  async function extractNow(paths, out) {
+  async function extractNow(paths, out, keep) {
     await run('解压', async () => {
       let pw = '';
       for (let i = 0; i < 4; i++) {
-        const j = await api('/api/extract', { paths, out, password: pw, keep: false });
+        const j = await api('/api/extract', { paths, out, password: pw, keep: !!keep });
         if (!j.need_password) return j.log;
         const ans = await askExtractPw(j);
         if (ans === null) return '已经取消，压缩包没动';
@@ -2594,7 +2594,9 @@
   /* 拖进来就解，不先问一句：解到包旁边，原包不动，有密码才弹密码框 */
   async function quickExtractInDrop(arcs) {
     if ($('#uz-paths')) $('#uz-paths').value = arcs.join('\n');
-    await extractNow(arcs, null);
+    // 拖拽即解同样尊重“解完保留压缩包”勾选；默认勾选，原包不动。
+    const keep = !!($('#uz-keep') && $('#uz-keep').checked);
+    await extractNow(arcs, null, keep);
   }
 
   on('[data-run="extract"]', 'click', async () => {
@@ -4402,6 +4404,13 @@
         pw = ans;
         peekPwCache[f] = pw;
         continue;
+      }
+      if (j.preview === false) {
+        // 有压缩软件但列不了目录（如只有 Bandizip 的 bc.exe）：不弹预览窗、不甩红色错误，
+        // 直接告诉用户整包解压即可；单文件会在后端自动平铺。
+        const noPreviewNote = '当前压缩软件不支持勾选预览，直接点「开始解压」即可，单个文件会自动平铺到压缩包旁边';
+        log(`${nm}：${j.note || noPreviewNote}`, 'l-dim');
+        return;
       }
       peekItems = j.items || [];
       if (!peekItems.length) {

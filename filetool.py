@@ -4408,6 +4408,34 @@ def _extract_dir_for(pkg: Path, target: Path) -> Path:
     return target
 
 
+def _flatten_single_file(stage: Path, parent: Path) -> Path | None:
+    """外部引擎（7z/rar/Bandizip）解到临时目录后，若根下只有一个散文件，
+    就把它挪到压缩包所在目录 parent，避免“一个文件也套一层同名文件夹”。
+
+    根下有多个条目、或自带顶层文件夹（stage 里是一个目录）时返回 None，
+    由调用方按“文件夹整体提交”，不拆包内本来的目录结构。
+    """
+    try:
+        entries = list(stage.iterdir())
+    except OSError:
+        return None
+    files = [p for p in entries if p.is_file()]
+    dirs = [p for p in entries if p.is_dir()]
+    if len(entries) == 1 and len(files) == 1 and not dirs:
+        src = files[0]
+        dst = unique_path(parent / src.name)
+        try:
+            shutil.move(str(src), str(dst))
+        except OSError:
+            return None
+        try:
+            stage.rmdir()
+        except OSError:
+            pass
+        return dst
+    return None
+
+
 def zip_decrypt(src: Path, out_dir: Path, password: str) -> None:
     members = 0
     try:
@@ -5414,14 +5442,20 @@ def cmd_decrypt(args) -> None:
                     else:
                         hint = "" if system_tar() else "（这台机器连系统自带的 tar.exe 都没有，是很老的系统）"
                         die(f"解这种包需要压缩软件：7-Zip / WinRAR / Bandizip 装一个即可{hint}")
-                    if safe.exists():
-                        # 极小概率撞名（unique 已避让）：换个唯一名字再提交
-                        safe = Path(unique_path(safe))
-                    stage.rename(safe)
+                    # 外部引擎无法预知包内结构：若解出来根下只有一个散文件，
+                    # 直接平铺到输出目录，不套“压缩包同名文件夹”。
+                    flat = _flatten_single_file(stage, target)
+                    if flat is not None:
+                        target = flat
+                    else:
+                        if safe.exists():
+                            # 极小概率撞名（unique 已避让）：换个唯一名字再提交
+                            safe = Path(unique_path(safe))
+                        stage.rename(safe)
+                        target = safe
                 except BaseException:
                     shutil.rmtree(stage, ignore_errors=True)
                     raise
-                target = safe
                 extracted = True
                 print(f"[完成] 已解压到：{target}（{used}）")
             elif suffix in (".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm",
@@ -9731,6 +9765,74 @@ def _seven_out(args: list, password: str = "", timeout: int = 300) -> str:
     return out
 
 
+def _bz_list_exe() -> str:
+    """列目录要用 bz.exe（l 命令仅 bz.exe 支持）；当前若是 bc.exe，去同目录找 bz.exe。"""
+    exe = _bz_path()
+    if not exe:
+        return ""
+    if Path(exe).name.lower() == "bz.exe":
+        return exe
+    return _sibling_cmd(exe, ("bz.exe",)) or ""
+
+
+def _parse_bz_names(text: str) -> list[dict]:
+    """解析 `bz.exe l -list:s` 的文件名输出。官方未给固定表格样例，按行宽松提取：
+    只丢空行、分隔线、表头和统计行；拿不准的行保留，宁可多列也不误删真实文件名。"""
+    skip = ("archive:", "path:", "type:", "size:", "compressed:", "original:",
+            "files:", "folders:", "total", "method:", "encrypted:",
+            "attributes:", "date:", "time:", "name:")
+    items: list[dict] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or set(line) <= set("-=._ "):
+            continue
+        low = line.lower()
+        if low in ("name", "files", "folders"):
+            continue
+        if any(low.startswith(p) for p in skip):
+            continue
+        if ("files" in low or "folders" in low) and any(c.isdigit() for c in low):
+            continue
+        isdir = line.endswith("/") or line.endswith("\\")
+        name = line.rstrip("/\\").strip()
+        if name:
+            items.append({"name": name, "size": 0, "isdir": isdir})
+    return items
+
+
+def _bandizip_list(path: Path, password: str = "") -> dict | None:
+    """没有 7-Zip 时借 Bandizip 的 bz.exe 列目录。
+
+    返回 None：本机没有 Bandizip；返回 preview=False：有 Bandizip 但列不了
+    （只有 bc.exe、输出无法解析、文件名加密等），前端据此提示直接整包解压，
+    而不是甩一句“得装 7-Zip”。密码问题仍抛 NeedPassword，由前端先弹框。
+    """
+    exe = _bz_list_exe()
+    if not exe:
+        return None
+    cmd = [exe, "l", "-list:s", "-y"]
+    if password:
+        cmd.append(f"-p:{password}")
+    cmd.append(str(path))
+    done, msg = _run_pack_tool(cmd, timeout=180)
+    low = (msg or "").lower()
+    pw_like = any(h in low for h in ("password", "encrypted", "enter password",
+                                     "密码", "加密"))
+    if not done:
+        if pw_like:
+            raise NeedPassword([path.name], wrong=bool(password), kind="archive")
+        return {"kind": "bandizip", "items": [], "note": "",
+                "encrypted": False, "preview": False}
+    items = _parse_bz_names(msg)
+    if not items:
+        if pw_like and not password:
+            raise NeedPassword([path.name], wrong=False, kind="archive")
+        return {"kind": "bandizip", "items": [], "note": "",
+                "encrypted": bool(password), "preview": False}
+    return {"kind": "bandizip", "items": items[:2000], "note": "",
+            "encrypted": bool(password), "preview": True}
+
+
 def arc_list(path: Path, password: str = "") -> dict:
     """看一眼包里有什么，不解开。zip 用内置，7z/rar 借本机的 7-Zip。
 
@@ -9768,8 +9870,13 @@ def arc_list(path: Path, password: str = "") -> dict:
                 "encrypted": encrypted}
     seven = find_7z()
     if not seven:
-        raise RuntimeError("这个包要看内容得有 7-Zip（装一个 7-Zip 就能预览了；"
-                           "只有 WinRAR 的话只能整包解）")
+        # 没装 7-Zip：Bandizip 的 bz.exe 也能列目录；都不行就友好降级为整包解压。
+        bz_info = _bandizip_list(path, password)
+        if bz_info is not None:
+            return bz_info
+        raise RuntimeError("这个包要看内容得有 7-Zip 或 Bandizip 命令行版（bz.exe）；"
+                           "当前可以直接点「开始解压」整包解，包里只有一个文件时"
+                           "会自动平铺到压缩包旁边，不会多套一层文件夹。")
     try:
         text = _seven_out([seven, "l", "-slt", str(path)], password=password)
     except RuntimeError as exc:
@@ -9868,7 +9975,8 @@ def arc_extract_pick(path: Path, names: list, out_dir: Path, password: str = "",
         return _pick_settle(out_dir, n, beside_if_one)
     seven = find_7z()
     if not seven:
-        raise RuntimeError("挑着解要靠 7-Zip，装一个再试；现在只能整包解")
+        raise RuntimeError("勾选解压需要 7-Zip（Bandizip 暂不支持按文件名挑着解）；"
+                           "直接点「开始解压」整包解即可，单个文件会自动平铺到压缩包旁边")
     args = [seven, "e" if flat else "x", f"-o{out_dir}", str(path)]
     args += [str(x) for x in names]
     # 外部内核可能在密码校验前就建好输出目录；记下它原本是否存在，

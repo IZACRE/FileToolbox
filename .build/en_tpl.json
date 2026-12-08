@@ -275,5 +275,6 @@
  "一个都没勾": "Nothing ticked",
  "和后端的连接断了，关掉窗口重新双击 exe": "Lost the connection to the backend; close the window and double-click the exe again",
  "连不上": "Cannot connect",
- "本地服务没响应：": "Local service not responding: "
+ "本地服务没响应：": "Local service not responding: ",
+ "当前压缩软件不支持勾选预览，直接点「开始解压」即可，单个文件会自动平铺到压缩包旁边": "This archiver cannot preview selected files; just click Extract all. A single file is placed next to the archive automatically."
 }

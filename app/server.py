@@ -2278,7 +2278,9 @@ def api_arc_list(body):
     total = sum(i.get("size") or 0 for i in items if not i.get("isdir"))
     return {"kind": info.get("kind"), "items": items[:2000],
             "count": len(items), "bytes": total, "trunc": len(items) > 2000,
-            "encrypted": bool(info.get("encrypted"))}
+            "encrypted": bool(info.get("encrypted")),
+            "preview": bool(info.get("preview", True)),
+            "note": info.get("note") or ""}
 
 
 def api_arc_pick(body):
