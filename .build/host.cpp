@@ -1041,14 +1041,32 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     if (!GetModuleFileNameW(NULL, self, _countof(self)))
         fail(L"拿不到自己的路径。");
 
-    wchar_t base[MAX_PATH * 2];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) {
-        n = GetEnvironmentVariableW(L"TEMP", base, MAX_PATH);
-        if (n == 0) fail(L"找不到可写的目录。");
+    // 绿色免安装模式：exe 同目录已经有 runtime/app（解压后的文件夹），
+    // 就直接用，不再往 LOCALAPPDATA 解压 25MB——新用户双击即起，没有首次解压等待。
+    wchar_t self_dir[MAX_PATH * 2] = {0};
+    wcscpy_s(self_dir, _countof(self_dir), self);
+    wchar_t *last_slash = wcsrchr(self_dir, L'\\');
+    if (last_slash) *last_slash = 0;
+    wchar_t probe[MAX_PATH * 2];
+    _snwprintf_s(probe, _countof(probe), _TRUNCATE, L"%s\\runtime\\python.exe", self_dir);
+    bool portable = file_exists(probe);
+    if (portable) {
+        _snwprintf_s(probe, _countof(probe), _TRUNCATE, L"%s\\app\\server.py", self_dir);
+        portable = file_exists(probe);
     }
+
     wchar_t root[MAX_PATH * 2];
-    _snwprintf_s(root, _countof(root), _TRUNCATE, L"%s\\FileToolbox\\%s", base, APP_VER);
+    if (portable) {
+        wcscpy_s(root, _countof(root), self_dir);
+    } else {
+        wchar_t base[MAX_PATH * 2];
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) {
+            n = GetEnvironmentVariableW(L"TEMP", base, MAX_PATH);
+            if (n == 0) fail(L"找不到可写的目录。");
+        }
+        _snwprintf_s(root, _countof(root), _TRUNCATE, L"%s\\FileToolbox\\%s", base, APP_VER);
+    }
     mkdirs(root);
     wcscpy_s(g_root, _countof(g_root), root);
     {
@@ -1056,7 +1074,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         _snwprintf_s(lp, _countof(lp), _TRUNCATE, L"%s\\drag.log", root);
         DeleteFileW(lp);
     }
-    diag(L"启动 版本 %s", APP_VER);
+    diag(L"启动 版本 %s 模式 %s", APP_VER, portable ? L"绿色免安装" : L"单文件自解压");
 
     // 拖到图标上
     wchar_t dropbuf[8192];
@@ -1076,6 +1094,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     _snwprintf_s(py, _countof(py), _TRUNCATE, L"%s\\runtime\\python.exe", root);
     _snwprintf_s(entry, _countof(entry), _TRUNCATE, L"%s\\app\\server.py", root);
 
+    // 单文件模式才需要指纹比对与自解压；绿色模式 runtime/app 就在 exe 旁边。
+    if (!portable) {
     // 缓存指纹
     wchar_t stamp[MAX_PATH * 2];
     _snwprintf_s(stamp, _countof(stamp), _TRUNCATE, L"%s\\.payload", root);
@@ -1127,6 +1147,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
                 fail(L"这个 exe 里没有内置运行时，旁边也没有 runtime 文件夹。");
         }
     }
+    } // !portable：绿色模式跳过指纹与自解压
 
     // 清掉上一次的地址文件，免得读到旧的
     wchar_t urlfile[MAX_PATH * 2];

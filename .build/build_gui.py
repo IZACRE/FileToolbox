@@ -251,6 +251,35 @@ def verify(path: Path):
     assert sub == 2 and ok_magic and tail_ok, "产物结构不对"
 
 
+def make_portable_zip(ver: str, launcher: Path) -> Path:
+    """免安装绿色版：纯宿主 exe + runtime/app/pylibs 等打成一个 zip。
+    解压后双击即用，跳过单文件版首次静默解压 25MB 的等待。
+    绿色模式不读 exe 尾部 payload，所以这里用不带 payload 的 host.exe，体积更小。"""
+    top = f"FileToolbox-{ver}-win-x64"
+    zip_path = ROOT / f"{top}.zip"
+    if zip_path.exists():
+        zip_path.unlink()
+    readme = (
+        "文件工具箱 " + ver + " 免安装版\r\n"
+        "========================\r\n"
+        "1. 先把整个文件夹解压出来，不要只单独解压 FileToolbox.exe。\r\n"
+        "2. 双击文件夹里的 FileToolbox.exe 即可使用。\r\n"
+        "3. 全程本地运行、不联网；配置、日志和导出文件都保存在这个文件夹内。\r\n"
+        "4. 若把 FileToolbox.exe 单独拷到别的目录运行，它会在首次启动时自解压到"
+        "系统目录（较慢），属正常现象；整文件夹一起移动则始终免解压。\r\n"
+    ).encode("utf-8-sig")
+    t0 = time.time()
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr(f"{top}/先看我-使用说明.txt", readme)
+        z.write(launcher, f"{top}/FileToolbox.exe")
+        for p in sorted(STAGE.rglob("*")):
+            if p.is_file():
+                arc = f"{top}/" + str(p.relative_to(STAGE)).replace("\\", "/")
+                z.write(p, arc)
+    log(f"绿色 zip 打好：{zip_path.stat().st_size/1048576:.1f} MB，{time.time()-t0:.1f} 秒")
+    return zip_path
+
+
 def main():
     ver = sync_version()
     print(f"构建界面版  v{ver}")
@@ -262,6 +291,7 @@ def main():
     total = assemble(exe, payload)
     verify(OUT_EXE)
     print(f"  完成：{OUT_EXE}  {total/1048576:.1f} MB")
+    make_portable_zip(ver, exe)
 
 
 if __name__ == "__main__":
