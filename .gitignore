@@ -25,3 +25,10 @@ boot.log
 # 构建时生成的英文界面
 app/en/
 .diag/
+
+# 本地产物 / 测试数据，不进仓库
+*.exe
+1/
+*.xlsx
+*.fvault
+恢复码备份.md

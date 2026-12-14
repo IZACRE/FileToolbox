@@ -101,20 +101,24 @@ def stage_files():
         shutil.rmtree(STAGE)
     STAGE.mkdir(parents=True)
 
-    src_zip = ROOT / "filetool_portable.zip"
-    if not src_zip.exists():
-        raise SystemExit("缺少 filetool_portable.zip（里面是便携运行时）")
-    with zipfile.ZipFile(src_zip) as z:
-        for info in z.infolist():
-            z.extract(info, STAGE)
+    # 运行时：Windows 嵌入版 Python，直接取 .build/runtime，不再依赖外层 zip
+    rt_src = BUILD / "runtime"
+    if not (rt_src / "python.exe").exists():
+        raise SystemExit("缺少 .build/runtime/python.exe（Windows 嵌入运行时）")
+    shutil.copytree(rt_src, STAGE / "runtime")
     log(f"运行时已解出：{len(list(STAGE.rglob('*')))} 个条目")
 
-    # 用主目录这份最新的 filetool.py，别用 zip 里的旧副本
     shutil.copy2(ROOT / "filetool.py", STAGE / "filetool.py")
 
-    stale = STAGE / "使用说明.md"          # 压缩包里那份是 bat 时代的，删掉
-    if stale.exists():
-        stale.unlink()
+    # 纯 Python 库：表格(openpyxl/et_xmlfile)、拼音(pypinyin)
+    libs0 = STAGE / "pylibs"
+    libs0.mkdir(exist_ok=True)
+    for name in ("openpyxl", "et_xmlfile", "pypinyin"):
+        src = ROOT / "pylibs" / name
+        if not src.is_dir():
+            raise SystemExit(f"缺少 pylibs/{name}")
+        shutil.copytree(src, libs0 / name,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     (STAGE / "使用说明.txt").write_text(NOTE, "utf-8")
 
     # 界面内核：窗口靠它渲染，启动时从缓存目录加载

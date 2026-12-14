@@ -64,7 +64,6 @@ pylibs/            便携依赖（pypdf / pypinyin / openpyxl / et_xmlfile）
   wv2/             WebView2 头文件与导入库
   runtime/         便携 Python 3.12
   py-embed.zip     打进 payload 的 Python 运行时
-  filetool_portable.zip （在项目根）构建 Linux 单文件包用的便携运行时
   ffmpeg.exe       音视频转码
   libsndfile_x64.dll  MP3 编解码
 发布/              打好的成品
