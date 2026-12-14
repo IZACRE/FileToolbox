@@ -49,6 +49,14 @@ LAUNCH = r'''#!/bin/sh
 # FileToolbox VERSION — Linux 单文件版（作者 ZACRE）
 # 用法：chmod +x 本文件，然后 ./ 它；或者在文件管理器里双击。
 set -e
+ARCH="$(uname -m 2>/dev/null || echo unknown)"
+case "$ARCH" in
+  x86_64|amd64) : ;;
+  *)
+    echo "这个包是给 64 位 Intel/AMD 机器（x86_64）用的，当前架构是 $ARCH，跑不了。" >&2
+    echo "需要 $ARCH 版本请找作者要。" >&2
+    exit 1 ;;
+esac
 OFF=__OFFSET__
 DEST="${XDG_CACHE_HOME:-$HOME/.cache}/FileToolbox/VERSION"
 if [ ! -x "$DEST/.ready" ]; then

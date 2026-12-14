@@ -58,7 +58,7 @@ import zlib
 from pathlib import Path
 from pathlib import PurePosixPath
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 IS_WIN = os.name == "nt"
 
 # =============================================================================
@@ -3894,7 +3894,7 @@ def _zipaes_derive(password: str, salt: bytes, strength: int = 3) -> tuple[bytes
 # 生成结果会和纯 Python 的首块比对，不一致就自动退回慢速实现 —— 只快，不会算错。
 _PS_AES_ECB = """param([string]$KeyHex, [string]$InPath, [string]$OutPath)
 $ErrorActionPreference = 'Stop'
-$key = [byte[]]::new($KeyHex.Length / 2)
+$key = New-Object 'byte[]' ($KeyHex.Length / 2)
 for ($i = 0; $i -lt $key.Length; $i++) { $key[$i] = [Convert]::ToByte($KeyHex.Substring($i * 2, 2), 16) }
 $aes = [System.Security.Cryptography.Aes]::Create()
 $aes.Mode = [System.Security.Cryptography.CipherMode]::ECB

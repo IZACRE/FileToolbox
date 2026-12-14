@@ -1289,12 +1289,25 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     if (stale || !file_exists(py) || !file_exists(entry)) {
         if (payload_len(self) == 0)
             fail(L"这个 exe 里没有内置运行时。\n\n请重新下载完整的 FileToolbox.exe。");
+        // 解压要落 60MB 左右；磁盘满了会在中途失败，报错还看不懂，先看一眼
+        {
+            ULARGE_INTEGER avail = {0}, total = {0}, freeTotal = {0};
+            if (GetDiskFreeSpaceExW(root, &avail, &total, &freeTotal) &&
+                avail.QuadPart < 200ull * 1024 * 1024)
+                fail(L"这台机器的可用空间只剩 %llu MB，装不下内置运行时（需要约 200MB）。\n\n"
+                     L"清理一下 %s 所在的磁盘再打开本程序。",
+                     (unsigned long long)(avail.QuadPart / (1024 * 1024)), root);
+        }
         diag(L"开始解压内置运行时（更新后首次启动较慢属正常）");
         wchar_t emsg[512] = {0};
         BOOL unpacked = unpack_payload(self, root, emsg, _countof(emsg));
         diag(unpacked ? L"内置运行时解压完成" : L"内置运行时解压失败");
         if (!file_exists(py))
             fail(L"内置运行时没解压出来。\n\n%s\n目录：%s", emsg, root);
+        if (!file_exists(entry))
+            fail(L"程序文件没解压完整（缺 app\\server.py）。\n\n"
+                 L"多半是杀毒软件把解压出来的文件删了。把下面这个目录加进杀软信任后重新打开：\n%s",
+                 root);
         HANDLE hs = CreateFileW(stamp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                                 FILE_ATTRIBUTE_NORMAL, NULL);
         if (hs != INVALID_HANDLE_VALUE) {

@@ -39,7 +39,7 @@
 <aside class="rail">
   <div class="brand">
     <img class="logo" src="icon.png" alt="">
-    <div class="brand-txt"><b>FileToolbox</b><span id="ver" class="ver-btn" title="点开看说明">v1.2.3</span></div>
+    <div class="brand-txt"><b>FileToolbox</b><span id="ver" class="ver-btn" title="点开看说明">v1.2.4</span></div>
   </div>
 
   <p class="nav-label" id="recent-label">最近用过</p>
@@ -1080,6 +1080,13 @@
         <p class="doc-by">作者：ZACRE</p>
         <div class="doc-help">优化意见或寻求帮助：<a class="mail" href="mailto:izacre@163.com" data-mail="izacre@163.com">izacre@163.com</a></div>
         <p>双击就用，关掉窗口就结束。</p>
+
+        <h3>1.2.4</h3>
+        <ul>
+          <li><b>兼容 Win7 自带的 PowerShell 2.0</b>。没装新版 PowerShell 的机器上，AES 加密也走快速通道，不再掉回慢速实现。</li>
+          <li><b>强调：启动前先检查磁盘空间和源码完整性</b>。空间不够、或杀毒软件删了文件，会直接说清原因和该处理的目录，不再卡在“没反应”。</li>
+          <li><b>Linux 包加了架构检查</b>。拿去 ARM 或 32 位机器上跑会明确告诉你拿错了包。</li>
+        </ul>
 
         <h3>1.2.3</h3>
         <ul>
