@@ -1844,7 +1844,12 @@ def api_img(body):
         has_mg = bool(F.ext_state().get("magick"))
     except Exception:
         has_mg = False
-    if to not in ("jpg", "png", "bmp", "gif", "tif"):
+    has_pil = False
+    try:
+        has_pil = bool(F._has_module("PIL"))
+    except Exception:
+        has_pil = False
+    if to not in ("jpg", "png", "bmp", "gif", "tif") and not (has_pil and to in ("webp", "ico")):
         # 扩展格式（WEBP/PSD…）只有检测到 ImageMagick 才放行，交给 cmd_imgconv 走 IM；
         # 没装时给明确提示，而不是笼统的“只支持 jpg…”。
         if not (has_mg and to in mg_only):

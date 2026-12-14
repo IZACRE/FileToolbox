@@ -33,3 +33,6 @@ app/en/
 *.fvault
 恢复码备份.md
 .build/linux_runtime/
+.build/native/
+.build/cand/
+.build/stage_gui/

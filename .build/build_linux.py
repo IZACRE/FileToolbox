@@ -67,7 +67,7 @@ if [ ! -x "$PY" ]; then
   fi
 fi
 cd "$DEST"
-exec "$PY" "$DEST/app/server.py" "$@"
+exec "$PY" -E -s "$DEST/app/server.py" "$@"
 '''
 
 def main():

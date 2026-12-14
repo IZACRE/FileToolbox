@@ -24,10 +24,12 @@ TARGETS = VIDEO_TARGETS + ["mp3", "m4a", "flac", "wav", "ogg", "aiff"]
 
 def exe_path():
     """ffmpeg.exe 在 app 目录、上一级，或者命令行里能直接找到。"""
+    names = ("ffmpeg.exe", "ffmpeg") if sys.platform == "win32" else ("ffmpeg", "ffmpeg.exe")
     for r in (_HERE, _HERE.parent):
-        p = r / "ffmpeg.exe"
-        if p.is_file():
-            return p
+        for n in names:
+            p = r / n
+            if p.is_file():
+                return p
     w = shutil.which("ffmpeg.exe") or shutil.which("ffmpeg")
     return Path(w) if w else None
 
@@ -132,8 +134,11 @@ def _cmd(exe, src: Path, dst: Path, to: str, quality: int):
     if to == "m4a":
         return base + ["-vn", "-c:a", "aac", "-b:a", "192k", str(dst)]
     if to in ("flac", "wav", "aiff", "ogg"):
+        names = _names(_run([str(exe), "-hide_banner", "-encoders"]).stdout.decode("utf-8", "ignore"))
+        ogg = (["-c:a", "libopus", "-b:a", "128k"] if "libopus" in names
+               else ["-c:a", "libvorbis", "-q:a", "5"])
         ac = {"flac": ["-c:a", "flac"], "wav": ["-c:a", "pcm_s16le"],
-              "aiff": ["-c:a", "pcm_s16be"], "ogg": ["-c:a", "libopus", "-b:a", "128k"]}[to]
+              "aiff": ["-c:a", "pcm_s16be"], "ogg": ogg}[to]
         return base + ["-vn"] + ac + [str(dst)]
     if to == "mkv":
         # 只换壳，不重编码：一秒一个

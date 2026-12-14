@@ -8148,6 +8148,47 @@ def _pure_convert(src: Path, dst: Path) -> None:
         raise ValueError("内置纯 Python 只能 png↔bmp；转 jpg 请用 Windows 版或装 ImageMagick")
 
 
+_PIL_FMT = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".bmp": "BMP",
+            ".gif": "GIF", ".tif": "TIFF", ".tiff": "TIFF", ".webp": "WEBP",
+            ".ico": "ICO", ".ppm": "PPM"}
+
+
+def _pil_convert(src: Path, dst: Path, side: int = 0, quality: int = 88) -> None:
+    """Linux/国产系统上没 GDI+、也没 ImageMagick 时，用包里自带的 Pillow 转。
+
+    跟 Windows 那条 .NET 路径做的事一样：摆正方向、按最长边缩、按质量重编码。
+    """
+    from PIL import Image, ImageOps   # type: ignore
+
+    fmt = _PIL_FMT.get(dst.suffix.lower())
+    if not fmt:
+        raise ValueError(f"内置 Pillow 转不了 {dst.suffix}")
+    with Image.open(src) as im0:
+        im = ImageOps.exif_transpose(im0)
+        if side and max(im.size) > side:
+            im = im.copy()
+            im.thumbnail((side, side), Image.LANCZOS)
+        else:
+            im = im.copy()
+        if fmt == "JPEG":
+            if im.mode not in ("RGB", "L"):
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                rgba = im.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[-1])
+                im = bg
+            elif im.mode == "L":
+                pass
+            im.save(dst, fmt, quality=quality, optimize=True, progressive=True)
+        elif fmt == "WEBP":
+            im.save(dst, fmt, quality=quality, method=4)
+        elif fmt == "ICO":
+            im.save(dst, fmt, sizes=[(256, 256), (64, 64), (32, 32), (16, 16)])
+        elif fmt == "GIF":
+            im.convert("P", palette=Image.ADAPTIVE).save(dst, fmt, optimize=True)
+        else:
+            im.save(dst, fmt)
+
+
 def _ps_convert(rows: list, outdir: Path, fmt: str, side: int, quality: int) -> tuple[int, int]:
     """Windows 自带 .NET（System.Drawing），不装任何软件就能 jpg/png/bmp/gif/tif 互转。
 
@@ -8389,6 +8430,8 @@ def cmd_imgconv(args) -> None:
                     good, msg = _run_tool(cmd, timeout=180)
                     if not good or not dst.exists():
                         raise RuntimeError((msg or "没生成文件").splitlines()[-1][:120])
+                elif _has_module("PIL"):
+                    _pil_convert(src, dst, side, quality)
                 else:
                     _pure_convert(src, dst)
                 done += 1
@@ -8413,11 +8456,19 @@ def cmd_imgzip(args) -> None:
     print(f" 共 {len(imgs)} 张，长边压到 {side}px、质量 {quality}，压好的放原图旁边（不套文件夹）")
     done = fail = 0
     before = after = 0
+    pil_ok = (not mg) and _has_module("PIL")
     for i, src in enumerate(imgs, start=1):
         _d = src.with_suffix(".jpg")
         dst = unique_path(_d) if _d.exists() else _d
-        okk, msg = _run_tool([mg, str(src), "-auto-orient", "-resize", f"{side}x{side}>",
-                              "-quality", str(quality), str(dst)], timeout=120)
+        okk, msg = (True, "")
+        if pil_ok:
+            try:
+                _pil_convert(src, dst, side, quality)
+            except Exception as exc:
+                okk, msg = False, f"{type(exc).__name__}: {exc}"
+        else:
+            okk, msg = _run_tool([mg, str(src), "-auto-orient", "-resize", f"{side}x{side}>",
+                                  "-quality", str(quality), str(dst)], timeout=120)
         if okk and dst.exists() and dst.stat().st_size > 0:
             done += 1
             before += src.stat().st_size

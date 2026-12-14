@@ -421,6 +421,8 @@ static ICoreWebView2Controller *g_ctrl = nullptr;
 static ICoreWebView2 *g_view = nullptr;
 static ICoreWebView2Environment *g_env = nullptr;
 static volatile LONG g_env_ready = 0;    // 环境创建完成（可能早于窗口）
+static BOOL g_browser_mode = FALSE;      // 没有 WebView2 时退化成系统浏览器打开
+static HINSTANCE g_inst_bm = nullptr;    // 浏览器模式下的实例句柄（消息框用）
 static volatile LONG g_ctrl_started = 0;  // 控制器只允许创建一次
 static HWND g_hwnd = nullptr;
 static const wchar_t *g_url = nullptr;
@@ -629,8 +631,18 @@ public:
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller *ctrl) override {
         diag(L"CtrlDone 控制器回调 hr=0x%08X ctrl=%p", (unsigned)hr, (void *)ctrl);
         if (FAILED(hr) || !ctrl) {
-            fail(L"界面内核没起来（WebView2）。\n\nWin11 自带，按理说不用装；\n"
-                 L"实在不行去微软下个「WebView2 Runtime」装一下。");
+            // 环境在、控制器建不出来（老版本 WebView2 / Win7 常见）：直接用浏览器顶上
+            diag(L"控制器创建失败 hr=0x%08X，改用系统浏览器", (unsigned)hr);
+            g_env_ready = 1;
+            if (g_url) {
+                HINSTANCE r = ShellExecuteW(nullptr, L"open", g_url, nullptr, nullptr, SW_SHOWNORMAL);
+                diag(L"ShellExecute(兜底) 返回 %p", (void *)r);
+                MessageBoxW(nullptr, L"这台电脑的 WebView2 版本太老，界面已改用系统浏览器打开。\n\n"
+                                     L"功能不受影响。", L"FileToolbox", MB_ICONINFORMATION | MB_OK);
+            } else {
+                fail(L"界面内核没起来（WebView2）。\n\nWin11 自带，按理说不用装；\n"
+                     L"实在不行去微软下个「WebView2 Runtime」装一下。");
+            }
             return S_OK;
         }
         g_ctrl = ctrl;
@@ -1299,7 +1311,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
 
     // 拉起 Python 服务
     wchar_t run[4096];
-    _snwprintf_s(run, _countof(run), _TRUNCATE, L"\"%s\" \"%s\" --no-browser", py, entry);
+    _snwprintf_s(run, _countof(run), _TRUNCATE, L"\"%s\" -E -s \"%s\" --no-browser", py, entry);
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof(si));
@@ -1307,6 +1319,30 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     ZeroMemory(&pi, sizeof(pi));
+    // Win7 裸机没有通用 C 运行库(UCRT)，python38.dll 会因为找不到
+    // api-ms-win-crt-*.dll 直接加载失败。先探一下，给出说得清的提示。
+    {
+        wchar_t sysdir[MAX_PATH] = {0};
+        GetSystemDirectoryW(sysdir, MAX_PATH);
+        wchar_t ucrt[MAX_PATH * 2];
+        _snwprintf_s(ucrt, _countof(ucrt), _TRUNCATE, L"%s\\ucrtbase.dll", sysdir);
+        if (GetFileAttributesW(ucrt) == INVALID_FILE_ATTRIBUTES) {
+            wchar_t appucrt[MAX_PATH * 2];
+            _snwprintf_s(appucrt, _countof(appucrt), _TRUNCATE, L"%s\\ucrtbase.dll", root);
+            wchar_t appucrt2[MAX_PATH * 2];
+            _snwprintf_s(appucrt2, _countof(appucrt2), _TRUNCATE, L"%s\\runtime\\ucrtbase.dll", root);
+            if (GetFileAttributesW(appucrt) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesW(appucrt2) == INVALID_FILE_ATTRIBUTES) {
+                MessageBoxW(nullptr,
+                    L"这台系统缺少「通用 C 运行库（UCRT）」，界面引擎跑不起来。\n\n"
+                    L"Windows 7 很常见，装一次就好（只需装一次）：\n"
+                    L"  补丁号 KB2999226，或任何一个「Microsoft Visual C++ 2015-2022 运行库」\n\n"
+                    L"装完再打开本程序即可。",
+                    L"FileToolbox", MB_ICONWARNING);
+            }
+        }
+    }
+
     if (!CreateProcessW(NULL, run, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                         NULL, root, &si, &pi))
         fail(L"界面服务启动失败。\n\nPython：%s", py);
@@ -1319,37 +1355,61 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
 
     wchar_t loader[MAX_PATH * 2];
     _snwprintf_s(loader, _countof(loader), _TRUNCATE, L"%s\\WebView2Loader.dll", root);
+    g_inst_bm = inst;
     HMODULE mod = LoadLibraryW(loader);
     if (!mod) {
-        TerminateProcess(pi.hProcess, 1);
-        fail(L"缺少界面内核文件 WebView2Loader.dll。\n\n"
-             L"它本该解压到：\n%s\n\n重新跑一次这个 exe 试试。", root);
+        diag(L"WebView2Loader.dll 加载失败，退化为系统浏览器");
+        g_browser_mode = TRUE;
     }
-    g_create_env = (PFN_CREATE_ENV)GetProcAddress(mod, "CreateCoreWebView2EnvironmentWithOptions");
-    if (!g_create_env) {
-        TerminateProcess(pi.hProcess, 1);
-        fail(L"WebView2Loader.dll 版本不对。");
+    if (!g_browser_mode) {
+        g_create_env = (PFN_CREATE_ENV)GetProcAddress(mod, "CreateCoreWebView2EnvironmentWithOptions");
+        if (!g_create_env) {
+            diag(L"WebView2Loader.dll 无导出，退化为系统浏览器");
+            g_browser_mode = TRUE;
+        }
     }
     // 第三参必须是 nullptr：曾传自定义 EnvironmentOptions，部分机器上
     // CreateEnvironment 会同步返回 E_INVALIDARG(0x80070057)，回调不触发、窗口全白。
-    HRESULT he = g_create_env(nullptr, root, nullptr, new EnvDone());
+    HRESULT he = g_create_env ? g_create_env(nullptr, root, nullptr, new EnvDone()) : E_FAIL;
     diag(L"CreateEnvironment 调用返回 0x%08X", (unsigned)he);
-    if (FAILED(he)) {
-        TerminateProcess(pi.hProcess, 1);
-        fail(L"界面内核初始化失败（错误码 0x%08X）。\n\n"
-             L"请安装或修复微软 WebView2 Runtime（Win11 一般自带）：\n"
-             L"https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
-             L"若已安装仍提示失败，请把下面目录里的 drag.log 发给作者：\n%s",
-             (unsigned)he, root);
+    if (!g_browser_mode && FAILED(he)) {
+        diag(L"WebView2 环境创建失败，退化为系统浏览器");
+        g_browser_mode = TRUE;
     }
 
     wchar_t url[1024];
     if (!wait_url(urlfile, url, _countof(url))) {
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
         TerminateProcess(pi.hProcess, 1);
-        fail(L"界面没起来（服务没有报出地址）。\n\n可能是端口全被占了，或者被杀毒软件拦了。");
+        if (code == 0xC0000135u)
+            fail(L"界面引擎加载失败：系统缺少运行库（错误码 0xC0000135）。\n\n"
+                 L"Windows 7 请装一次补丁 KB2999226，或 Microsoft Visual C++ 2015-2022 运行库，"
+                 L"装完再打开本程序。");
+        fail(L"界面没起来（服务没有报出地址）。\n\n"
+             L"可能是端口全被占了，或者被杀毒软件拦了。\n"
+             L"进程退出码：0x%08X", (unsigned)code);
     }
     g_url = url;
     diag(L"Python 地址就绪：%s", url);
+
+    if (g_browser_mode) {
+        // 这台机器没有可用的 WebView2（Win7 很常见）：用系统默认浏览器打开界面，
+        // 界面和服务都在本地跑，功能一个不少，只是没有原生窗口和拖拽。
+        HINSTANCE r = ShellExecuteW(nullptr, L"open", g_url, nullptr, nullptr, SW_SHOWNORMAL);
+        diag(L"ShellExecute 打开浏览器返回 %p", (void *)r);
+        if ((INT_PTR)r <= 32) {
+            MessageBoxW(nullptr, L"没有可用的界面内核，也没能打开默认浏览器。\n\n"
+                                 L"请手动在浏览器里打开下面的地址：\n"
+                                 L"(地址在本程序同目录的 url.txt 里)",
+                        L"FileToolbox", MB_ICONWARNING);
+        }
+        MessageBoxW(nullptr, L"这台电脑没有 WebView2 界面内核，已改用系统浏览器打开。\n\n"
+                             L"关掉浏览器并关闭本窗口即可退出程序。",
+                    L"FileToolbox", MB_ICONINFORMATION | MB_OK);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        return 0;
+    }
 
     WNDCLASSEXW wc = {0};
     wc.cbSize = sizeof(wc);

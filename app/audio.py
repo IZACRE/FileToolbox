@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -107,7 +110,13 @@ def _why(d, f):
 
 def probe(path):
     """读一下这个文件是什么货：时长、采样率、声道。"""
-    d = lib()
+    try:
+        d = lib()
+    except Exception:
+        if ffmpeg_ok():
+            secs = _ff_seconds(path)
+            return {"seconds": secs, "rate": 0, "channels": 0, "frames": 0} if secs else None
+        raise
     info = SF_INFO()
     f = _open(d, path, SFM_READ, info)
     if not f:
@@ -126,6 +135,12 @@ def convert_one(src, dst, fmt, chunk=65536):
     fmt = fmt.lower().lstrip(".")
     if fmt not in FORMATS:
         raise ValueError(f"不支持转成 {fmt}")
+
+    # 这台机器写不写得出来这个格式？写不出来但有 ffmpeg 就交给 ffmpeg。
+    if not _lib_can_write(fmt):
+        if ffmpeg_ok():
+            return _ff_convert(src, dst, fmt)
+        raise RuntimeError("这台机器写不出 %s 格式（没有可用的转换内核）" % fmt)
 
     d = lib()
     info = SF_INFO()
@@ -202,32 +217,121 @@ def convert_many(files, to, out_dir=None):
 # 点了才报 "Format not recognised." —— 干脆开局探一遍，写不了的不摆出来。
 # ---------------------------------------------------------------------------
 _WRITABLE = None
+_LIB_CAN = {}
 
 
-def writable_targets() -> list[str]:
-    global _WRITABLE
-    if _WRITABLE is not None:
-        return _WRITABLE
-    got = []
+def _lib_can_write(fmt) -> bool:
+    """libsndfile 自己能不能写出这个格式（缓存一次）。"""
+    if fmt in _LIB_CAN:
+        return _LIB_CAN[fmt]
+    ok = False
+    code = FORMATS.get(fmt)
     try:
         d = lib()
     except Exception:
-        _WRITABLE = []
-        return _WRITABLE
-    for fmt in TARGETS:
-        code = FORMATS.get(fmt)
-        if not code:
-            continue
+        _LIB_CAN[fmt] = False
+        return False
+    if code:
         import tempfile
         info = SF_INFO(0, 44100, 1, code, 0, 0)
         tmp = tempfile.mktemp(suffix="." + fmt)
         h = d.sf_open(tmp.encode("utf-8"), SFM_WRITE, ctypes.byref(info))
         if h:
-            got.append(fmt)
+            ok = True
             d.sf_close(h)
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+    _LIB_CAN[fmt] = ok
+    return ok
+
+
+def writable_targets() -> list[str]:
+    """这台机器最终能导出哪些格式：内核能写 + ffmpeg 能写的并集。"""
+    global _WRITABLE
+    if _WRITABLE is not None:
+        return _WRITABLE
+    got = [f for f in TARGETS if _lib_can_write(f)]
+    if ffmpeg_ok():
+        got += [f for f in TARGETS if f not in got and f in _FF_ARGS]
+    order = {f: i for i, f in enumerate(TARGETS)}
+    got.sort(key=lambda x: order.get(x, 99))
     _WRITABLE = got
     return got
+
+
+# ---------------------------------------------------------------------------
+# 兜底：没有 libsndfile（麒麟/统信这类机器很常见）就用程序自带的 ffmpeg 转，
+# 效果一样，只是走的是外部进程。音频、视频共用同一份 ffmpeg。
+# ---------------------------------------------------------------------------
+_FF_ARGS = {
+    "wav":  ["-c:a", "pcm_s16le"],
+    "flac": ["-c:a", "flac"],
+    "mp3":  ["-c:a", "libmp3lame", "-b:a", "192k"],
+    "ogg":  ["-c:a", "libvorbis", "-q:a", "5"],
+    "aiff": ["-c:a", "pcm_s16be"],
+    "au":   ["-c:a", "pcm_s16be"],
+}
+
+_FF = None
+
+
+def ffmpeg_path():
+    """app 目录 / 上一级 / 命令行里找 ffmpeg。"""
+    global _FF
+    if _FF is not None:
+        return _FF or None
+    names = ("ffmpeg.exe", "ffmpeg") if sys.platform == "win32" else ("ffmpeg", "ffmpeg.exe")
+    for r in (_HERE, _HERE.parent):
+        for n in names:
+            p = r / n
+            if p.is_file():
+                _FF = p
+                return p
+    w = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
+    _FF = Path(w) if w else False
+    return _FF or None
+
+
+def ffmpeg_ok():
+    """真跑一次 -version，确认这份 ffmpeg 在这台机器上能执行。"""
+    exe = ffmpeg_path()
+    if not exe:
+        return False
+    try:
+        r = subprocess.run([str(exe), "-hide_banner", "-version"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        return r.returncode == 0 and b"ffmpeg version" in r.stdout.lower()
+    except Exception:
+        return False
+
+
+def _ff_seconds(src):
+    """解析 ffmpeg -i 输出里的时长，解析不到就返回 0。"""
+    exe = ffmpeg_path()
+    if not exe:
+        return 0.0
+    try:
+        r = subprocess.run([str(exe), "-hide_banner", "-i", str(src)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        m = re.search(rb"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stdout)
+        if not m:
+            return 0.0
+        h, mi, se = m.groups()
+        return round(int(h) * 3600 + int(mi) * 60 + float(se), 2)
+    except Exception:
+        return 0.0
+
+
+def _ff_convert(src, dst, fmt):
+    exe = ffmpeg_path()
+    if not exe:
+        raise RuntimeError("这台机器既没有音频内核 libsndfile，也没有 ffmpeg")
+    args = [str(exe), "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(src)] + list(_FF_ARGS.get(fmt, [])) + [str(dst)]
+    r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3600)
+    if r.returncode != 0 or not Path(dst).exists() or Path(dst).stat().st_size == 0:
+        tail = r.stdout.decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise RuntimeError("转码失败：" + (" / ".join(tail) if tail else "未知原因"))
+    return 0, _ff_seconds(src)
