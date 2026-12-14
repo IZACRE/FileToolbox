@@ -36,3 +36,12 @@ app/en/
 .build/native/
 .build/cand/
 .build/stage_gui/
+.build/runtime/
+.build/ffmpeg.exe
+.build/libsndfile_x64.dll
+.build/wv2/
+.build/py-embed.zip
+.build/host.exe
+.build/host.res
+.build/payload.tar.gz
+.build/app.ico
