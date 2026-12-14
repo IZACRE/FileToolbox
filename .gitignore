@@ -45,3 +45,8 @@ app/en/
 .build/host.res
 .build/payload.tar.gz
 .build/app.ico
+instance.lock
+url.txt
+boot.log
+drop.txt
+lang.txt

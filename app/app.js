@@ -2777,6 +2777,11 @@
         if (navItem) navItem.hidden = true;
         if (g_page === 'ocr') go('img');
         el.hidden = true;
+        // 藏起来也要说清为什么，否则用户只会觉得“少了一页”
+        if (!window.__ocr_why_logged) {
+          window.__ocr_why_logged = 1;
+          log(o.why || o.note || '这个系统没有可用的文字识别组件，所以没有「图片转文字」这一页', 'l-err');
+        }
         return;
       }
       if (navItem) navItem.hidden = false;

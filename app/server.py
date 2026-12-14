@@ -2483,7 +2483,82 @@ def api_reveal(body):
 ROUTES["/api/reveal"] = api_reveal
 
 
+def _pid_alive(pid: int) -> bool:
+    """进程还在不在。Windows 上不能用 os.kill（那会真的去杀），改用 OpenProcess。"""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            code = ctypes.c_ulong(0)
+            k.GetExitCodeProcess(h, ctypes.byref(code))
+            k.CloseHandle(h)
+            return code.value == 259  # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _take_instance() -> str:
+    """同一份程序只允许跑一个实例。
+
+    第二次双击时不再另起一个服务、另开一个窗口，而是把已经在跑的那个地址
+    交回去，外壳照着打开，用户看到的还是同一个界面。返回空串表示自己是第一个。
+    """
+    lock = Path("instance.lock")
+    try:
+        info = json.loads(lock.read_text(encoding="utf-8"))
+        pid, url = int(info.get("pid") or 0), (info.get("url") or "").strip()
+    except Exception:
+        info, pid, url = {}, 0, ""
+    if pid and url and _pid_alive(pid):
+        return url
+    try:
+        lock.write_text(json.dumps({"pid": os.getpid(), "url": ""}),
+                        encoding="utf-8")
+    except Exception:
+        pass
+    return ""
+
+
+def _lock_own_url(url: str) -> None:
+    """端口定下来后把地址写进锁里，后来者才拿得到。"""
+    try:
+        Path("instance.lock").write_text(
+            json.dumps({"pid": os.getpid(), "url": url}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _release_instance() -> None:
+    try:
+        info = json.loads(Path("instance.lock").read_text(encoding="utf-8"))
+        if int(info.get("pid") or 0) == os.getpid():
+            Path("instance.lock").unlink()
+    except Exception:
+        pass
+
+
 def main():
+    prev = _take_instance()
+    if prev:
+        # 已经有一个在跑：告诉外壳打开它，然后自己安静退场
+        print(prev, flush=True)
+        try:
+            Path("url.txt").write_text(prev, encoding="utf-8")
+        except Exception:
+            pass
+        return
+    import atexit
+    atexit.register(_release_instance)
     port = 0
     for cand in range(8765, 8865):
         with socket.socket() as s:
@@ -2497,6 +2572,7 @@ def main():
     _drop_init()
     threading.Thread(target=_drop_watch, daemon=True).start()
     url = f"http://127.0.0.1:{port}/?t={_TOKEN}"
+    _lock_own_url(url)
     print(url, flush=True)
     # 宿主窗口读这个文件来知道该打开哪个地址
     try:

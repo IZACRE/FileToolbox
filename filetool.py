@@ -58,7 +58,7 @@ import zlib
 from pathlib import Path
 from pathlib import PurePosixPath
 
-VERSION = "1.2.4"
+VERSION = "1.2.3"
 IS_WIN = os.name == "nt"
 
 # =============================================================================

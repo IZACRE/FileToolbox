@@ -2,6 +2,7 @@
    只换看得见的字，不动任何逻辑。未收录的条目原样保留中文。 */
 (function () {
   var D = {
+  "这个系统没有可用的文字识别组件，所以没有「图片转文字」这一页": "No OCR component on this system, so the Image-to-text page is not shown",
   "用在:": "Used in: ",
   "用在：": "Used in: ",
   "展开": "Expand",
