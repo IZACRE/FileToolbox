@@ -14,8 +14,8 @@ Grab the build for your system from the [Releases](../../releases) page.
 
 | File | Platform | How to run |
 |---|---|---|
-| `FileToolbox.exe` | Windows 10 / 11 (x64) | Double-click. A window opens, drag files straight into it. |
-| `FileToolbox-1.2.2-linux-x86_64.run` | Linux x86_64 | `chmod +x` then run it. It unpacks to `~/.cache/FileToolbox/1.2.2`. |
+| `FileToolbox.exe` | Windows 7 SP1 / 8.1 / 10 / 11 (x64) | Double-click. A window opens, drag files straight into it. |
+| `FileToolbox-1.2.3-linux-x86_64.run` | Linux x86_64 | `chmod +x` then run it. It unpacks to `~/.cache/FileToolbox/1.2.3`. |
 
 Nothing is written outside your user profile, and nothing is registered system-wide. Delete the file and every trace is gone.
 
@@ -49,7 +49,7 @@ pylibs/            bundled dependencies (pypdf, pypinyin, openpyxl, et_xmlfile)
   launcher.c       bootstrap: unpack payload, start server, open window
   build_gui.py     builds the Windows exe (cross-compiled with zig)
   build_linux.py   builds the Linux .run
-  runtime/         portable Python 3.12
+  runtime/         portable Python 3.8 (Windows) / 3.12 (Linux), bundled — no system Python needed
   wv2/             WebView2 headers and import library
 ```
 

@@ -58,7 +58,7 @@ import zlib
 from pathlib import Path
 from pathlib import PurePosixPath
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 IS_WIN = os.name == "nt"
 
 # =============================================================================
@@ -9287,7 +9287,7 @@ def _pick_files(raw_paths: list, exts: tuple, label: str, soft: bool = False) ->
                       + ("（老的 .xls/.doc 请先另存为 .xlsx/.docx）"
                          if p.suffix.lower() in (".xls", ".doc") else ""))
     if not got and not soft:
-        die(f"没找到可用的 {label}（{" / ".join(exts)}）")
+        die("没找到可用的 %s（%s）" % (label, " / ".join(exts)))
     return got
 
 

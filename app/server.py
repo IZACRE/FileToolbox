@@ -20,6 +20,7 @@ import socket
 import sys
 import threading
 import re
+import shutil
 import time
 from urllib.parse import urlparse, parse_qs, quote
 import traceback

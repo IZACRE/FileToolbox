@@ -13,6 +13,8 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <io.h>
+#include <fcntl.h>
 
 // REFIID 是引用，GUID 结构体没有 ==，不能比地址；必须按内容 memcmp
 static bool iid_eq(REFIID a, REFIID b) {
@@ -175,6 +177,181 @@ static BOOL dump_payload(const wchar_t *self, const wchar_t *out) {
     CloseHandle(h);
     CloseHandle(in);
     return ok;
+}
+
+// ---------------------------------------------------------------------------
+//  自带解包：gzip + tar 全在本进程里做，不调系统 tar.exe
+//  Win10 1803 之前、Win8.1、Win7 都没有 tar.exe，靠它解压会直接失败。
+// ---------------------------------------------------------------------------
+struct WUnpack {
+    wchar_t root[MAX_PATH * 2];
+    HANDLE h;
+    int files;
+    int dirs;
+    wchar_t failpath[MAX_PATH * 2];
+    DWORD failerr;
+};
+
+static void u8_to_w(const char *s, wchar_t *w, int cap) {
+    if (cap <= 0) return;
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, w, cap);
+    if (n <= 0) w[0] = 0;
+}
+
+// 逐级建目录，顺带把 / 当分隔符
+static void make_dirs_w(const wchar_t *path) {
+    wchar_t buf[MAX_PATH * 2];
+    wcsncpy_s(buf, _countof(buf), path, _TRUNCATE);
+    for (wchar_t *p = buf + 3; *p; p++) {
+        if (*p == L'\\' || *p == L'/') {
+            wchar_t t = *p;
+            *p = 0;
+            CreateDirectoryW(buf, NULL);
+            *p = t;
+        }
+    }
+    CreateDirectoryW(buf, NULL);
+}
+
+static int ws_dir(void *ud, const char *name) {
+    WUnpack *u = (WUnpack *)ud;
+    wchar_t w[MAX_PATH * 2];
+    u8_to_w(name, w, _countof(w));
+    if (!w[0]) return 0;
+    wchar_t full[MAX_PATH * 2];
+    _snwprintf_s(full, _countof(full), _TRUNCATE, L"%s\\%s", u->root, w);
+    make_dirs_w(full);
+    u->dirs++;
+    return 0;
+}
+
+static int ws_begin(void *ud, const char *name, unsigned long long size) {
+    (void)size;
+    WUnpack *u = (WUnpack *)ud;
+    wchar_t w[MAX_PATH * 2];
+    u8_to_w(name, w, _countof(w));
+    wchar_t full[MAX_PATH * 2];
+    _snwprintf_s(full, _countof(full), _TRUNCATE, L"%s\\%s", u->root, w);
+    wchar_t parent[MAX_PATH * 2];
+    wcsncpy_s(parent, _countof(parent), full, _TRUNCATE);
+    wchar_t *slash = wcsrchr(parent, L'\\');
+    if (slash) {
+        *slash = 0;
+        make_dirs_w(parent);
+    }
+    u->h = CreateFileW(full, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (u->h == INVALID_HANDLE_VALUE) {
+        u->h = NULL;
+        wcsncpy_s(u->failpath, _countof(u->failpath), full, _TRUNCATE);
+        u->failerr = GetLastError();
+        return -1;
+    }
+    u->files++;
+    return 0;
+}
+
+static int ws_data(void *ud, const void *data, size_t n) {
+    WUnpack *u = (WUnpack *)ud;
+    const char *p = (const char *)data;
+    while (n > 0) {
+        DWORD want = (DWORD)(n > (1u << 20) ? (1u << 20) : n);
+        DWORD w = 0;
+        if (!WriteFile(u->h, p, want, &w, NULL) || w != want) {
+            u->failerr = GetLastError();
+            return -1;
+        }
+        p += w;
+        n -= w;
+    }
+    return 0;
+}
+
+static int ws_end(void *ud) {
+    WUnpack *u = (WUnpack *)ud;
+    if (u->h) {
+        CloseHandle(u->h);
+        u->h = NULL;
+    }
+    return 0;
+}
+
+#include "ftunpack.h"
+
+// 从自己尾部直接解压到 root。成功返回 TRUE
+static BOOL unpack_payload(const wchar_t *self, const wchar_t *root,
+                           wchar_t *msg, size_t msgcap) {
+    HANDLE in = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (in == INVALID_HANDLE_VALUE) {
+        _snwprintf_s(msg, msgcap, _TRUNCATE, L"打不开自己（错误码 %lu）", GetLastError());
+        return FALSE;
+    }
+    LARGE_INTEGER size, at;
+    unsigned long long tail[2] = {0, 0};
+    DWORD got = 0;
+    if (!GetFileSizeEx(in, &size) || size.QuadPart < 32) {
+        CloseHandle(in);
+        _snwprintf_s(msg, msgcap, _TRUNCATE, L"文件长度不对");
+        return FALSE;
+    }
+    at.QuadPart = size.QuadPart - 16;
+    if (!SetFilePointerEx(in, at, NULL, FILE_BEGIN) ||
+        !ReadFile(in, tail, 16, &got, NULL) || got != 16 || tail[1] != PAYLOAD_MAGIC) {
+        CloseHandle(in);
+        _snwprintf_s(msg, msgcap, _TRUNCATE, L"没有找到内置数据");
+        return FALSE;
+    }
+    unsigned long long len = tail[0];
+    if (len == 0 || len > (unsigned long long)size.QuadPart - 16) {
+        CloseHandle(in);
+        _snwprintf_s(msg, msgcap, _TRUNCATE, L"内置数据长度不对");
+        return FALSE;
+    }
+    at.QuadPart = size.QuadPart - 16 - (LONGLONG)len;
+    if (!SetFilePointerEx(in, at, NULL, FILE_BEGIN)) {
+        CloseHandle(in);
+        _snwprintf_s(msg, msgcap, _TRUNCATE, L"定位内置数据失败");
+        return FALSE;
+    }
+    int fd = _open_osfhandle((intptr_t)in, _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(in);
+        _snwprintf_s(msg, msgcap, _TRUNCATE, L"内部句柄转换失败");
+        return FALSE;
+    }
+    FILE *fp = _fdopen(fd, "rb");
+    if (!fp) {
+        _close(fd);
+        _snwprintf_s(msg, msgcap, _TRUNCATE, L"打开内置数据流失败");
+        return FALSE;
+    }
+
+    WUnpack u;
+    ZeroMemory(&u, sizeof(u));
+    wcsncpy_s(u.root, _countof(u.root), root, _TRUNCATE);
+
+    UnpackSink sink;
+    sink.ud = &u;
+    sink.dir = ws_dir;
+    sink.file_begin = ws_begin;
+    sink.file_data = ws_data;
+    sink.file_end = ws_end;
+
+    char err[256] = {0};
+    int rc = ftunpack::gunzip_tar(fp, &sink, err, sizeof(err));
+    fclose(fp);
+
+    if (u.h) { CloseHandle(u.h); u.h = NULL; }
+    wchar_t werr[256];
+    u8_to_w(err, werr, _countof(werr));
+    if (rc == 0) return TRUE;
+    if (u.failpath[0])
+        _snwprintf_s(msg, msgcap, _TRUNCATE, L"写文件失败（错误码 %lu）：%s",
+                     u.failerr, u.failpath);
+    else
+        _snwprintf_s(msg, msgcap, _TRUNCATE, L"解压失败：%s（文件 %d 个）", werr, u.files);
+    return FALSE;
 }
 
 static BOOL run_and_wait(const wchar_t *cmd) {
@@ -1098,33 +1275,20 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     }
 
     if (stale || !file_exists(py) || !file_exists(entry)) {
-        wchar_t tmp_tgz[MAX_PATH * 2];
-        DWORD t = GetEnvironmentVariableW(L"TEMP", tmp_tgz, MAX_PATH);
-        if (t == 0) wcscpy_s(tmp_tgz, _countof(tmp_tgz), root);
-        wchar_t tgz[MAX_PATH * 2];
-        _snwprintf_s(tgz, _countof(tgz), _TRUNCATE, L"%s\\ftb_%s.tgz", tmp_tgz, APP_VER);
-        if (dump_payload(self, tgz)) {
-            wchar_t windir[MAX_PATH];
-            GetWindowsDirectoryW(windir, MAX_PATH);
-            wchar_t cmd[4096];
-            _snwprintf_s(cmd, _countof(cmd), _TRUNCATE,
-                         L"\"%s\\System32\\tar.exe\" -xzf \"%s\" -C \"%s\"", windir, tgz, root);
-            diag(L"开始解压内置运行时（更新后首次启动较慢属正常）");
-            run_and_wait(cmd);
-            diag(L"内置运行时解压完成");
-            DeleteFileW(tgz);
-            if (!file_exists(py))
-                fail(L"内置运行时没解压出来。\n\n可能被杀毒软件拦了。\n目录：%s", root);
-            HANDLE hs = CreateFileW(stamp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                                    FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hs != INVALID_HANDLE_VALUE) {
-                DWORD w = 0;
-                WriteFile(hs, &want, sizeof(want), &w, NULL);
-                CloseHandle(hs);
-            }
-        } else {
-            if (!file_exists(py))
-                fail(L"这个 exe 里没有内置运行时，旁边也没有 runtime 文件夹。");
+        if (payload_len(self) == 0)
+            fail(L"这个 exe 里没有内置运行时。\n\n请重新下载完整的 FileToolbox.exe。");
+        diag(L"开始解压内置运行时（更新后首次启动较慢属正常）");
+        wchar_t emsg[512] = {0};
+        BOOL unpacked = unpack_payload(self, root, emsg, _countof(emsg));
+        diag(unpacked ? L"内置运行时解压完成" : L"内置运行时解压失败");
+        if (!file_exists(py))
+            fail(L"内置运行时没解压出来。\n\n%s\n目录：%s", emsg, root);
+        HANDLE hs = CreateFileW(stamp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hs != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(hs, &want, sizeof(want), &w, NULL);
+            CloseHandle(hs);
         }
     }
 

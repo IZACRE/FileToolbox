@@ -62,7 +62,7 @@ pylibs/            便携依赖（pypdf / pypinyin / openpyxl / et_xmlfile）
   build_gui.py     打 exe
   build_linux.py   打 .run
   wv2/             WebView2 头文件与导入库
-  runtime/         便携 Python 3.12
+  runtime/         自带 Python（Windows 3.8 / Linux 3.12），不依赖系统 Python
   py-embed.zip     打进 payload 的 Python 运行时
   ffmpeg.exe       音视频转码
   libsndfile_x64.dll  MP3 编解码

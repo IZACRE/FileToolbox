@@ -134,18 +134,20 @@ def stage_files():
     if en_src.is_dir():
         shutil.copytree(en_src, app_dst / "en", dirs_exist_ok=True)
 
-    # PDF 引擎：pypdf（纯 Python，200KB 级），带上才有合并/挑页/抠图
-    import importlib.util as _iu
-    spec = _iu.find_spec("pypdf")
-    if spec is None or not spec.submodule_search_locations:
-        raise SystemExit("本机没装 pypdf，PDF 新功能会缺引擎")
+    # PDF 引擎：用仓库里锁定的 pypdf（3.17，兼容 Python 3.8），不要用本机装的新版
+    src_pdf = ROOT / "pylibs" / "pypdf"
+    if not src_pdf.is_dir():
+        raise SystemExit("缺少 pylibs/pypdf，PDF 功能会缺引擎")
     libs = STAGE / "pylibs"
     libs.mkdir(exist_ok=True)
     dst = libs / "pypdf"
     if dst.exists():
         shutil.rmtree(dst)
-    shutil.copytree(spec.submodule_search_locations[0], dst,
+    shutil.copytree(src_pdf, dst,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    te = ROOT / "pylibs" / "typing_extensions.py"      # pypdf 在 3.10 以下要它
+    if te.is_file():
+        shutil.copy2(te, libs / "typing_extensions.py")
     log(f"PDF 引擎已放入 pylibs/pypdf（{len(list(dst.rglob('*.py')))} 个文件）")
 
     # 拼音：建柜时把恢复码记进「恢复码备份.md」，文件名要转拼音
@@ -208,15 +210,18 @@ def build_launcher() -> Path:
             print(r.stdout[-2000:], r.stderr[-2000:])
             raise SystemExit("资源编译失败")
         log("图标资源已编好")
-    deps = [LAUNCHER_SRC, res] + list((WV2 / "include").glob("*.h"))
+    deps = [LAUNCHER_SRC, res, BUILD / "miniz" / "ftunpack.h"] + list((WV2 / "include").glob("*.h")) + list((BUILD / "miniz").glob("*.[ch]"))
     if exe.exists() and all(exe.stat().st_mtime >= d.stat().st_mtime for d in deps):
         log(f"宿主没改过，直接用现成的（{exe.stat().st_size/1024:.1f} KB）")
         return exe
+    mz = BUILD / "miniz"
     cmd = [str(find_zig()), "c++", "-target", "x86_64-windows-gnu", "-Os",
-           "-DUNICODE", "-D_UNICODE",
+           "-DUNICODE", "-D_UNICODE", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_ARCHIVE_APIS",
            "-Wl,--subsystem,windows",
-           "-I", str(WV2 / "include"),
-           "-o", str(exe), str(LAUNCHER_SRC), str(res),
+           "-I", str(WV2 / "include"), "-I", str(mz),
+           "-o", str(exe), str(LAUNCHER_SRC),
+           str(mz / "miniz.c"), str(mz / "miniz_tinfl.c"), str(mz / "miniz_tdef.c"),
+           str(res),
            "-lole32", "-loleaut32", "-luuid", "-luser32",
            "-lshell32", "-lshlwapi", "-lgdi32"]
     r = subprocess.run(cmd, capture_output=True, text=True)

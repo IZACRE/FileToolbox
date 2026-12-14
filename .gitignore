@@ -32,3 +32,4 @@ app/en/
 *.xlsx
 *.fvault
 恢复码备份.md
+.build/linux_runtime/

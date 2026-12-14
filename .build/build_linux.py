@@ -25,9 +25,16 @@ def _cache(p: Path) -> bool:
     """本地跑出来的字节码缓存，不进发布包。"""
     return "__pycache__" in p.parts or p.suffix == ".pyc"
 
+RUNTIME = ROOT / ".build" / "linux_runtime"      # 自带 Python 3.12（不靠系统的）
+
+
 def make_payload() -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tar:
+        if RUNTIME.is_dir():
+            for p in sorted(RUNTIME.rglob("*")):
+                tar.add(p, arcname=str(p.relative_to(RUNTIME)).join(["runtime/", ""]),
+                        recursive=False)
         for name in ("filetool.py",):
             tar.add(ROOT / name, arcname=name)
         for p in sorted((ROOT / "pylibs").rglob("*")):
@@ -50,11 +57,14 @@ if [ ! -x "$DEST/.ready" ]; then
   : > "$DEST/.ready"
   chmod +x "$DEST/.ready" 2>/dev/null || true
 fi
-PY=python3
-command -v python3 >/dev/null 2>&1 || PY=python
-if ! command -v "$PY" >/dev/null 2>&1; then
-  echo "这台机器上没有 Python 3。先装一个：sudo apt install python3" >&2
-  exit 1
+PY="$DEST/runtime/bin/python3.12"
+if [ ! -x "$PY" ]; then
+  PY=python3
+  command -v python3 >/dev/null 2>&1 || PY=python
+  if ! command -v "$PY" >/dev/null 2>&1; then
+    echo "解包里的运行时不见了，系统也没有 python3。" >&2
+    exit 1
+  fi
 fi
 cd "$DEST"
 exec "$PY" "$DEST/app/server.py" "$@"
