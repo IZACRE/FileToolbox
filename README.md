@@ -15,7 +15,7 @@ Grab the build for your system from the [Releases](../../releases) page.
 | File | Platform | How to run |
 |---|---|---|
 | `FileToolbox.exe` | Windows 7 SP1 / 8.1 / 10 / 11 (x64) | Double-click. A window opens, drag files straight into it. |
-| `FileToolbox-1.2.3-linux-x86_64.run` | Linux x86_64 (glibc 2.17+) | `chmod +x` then run it. It unpacks to `~/.cache/FileToolbox/1.2.3`. |
+| `FileToolbox-1.2.4-linux-x86_64.run` | Linux x86_64 (glibc 2.17+) | `chmod +x` then run it. It unpacks to `~/.cache/FileToolbox/1.2.4`. |
 
 Everything needed is inside the file: Python runtime (Windows 3.8 / Linux 3.12), ffmpeg, Pillow, UCRT for older Windows — no installs, no network.
 
