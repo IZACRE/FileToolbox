@@ -21,12 +21,17 @@ import sys
 import threading
 import re
 import shutil
+import warnings
 import time
 from urllib.parse import urlparse, parse_qs, quote
 import traceback
 import webbrowser
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# 第三方库的 DeprecationWarning 会被当成“错误信息”收进界面的结果框，
+# 用户看不懂也帮不上忙，统一静音；真出错走的是异常，不受影响。
+warnings.filterwarnings("ignore")
 
 # 本机回环直连，不让系统代理（加速器 / VPN）把 127.0.0.1 的请求拐走
 os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost,::1")
@@ -167,7 +172,10 @@ def call(fn, **kw):
     try:
         # stderr 也一起收：底层有些 die() 是往 stderr 打的，
         # 只收 stdout 的话界面日志会一片空白，看不出为什么失败。
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        # 第三方库的 DeprecationWarning 也走这里，得挡掉，不然界面全是英文告警。
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf), \
+                warnings.catch_warnings():
+            warnings.simplefilter("ignore")
             fn(argparse.Namespace(**kw))
     except SystemExit:
         pass
