@@ -158,16 +158,18 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (!el || !logEl) return;
     const lines = logEl.querySelectorAll('div');
     const strip = t => t.replace(/^\s*\d{1,2}:\d{2}:\d{2}\s*/, '').trim();
-    let pick = '', bad = false, endLine = '';
+    let pick = '', bad = false, pickIdx = -1, endLine = '', endIdx = -1;
     for (let i = lines.length - 1; i >= 0; i--) {
       const body = strip(lines[i].textContent);
       if (!body) continue;
-      if (!pick) { pick = body; bad = isBadLog(lines[i]); }   // 兜底：一条结果都没有时才显示最近的过程
+      if (!pick) { pick = body; bad = isBadLog(lines[i]); pickIdx = i; }   // 兜底：一条结果都没有时才显示最近的过程
       // "—— 测速 结束，用了 4.7 秒" 这种也算结果，别再被当成过程藏掉
-      if (!endLine && /结束，用了/.test(body)) endLine = `${body}${isBadLog(lines[i]) ? '' : ''}`;
-      if (!PROC_RE.test(body)) { pick = body; bad = isBadLog(lines[i]); break; }
+      if (endIdx < 0 && /结束，用了/.test(body)) { endLine = body; endIdx = i; }
+      if (!PROC_RE.test(body)) { pick = body; bad = isBadLog(lines[i]); pickIdx = i; break; }
     }
-    if (endLine && (PROC_RE.test(pick) || /结束，用了/.test(pick))) pick = endLine;
+    // 谁的时间更靠后就用谁：后面的"结束，用了 N 秒"要盖掉更早那条错误，
+    // 反过来，新出现的错误也不能被旧的结果行盖住。
+    if (endIdx >= 0 && endIdx > pickIdx) { pick = endLine; bad = false; }
     el.textContent = pick;
     el.classList.toggle('bad', bad);
     el.title = lines.length ? lines[lines.length - 1].textContent : '';
@@ -177,7 +179,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   function dockSay(text, bad) {
     const el = $('#dock-last');
     if (!el || !text) return;
-    el.textContent = String(text).trim();
+    el.textContent = String(trText(text)).trim();
     el.classList.toggle('bad', !!bad);
   }
 
@@ -187,8 +189,19 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     return ERR_RE.test(node.textContent || '');
   }
 
+  // 英文界面下把后端来的整句过一遍词典，认得的翻掉，认不得的原样留着
+  function trText(text) {
+    try {
+      if (window.FTLang && window.FTLang.get && window.FTLang.get() === 'en' && typeof text === 'string') {
+        return window.FTLang.T(text);
+      }
+    } catch (e) {}
+    return text;
+  }
+
   function log(text, kind = '') {
     if (!logEl) return;
+    text = trText(text);
     if (logEl.dataset.empty !== '0') { logEl.textContent = ''; logEl.dataset.empty = '0'; }
     const line = document.createElement('div');
     if (!kind && ERR_RE.test(text)) kind = 'l-err';
@@ -213,6 +226,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   /* 超过 2 秒才亮进度条：一闪而过的活不用给它加戏 */
   let progTimer = null;
+  let runTick = null;
   function showProg(on) {
     const p = $('#prog');
     if (!p) return;
@@ -305,12 +319,23 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const silent = !!(opt && opt.silent);    // 结果已经摆在页面上了（搜索），别再弹一遍
     // 不再自动展开：折叠态只更新右侧那一行摘要，用户自己点箭头才展开
     setState('正在跑', 'busy');
+    // 一开工就把右下角那行换成本次动作，别让它挂着上一次的结果——
+    // 用户瞄一眼会以为"这次压根没跑"，尤其后面还要排队等好几秒的时候。
+    dockSay(`${label}中…`, false);
     const t0 = performance.now();
     lastOut = '';
     showProg(true);
+    // 秒表：解压大包 / 算大文件时会安静好几分钟，界面一动不动最容易被当成卡死。
+    // 每过一秒把已用时间写进状态栏，让人看得见它还在走。
+    clearInterval(runTick);
+    runTick = setInterval(() => {
+      const sec = Math.round((performance.now() - t0) / 1000);
+      if (sec >= 1) setState(`正在跑 ${sec}s`, 'busy');
+    }, 1000);
     try {
       const msg = await fn();
       const sec = ((performance.now() - t0) / 1000).toFixed(1);
+      clearInterval(runTick);
       showProg(false);
       setState('完成', 'ok');
       if (msg && !silent) log(msg);
@@ -359,7 +384,9 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         const miss = errLine || lines.find(x => /没转|不在了|失败|没成功|跳过/.test(x));
         let head = miss
           ? '没转成 · ' + miss.replace(/^\s*\[?(没转|跳过|失败)\]?\s*/, '')
-          : (lines.find(x => /完成|建好|改好|转好|已|取出|打好/.test(x)) || lines[0] || '已完成');
+          // 后端明确标了 [完成] 的那句才是结论；不然会抓到"已写出：某个文件"这种过程行
+          : (lines.find(x => /^\[完成\]/.test(x))
+             || lines.find(x => /完成|建好|改好|转好|已|取出|打好/.test(x)) || lines[0] || '已完成');
         head = head.trimStart();
         if (!miss) head = head.replace(/^\[(完成|提示)\]\s*/, '');
         // 第一行只是个文件名（编码检测这类逐文件报告）：把下一行的结论接上
@@ -388,6 +415,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       }
       return true;
     } catch (e) {
+      clearInterval(runTick);
       showProg(false);
       setState('出错了', 'bad');
       log(`${label}：${e.message}`, 'l-err');
@@ -616,28 +644,26 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     vault:  ['加密保险柜', '把东西锁成一个文件，输密码或者恢复码都能开。'],
     rename: ['批量改名', '选好规则，改之前先给你看一遍。'],
     arc:    ['压缩解压', '打包和解压，zip / 7z / rar 都行。'],
-    img:    ['图片处理', '转格式、缩尺寸、压体积，批量来。'],
     ocr:    ['文字识别', '图片和 PDF 都能认成文字，认出来直接改、直接复制。'],
-    convert:['格式转换', '音乐换格式：flac、wav、mp3、ogg 互相转。'],
+    convert:['格式转换', '音乐、视频换格式，文档转 PDF，图片转格式、改尺寸。'],
     mkdir:  ['批量建文件夹', '一行一个，序号可以自动展开。'],
-    compare:['文件对比', '两份 Word / Excel / PDF，差在哪儿，一行一行告诉你。'],
+    compare:['文件对比', '两份 Word / Excel / PDF / 文本，差在哪儿，一行一行告诉你。'],
     scan:   ['文件夹扫描', '看清一个文件夹到底被什么占着。'],
     split:  ['拆分', '一个 PDF 拆成多个，按页、按份数都行。'],
     fill:   ['表格互填', 'Word 表格和 Excel 按表头对应互相填。'],
-    text:   ['文本编码', '看看文件是什么编码，要不要转成不乱码的。'],
     settings: ['设置', '外观、插件、导出位置，都在这儿。'],
   };
 
   /* ---------- 首屏三个快捷入口：最近用过的，新的排前面 ---------- */
   const NAV_ICON = {
     batch: 'i-merge', vault: 'i-vault', arc: 'i-unzip', convert: 'i-audio',
-    img: 'i-img', split: 'i-split', fill: 'i-table', text: 'i-text',
+    split: 'i-split', fill: 'i-table',
     scan: 'i-scan', settings: 'i-gear',
   };
   const RECENT_DESC = {
-    batch: '合并 / 改名 / 建文件夹', convert: '音视频、文档转 PDF', arc: 'zip / 7z / rar',
-    img: '转格式 / 缩尺寸 / 压体积', vault: '锁成一个文件', split: '拆 PDF / Word / Excel',
-    fill: 'Word 和 Excel 互填', text: '查编码、转编码', scan: '看谁占着空间',
+    batch: '合并 / 改名 / 建文件夹', convert: '音视频、文档、图片', arc: 'zip / 7z / rar',
+    vault: '锁成一个文件', split: '拆 PDF / Word / Excel',
+    fill: 'Word 和 Excel 互填', scan: '看谁占着空间',
     settings: '外观和导出位置',
   };
   const RECENT_KEY = 'ftb.recent';
@@ -646,7 +672,9 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     recent = (JSON.parse(localStorage.getItem(RECENT_KEY) || '[]') || [])
       .filter(x => typeof x === 'string' && META[x] && NAV_ICON[x]);
   } catch (e) { recent = []; }
-  if (!recent.length) recent = ['batch', 'convert', 'arc'];   // 头一次打开给这三样
+  if (!recent.length) recent = ['batch', 'convert', 'arc'];
+  // 图片处理、文本编码都并进格式转换了，旧记录里留着也别再显示
+  recent = recent.filter(x => x !== 'img' && x !== 'text');
 
   function paintRecent() {
     const box = $('#nav-recent');
@@ -746,9 +774,15 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     // 进去就用第一格
     if (page === 'batch') { if (!g_sub || ['merge','rename','mkdir'].indexOf(g_sub) < 0) g_sub = 'merge'; switchSub('#p-batch', g_sub, 'p-' + g_sub); }
     if (page === 'arc') { g_sub = 'unzip'; switchSub('#p-arc', 'unzip', 'sp-unzip'); }
-    if (page === 'convert') { switchSub('#p-convert', 'audio', 'cv-audio'); stFillOut(); }
+    if (page === 'convert') {
+      switchSub('#p-convert', g_ctab, 'cv-' + (g_ctab === 'topdf' ? 'pdf' : g_ctab));
+      stFillOut();
+    }
     if (page === 'split') stFillOut();
     if (page === 'split') { switchSub('#p-split', 'pdf', 's-pdf'); }
+
+    // 走到这页才去问识别引擎在不在，顺带把"为什么没有这一页"说清楚
+    if (page === 'ocr' && typeof ocEngine === 'function') setTimeout(ocEngine, 30);
 
     const sc = $('.scroll');
     if (sc) sc.scrollTop = 0;
@@ -776,8 +810,15 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   $$('[data-stab]').forEach(b => b.addEventListener('click', () => {
     switchSub('#p-split', b.dataset.stab, 's-' + b.dataset.stab);
   }));
+  let g_ctab = 'audio';      // 格式转换里停在哪一格，切走再回来还在原处
+  try {                      // 链接里带了 ?ctab=text 就直接落那一格
+    const _c = new URLSearchParams(location.search).get('ctab');
+    if (['audio', 'topdf', 'img', 'text'].includes(_c)) g_ctab = _c;
+  } catch (e) { /* 老浏览器不支持就算 */ }
   $$('[data-ctab]').forEach(b => b.addEventListener('click', () => {
-    switchSub('#p-convert', b.dataset.ctab, b.dataset.ctab === 'topdf' ? 'cv-pdf' : 'cv-audio');
+    g_ctab = b.dataset.ctab;
+    switchSub('#p-convert', b.dataset.ctab,
+              'cv-' + (b.dataset.ctab === 'topdf' ? 'pdf' : b.dataset.ctab));
   }));
   $$('[data-atab]').forEach(b => b.addEventListener('click', () => {
     const t = b.dataset.atab;
@@ -786,6 +827,12 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }));
 
   $$('.nav-item').forEach(a => a.addEventListener('click', () => go(a.dataset.page)));
+
+  // 地址里带 ?page=split 就直接进那个功能，方便做快捷方式和截图
+  try {
+    const qp = new URLSearchParams(location.search).get('page');
+    if (qp && document.getElementById('p-' + qp)) setTimeout(() => go(qp), 0);
+  } catch (e) {}
 
   /* 说明里的邮箱：点了就起系统自带的邮件程序，收件人和标题都填好 */
   $$('.doc-help a.mail').forEach(a => a.addEventListener('click', async ev => {
@@ -1516,8 +1563,11 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const a = ($('#cp-a') && $('#cp-a').value.trim()) || '';
     const b = ($('#cp-b') && $('#cp-b').value.trim()) || '';
     if (!a || !b) return log('左右两个文件都填上才能比', 'l-err');
+    const style = ($('#cp-style') && $('#cp-style').value) || 'mark';
     await run('对比', async () => {
-      const j = await api('/api/compare', { a, b });
+      const j = await api('/api/compare', { a, b, style });
+      if (j.fallback) return `标注版做不了：${j.fallback}\n已改出差异清单${j.report ? '：' + j.report : ''}`;
+      if (j.marked) return `标注版：${j.marked}`;
       return j.report ? `报告已生成：${j.report}` : '对比完成';
     });
   });
@@ -1661,6 +1711,10 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   let previewTimer = 0;
   let rnRows = [];          // 每行：{path, old, new, edit, size, thumb, conflict, checked}
   let rnManual = [];        // 拖过顺序：按拖完的先后记住绝对路径
+  // 用户点 × 从这批里剔掉的路径。文件夹是整目录扫出来的，光删屏幕上的行
+  // 没用，下次重扫又回来，所以得记住"这些不要"，重扫时按它过滤。
+  let rnDropped = new Set();   // 预览里点 × 剔掉的条目，执行时不再算进去
+  let rnTarget = '';           // 这份预览是按哪个文件夹扫出来的；同一个目标重填一遍不该让剔掉的复活
   let rnNote = '';          // 按名单改时，有多少对上了、多少没对上
 
   // 三种来路：手写的模板（序号能放到中间，像 第{n}卷）> 名字框 + 序号 > 原名 + 序号
@@ -1870,6 +1924,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     }
     try {
       const j = await api(byList() ? '/api/rename/bylist' : '/api/rename/preview', body);
+      rnTarget = byList() ? '' : (body.folder || '');
       rnNote = j.note || '';
       renderPreview(j);
     } catch (e) {
@@ -1979,8 +2034,31 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     m.className = 'meta';
     m.textContent = size(r.size);
 
-    li.append(grip, ck, o, a, inp, m);
-    li.title = '按住左边的 ⋮⋮ 拖动换顺序';
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'row-del';
+    del.textContent = '×';
+    del.title = '把这一条从这批里去掉（不会删磁盘上的文件）';
+    del.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      rnDropped.add(r.path);
+      // 手动拖进来的文件：清单里那一行也得去掉，不然重新拉一次又冒出来
+      const ta = $('#rn-files');
+      if (ta && ta.value.trim()) {
+        const keep = ta.value.split('\n').map(x => x.trim())
+          .filter(x => x && x !== r.path);
+        ta.value = keep.join('\n');
+        try { ta.dispatchEvent(new Event('change', { bubbles: true })); } catch (err) {}
+      }
+      const k = rnRows.indexOf(r);
+      if (k >= 0) rnRows.splice(k, 1);
+      drawRows();
+      invalidate();      // 让后端也按新的批次重算一遍名字
+    });
+
+    li.append(grip, ck, o, a, inp, m, del);
+    li.title = '按住左边的 ⋮⋮ 拖动换顺序；右边的 × 是把这条去掉';
     return li;
   }
 
@@ -1993,11 +2071,20 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
 
   function renderPreview(j) {
-    const rows = j.rows || [];
-    rnRows = rows.map(r => ({
-      path: r.path, old: r.old, new: r.new, edit: r.new,
-      size: r.size, thumb: r.thumb, checked: true, bad: false,
-    }));
+    const rows = (j.rows || []).filter(r => !rnDropped.has(r.path));
+    // 同一个文件之前被手改过名字的，重新拉取时沿用改后的，别一把冲回自动生成的。
+    // 删掉一行会让后面的序号重排，这时最需要保住这些手改的名字。
+    const prev = new Map(rnRows.map(r => [r.path, r]));
+    rnRows = rows.map(r => {
+      const was = prev.get(r.path);
+      return {
+        path: r.path, old: r.old, new: r.new,
+        edit: was && was.edit ? was.edit : r.new,
+        size: r.size, thumb: r.thumb,
+        checked: was ? was.checked !== false : true,
+        bad: false,
+      };
+    });
     if (rnEmpty) {
       rnEmpty.hidden = rows.length > 0;
       // 里面真空的时候别只留一句"选个文件夹"，说清楚是目录里没东西
@@ -2012,6 +2099,12 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     }
     if (rnAll) rnAll.checked = true;
 
+    drawRows();
+  }
+
+  // 只画列表，不去后端要数据 —— 删掉一行、拖动换序之后直接用它重画，
+  // 这样别人手改的名字不会被一次重新拉取冲掉。
+  function drawRows() {
     // 一屏能放几行就放几行：前几条 + 一条省略 + 最后一条，不用往下翻也能看见收尾那个
     const ul = rnList;
     if (ul) ul.innerHTML = '';      // 没东西也要抹干净，不然上一批的行会留在下面
@@ -2065,6 +2158,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   if (rnFolder) {
     rnFolder.addEventListener('input', () => {
       if (rnDirs.length && rnFolder.value.trim() !== rnDirs[0]) { rnDirs = []; rnDirHint(); }
+      // 换了目标，上一批剔掉的名单就不适用了；但同一个文件夹重填一遍不算换
+      if (rnFolder.value.trim() !== rnTarget) rnDropped.clear();
       // 换了文件夹，上一次拖进来的文件名单就作废了 —— 不清的话预览还挂着旧文件
       const self = $('#rn-self');
       if (!self || !self.checked) {
@@ -2264,6 +2359,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   on('#rn-xls-clear', 'click', () => {
     rnListNames = [];
+    rnDropped.clear();
     if (rnXls) rnXls.value = '';
     ['#rn-cell-from', '#rn-cell-to'].forEach(sel => { const el = $(sel); if (el) el.value = ''; });
     ['#rn-cell-from', '#rn-cell-to'].forEach(sel => {
@@ -2406,9 +2502,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   on('[data-run="manifest"]', 'click', async () => {
     const p = ($('#scan-path') && $('#scan-path').value.trim()) || '';
     if (!p) return log('先选一个文件夹', 'l-err');
-    const hash = !$('#mf-hash') || $('#mf-hash').checked;
     await run('导出清单', async () => {
-      const j = await api('/api/manifest', { path: p, hash });
+      const j = await api('/api/manifest', { path: p, hash: false });
       return j.log;
     });
   });
@@ -2778,22 +2873,35 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       log('浏览器不让直接写剪贴板，已经全选，按 Ctrl+C 就行', 'l-err');
     }
   });
+  // 选"表格"才说表格那套话，选文字时别拿表格的规则来烦人
+  on('#oc-mode', 'change', () => {
+    const tip = $('#oc-mode-tip');
+    if (!tip) return;
+    const isTable = (($('#oc-mode') || {}).value) === 'table';
+    tip.hidden = !isTable;
+  });
+
   on('[data-run="ocr"]', 'click', async () => {
     if (!ocPaths.length) return log('先把要识别的图片加进来', 'l-err');
     const save = ($('#oc-save') && $('#oc-save').value.trim()) || '';
+    const mode = ($('#oc-mode') && $('#oc-mode').value) || 'text';
     const card = $('#oc-result-card');
     const ta = $('#oc-result');
     await run('识别', async () => {
-      const j = await api('/api/ocr', { paths: ocPaths, save });
+      const j = await api('/api/ocr', { paths: ocPaths, save, mode });
+      if (mode === 'table') {
+        // 出表格时结果是 xlsx，页面上没东西可贴，只把话说清楚
+        if (ta) ta.value = '';
+        if (card) card.hidden = true;
+        if (j.saved) log(`表格存到 ${j.saved}`, 'l-ok');
+        return j.log;
+      }
       if (ta) ta.value = j.text || '';
       if (card) card.hidden = !(j.text || '').trim();
       if (!(j.text || '').trim()) return '没认出文字（图太糊或者不是文字图？）';
       return j.log;
     }, { silent: true });
   });
-  $$('[data-itab]').forEach(b => b.addEventListener('click', () => {
-    switchSub('#p-img', b.dataset.itab, 'im-' + b.dataset.itab);
-  }));
   // 这页顶上写清"现在用的是哪家的识别"，出问题先看这行
   async function ocEngine() {
     const el = $('#oc-engine');
@@ -2801,27 +2909,23 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     try {
       const j = await api('/api/caps');
       const o = (j && j.ocr) || {};
-      // 这台机器本来就没有可用的识别引擎：整个入口都不摆出来，
-      // 免得给用户一个认不准的功能还以为是我们的锅。
-      const navItem = document.querySelector('[data-page="ocr"]');
+      const runBtn = document.querySelector('[data-run="ocr"]');
       if (!o.supported) {
-        if (navItem) navItem.hidden = true;
-        if (g_page === 'ocr') go('img');
-        el.hidden = true;
-        // 藏起来也要说清为什么，否则用户只会觉得“少了一页”
-        if (!window.__ocr_why_logged) {
-          window.__ocr_why_logged = 1;
-          log(o.why || o.note || '这个系统没有可用的文字识别组件，所以没有「图片转文字」这一页', 'l-err');
-        }
+        // 不支持就把原因写在页面上，菜单照留。
+        // 以前是把整页藏掉，结果用户以为功能被删了，比不能用还糟。
+        el.textContent = trText(o.why || '这台系统不支持文字识别');
+        el.hidden = false;
+        if (runBtn) { runBtn.disabled = true; runBtn.title = trText('这台系统不支持文字识别'); }
         return;
       }
-      if (navItem) navItem.hidden = false;
-      el.textContent = `这台机器用的是 ${o.name}${o.note ? ' · ' + o.note : ''}`;
+      el.textContent = trText('这台机器用的是') + ' ' + o.name + (o.note ? ' · ' + trText(o.note) : '');
       el.hidden = false;
+      if (runBtn) { runBtn.disabled = false; runBtn.title = ''; }
     } catch (e) {
       el.hidden = true;
     }
   }
+
   setTimeout(ocEngine, 500);
 
 
@@ -2833,13 +2937,14 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const f = ($('#sp-file') && $('#sp-file').value.trim()) || '';
     if (!f) return log('先选一个 PDF', 'l-err');
     const one = f.split('\n')[0].trim();
+    const mode = (($('#sp-mode') || {}).value) || 'auto';
     const pages = ($('#sp-pages') && $('#sp-pages').value.trim()) || '';
     const every = parseInt(($('#sp-every') && $('#sp-every').value) || '1', 10) || 1;
     const out = ($('#sp-out') && $('#sp-out').value.trim()) || '';
     await run('拆分', async () => {
       let pw = '';
       for (let i = 0; i < 3; i++) {
-        const j = await api('/api/pdfsplit', { file: one, pages, every, out, password: pw });
+        const j = await api('/api/pdfsplit', { file: one, mode, pages, every, out, password: pw });
         if (!j.need_password) return j.log;
         const ans = await askExtractPw(j);
         if (ans === null) return '已经取消，PDF 没动';
@@ -2852,6 +2957,10 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   /* Word / Excel 拆分：模式不同，右侧要填的东西跟着换 */
   function splitModeShow() {
+    const sm = (($('#sp-mode') || {}).value) || 'auto';
+    if ($('#sp-pages-field')) $('#sp-pages-field').hidden = sm !== 'pages';
+    if ($('#sp-every-field')) $('#sp-every-field').hidden = sm !== 'pages';
+    if ($('#sp-tip')) $('#sp-tip').hidden = sm === 'pages';
     const wm = (($('#ws-mode') || {}).value) || 'auto';
     if ($('#ws-pages-field')) $('#ws-pages-field').hidden = wm !== 'pages';
     if ($('#ws-mark-field')) $('#ws-mark-field').hidden = wm !== 'marker';
@@ -2862,23 +2971,43 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if ($('#xs-col-field')) $('#xs-col-field').hidden = xm !== 'col';
     if ($('#xs-every-field')) $('#xs-every-field').hidden = xm !== 'rows';
     if ($('#xs-header-field')) $('#xs-header-field').hidden = xm === 'sheet';
-    if ($('#xs-tip')) $('#xs-tip').hidden = xm !== 'col';
+    if ($('#xs-tip')) $('#xs-tip').hidden = xm === 'col' || xm === 'rows' || xm === 'sheet';
   }
+  on('#sp-mode', 'change', splitModeShow);
   on('#ws-mode', 'change', splitModeShow);
   on('#xs-mode', 'change', splitModeShow);
   splitModeShow();
 
   on('[data-run="wordsplit"]', 'click', async () => {
-    const f = (($('#ws-file') || {}).value || '').trim().split('\n')[0].trim();
-    if (!f) return log('先选一个 Word 文档', 'l-err');
+    const all = (($('#ws-file') || {}).value || '').trim().split('\n')
+      .map(x => x.trim()).filter(Boolean);
+    if (!all.length) return log('先选一个 Word 文档', 'l-err');
     const mode = (($('#ws-mode') || {}).value) || 'auto';
     const pages = (($('#ws-pages') || {}).value || '').trim();
     const marker = (($('#ws-marker') || {}).value || '').trim();
     if (mode === 'marker' && !marker) return log('按标记拆要填那行字，比如 拆分', 'l-err');
     const out = (($('#ws-out') || {}).value || '').trim();
+    const one = all.length === 1;
     await run('拆分 Word', async () => {
-      const j = await api('/api/wordsplit', { file: f, mode, pages, marker, out });
-      return j.log;
+      const logs = [];
+      for (const f of all) {
+        // 多份一起拆时各自建一个子文件夹。不然两份都叫「xxx_01.docx」时，
+        // 后拆的会把先拆的顶掉，看着就像「两份只拆出三份」。
+        let dir = out;
+        if (dir && !one) {
+          const stem = (f.split(/[\\/]/).pop() || 'split').replace(/\.docx$/i, '');
+          dir = dir.replace(/[\\/]+$/, '') + '/' + stem + '_拆分';
+        }
+        const tag = all.length > 1 ? '【' + f.split(/[\\/]/).pop() + '】\n' : '';
+        try {
+          const j = await api('/api/wordsplit', { file: f, mode, pages, marker, out: dir });
+          logs.push(tag + j.log);
+        } catch (e) {
+          // 一份失败不该把后面几份一起带停：记下原因，接着拆下一个
+          logs.push(tag + '[错误] 这一份没拆成：' + (e.message || e));
+        }
+      }
+      return logs.join('\n');
     });
   });
 
@@ -3299,10 +3428,26 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       b.title = '里面有大量二进制字节，转码会把它弄坏';
       return b;
     }
-    const already = info.enc === 'utf-8-sig' || info.enc === 'utf-8';
-    b.className = 'encbadge' + (already ? ' ok' : ' warn');
-    b.textContent = encCn(info.enc);
-    b.title = (info.why || '') + (info.preview ? '\n例：' + info.preview : '');
+    // 编码名词对用户没意义，直接说结论：要修，还是不用管
+    const v = info.verdict || 'fix';
+    if (v === 'ok') {
+      b.className = 'encbadge ok';
+      b.textContent = '不用动';
+    } else if (v === 'rescue') {
+      b.className = 'encbadge ok';
+      b.textContent = '能救回来';
+    } else if (v === 'broken') {
+      b.className = 'encbadge bad';
+      b.textContent = '救不回来';
+    } else if (v === 'binary') {
+      b.className = 'encbadge bad';
+      b.textContent = '不是文本';
+    } else {
+      b.className = 'encbadge warn';
+      b.textContent = '要修';
+    }
+    b.title = [info.say, info.why ? '依据：' + info.why : '',
+               info.preview ? '例：' + info.preview : ''].filter(Boolean).join('\n');
     return b;
   }
 
@@ -3318,10 +3463,20 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       cnt[x.enc] = (cnt[x.enc] || 0) + 1;
       if (x.enc !== 'utf-8' && x.enc !== 'utf-8-sig') need.push(x.name);
     });
-    const parts = Object.keys(cnt).map(k => `${encCn(k)} ×${cnt[k]}`).join('、');
-    el.textContent = need.length
-      ? `${txPaths.length} 个文件：${parts}　—　${need.length} 个不是 UTF-8，点「写回文件」就按下面选的编码转`
-      : `${txPaths.length} 个文件：${parts}　—　都已经是 UTF-8，不写回也行`;
+    const fix = done.filter(x => x.ok && !x.binary && x.verdict === 'fix').length;
+    const broken = done.filter(x => x.ok && !x.binary && x.verdict === 'broken').length;
+    // 每段都写成独立的完整字面量，英文版才能整句换掉（词典按整个字符串查表）
+    const nfix = done.filter(x => x.ok && !x.binary && x.verdict === 'fix').length;
+    const nres = done.filter(x => x.ok && !x.binary && x.verdict === 'rescue').length;
+    const nbad = done.filter(x => x.ok && !x.binary && x.verdict === 'broken').length;
+    const bits = [];
+    if (nfix) bits.push(nfix + ' 个是别的编码，转一下就不乱码');
+    if (nres) bits.push(nres + ' 个被存成了乱码字，能按行反推修好');
+    if (nbad) bits.push(nbad + ' 个当初就把字顶掉了，救不回来');
+    el.textContent = bits.length
+      ? txPaths.length + ' 个文件里 ' + bits.join('；') + '（原件先备份成 .bak）'
+      : txPaths.length + ' 个文件都不用动：它们本来就是好的，'
+        + '看着乱是打开它的软件认错了编码';
   }
 
   function renderTx() {
@@ -3382,8 +3537,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     await run('写回文件', async () => (await api('/api/enc', {
       paths: txPaths,
       convert: true,
-      to: ($('#tx-to') && $('#tx-to').value) || 'utf-8-sig',
-      newline: ($('#tx-nl') && $('#tx-nl').value) || 'lf',
+      to: 'auto',                       // 转成什么由程序判断，不问用户
+      newline: 'keep',                  // 原来 CRLF 的还 CRLF，不擅自改
     })).log);
     txInfo.clear();      // 写回后编码变了，重新报一遍
     txProbe();
@@ -3615,16 +3770,16 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (kinds.every(k => k === kinds[0])) {
       const k = kinds[0];
       if (k === 'doc') return 'merge';
-      if (k === 'text') return 'text';
-      if (k === 'img') return 'img';
+      if (k === 'text') return 'convert';
+      if (k === 'img') return 'convert';
       if (k === 'arc') return 'unzip';
       if (k === 'aud' || k === 'vid') return 'convert';
       return '';
     }
     // 混着来：文档归文档，图片归图片，音视频归格式转换
     if (kinds.every(k => k === 'doc')) return 'merge';
-    if (kinds.every(k => k === 'text')) return 'text';
-    if (kinds.every(k => k === 'img')) return 'img';
+    if (kinds.every(k => k === 'text')) return 'convert';
+    if (kinds.every(k => k === 'img')) return 'convert';
     if (kinds.every(k => k === 'doc' || k === 'text')) return 'merge';
     if (kinds.every(k => k === 'img' || k === 'aud' || k === 'vid')) return 'convert';
     if (kinds.every(k => k === 'aud' || k === 'vid')) return 'convert';
@@ -3679,7 +3834,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     split:   { re: /\.(pdf|docx?|xlsx?|xlsm)$/i, name: 'PDF / Word / Excel' },
     topdf:   { re: /\.(docx?|xlsx?|pptx?)$/i, name: 'Word / Excel / PPT' },
     fill:    { re: /\.(docx?|xlsx?)$/i, name: 'Word 表格或 Excel' },
-    compare: { re: /\.(docx?|xlsx?|xlsm|csv|pdf)$/i, name: 'Word / Excel / PDF' },
+    compare: { re: /\.(docx?|xlsx?|xlsm|csv|pdf|txt|md|log|ini)$/i, name: 'Word / Excel / PDF / 文本' },
   };
 
   function fillDrop(page, entries) {
@@ -3737,7 +3892,17 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       // 上面空着，拖进来的表格就是普通文件，跟别的文件一起改名。
       const sheet = files.find(q => /\.(xlsx|xls|csv)$/i.test(q));
       const hasFolder = !!($('#rn-folder') && $('#rn-folder').value.trim());
-      if (sheet && !dirs.length && hasFolder) {
+      // 松手的位置决定它是什么：丢在「按表格改名」那一行 = 名单，
+      // 丢在别处 = 一个待改名的普通文件。老外壳不给坐标，就按老规矩
+      // （上面已经有文件夹时默认当名单）兜底。
+      const at = dropPoint(item);
+      const onSheetRow = at ? inBox($('#rn-xls'), at, 6) : false;
+      if ($('#rn-xls')) $('#rn-xls').classList.remove('drop-here');
+      if (at && onSheetRow && !sheet) {
+        log('这一行只收表格（.xlsx / .xls / .csv）——其它文件丢到别处才是改名', 'l-err');
+        return;
+      }
+      if (sheet && !dirs.length && (onSheetRow || (at ? false : hasFolder))) {
         if (rnXls) rnXls.value = sheet;
         readCells();
         const rest = files.filter(p => p !== sheet);
@@ -3754,7 +3919,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         invalidate();
         return;
       }
-      if (sheet && !dirs.length && !hasFolder && byList()) {
+      if (sheet && !dirs.length && !hasFolder && !onSheetRow && byList()) {
         // 文件夹清空了，这张表就不该还当名单挂着，不然拖进来改的是表自己却按名单改
         rnListNames = [];
         if (rnXls) rnXls.value = '';
@@ -3801,14 +3966,27 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         if (dirs.length > 1) log(`拖进来 ${dirs.length} 个文件夹，序号从第一个文件夹接着往下排`, 'l-ok');
       }
     } else if (page === 'convert') {
-      paths.forEach(p => { if (!cvPaths.includes(p)) cvPaths.push(p); });
-      renderCv();
+      // 音乐 / 视频、图片、纯文本现在都在这一页，按拖进来的东西自己挑标签
+      const kindsAll = paths.map(p => kindOf(p));
+      if (kindsAll.every(k => k === 'img')) {
+        g_ctab = 'img';
+        switchSub('#p-convert', 'img', 'cv-img');
+        paths.forEach(p => { if (!imPaths.includes(p)) imPaths.push(p); });
+        renderImg();
+      } else if (kindsAll.every(k => k === 'text')) {
+        g_ctab = 'text';
+        switchSub('#p-convert', 'text', 'cv-text');
+        paths.forEach(p => { if (!txPaths.includes(p)) txPaths.push(p); });
+        txProbe();
+      } else {
+        g_ctab = 'audio';
+        switchSub('#p-convert', 'audio', 'cv-audio');
+        paths.forEach(p => { if (!cvPaths.includes(p)) cvPaths.push(p); });
+        renderCv();
+      }
     } else if (page === 'ocr') {
       ocAdd(paths);
       log(`加进来 ${paths.length} 个，点「开始识别」就行`, 'l-ok');
-    } else if (page === 'img') {
-      paths.forEach(p => { if (!imPaths.includes(p)) imPaths.push(p); });
-      renderImg();
     } else if (page === 'merge') {
       let skipped = 0;
       paths.forEach(p => {
@@ -3840,20 +4018,18 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     } else if (page === 'scan') {
       resetScan();      // 换了目标文件夹，旧结果别赖着
       if ($('#scan-path')) $('#scan-path').value = entries[0].path;
-    } else if (page === 'text') {
-      const only = (entries || []).filter(e => !e.isdir).map(e => e.path);
-      (only.length ? only : paths).forEach(p => { if (!txPaths.includes(p)) txPaths.push(p); });
-      txProbe();
     } else if (page === 'topdf') {
       paths.forEach(p => { if (!tpPaths.includes(p)) tpPaths.push(p); });
       renderTp();
     } else if (page === 'split') {
       const one = paths[0] || '';
       const low = one.toLowerCase();
-      if (low.endsWith('.docx')) {
-        if ($('#ws-file')) $('#ws-file').value = one;
+      const docs = paths.filter(q => /\.docx$/i.test(q));
+      if (docs.length) {
+        // 拖进来几个就拆几个，以前只认第一个，第二份等于白拖。
+        if ($('#ws-file')) $('#ws-file').value = docs.join('\n');
         const t = $('[data-stab="word"]'); if (t) t.click();
-        log('拖进来 1 个 Word，切到「Word」页', 'l-ok');
+        log(`拖进来 ${docs.length} 个 Word，切到「Word」页`, 'l-ok');
       } else if (/\.xlsx?$|\.xlsm$/.test(low)) {
         if ($('#xs-file')) $('#xs-file').value = one;
         const t = $('[data-stab="excel"]'); if (t) t.click();
@@ -3884,6 +4060,34 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
 
   let _lastDropSig = '', _lastDropAt = 0;
+  // 把外壳报上来的落点换算成页面坐标。外壳给的是客户区物理像素 + 当时的缩放比，
+  // 网页这边要的是 CSS 像素，直接除一下就是。
+  function dropPoint(item) {
+    if (!item || typeof item.px !== 'number' || typeof item.py !== 'number') return null;
+    const dpr = item.dpr || window.devicePixelRatio || 1;
+    return { x: item.px / dpr, y: item.py / dpr };
+  }
+
+  // 点在不在这个控件上（四周放宽几像素，贴着边松手也算）
+  function inBox(el, pt, pad) {
+    if (!el || !pt) return false;
+    const r = el.getBoundingClientRect();
+    const m = pad == null ? 6 : pad;
+    return pt.x >= r.left - m && pt.x <= r.right + m
+        && pt.y >= r.top - m && pt.y <= r.bottom + m;
+  }
+
+  // 拖到「按表格改名」那一行上方时点亮它，让人知道松手会发生什么
+  function markSheetRow(pt) {
+    const box = $('#rn-xls');
+    if (!box) return;
+    const on = inBox(box, pt, 4);
+    box.classList.toggle('drop-here', on);
+    if (on && !box.__dropTip) {
+      box.__dropTip = 1;
+    }
+  }
+
   function handleDrop(item) {
     let entries = item.entries || (item.paths || []).map(p => ({ path: p, isdir: false }));
     entries = entries.filter(e => isRealPath(e.path));
@@ -3911,8 +4115,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       const onTab = document.querySelector('#p-convert .seg-btn.is-on');
       if (onTab && onTab.dataset.ctab === 'topdf') here = 'topdf';
     }
-    const CUR_OK = ['merge', 'vault', 'unzip', 'rename', 'convert', 'topdf', 'img', 'ocr',
-                    'text', 'split', 'fill', 'mkdir', 'scan', 'compare'];
+    const CUR_OK = ['merge', 'vault', 'unzip', 'rename', 'convert', 'topdf', 'ocr',
+                    'split', 'fill', 'mkdir', 'scan', 'compare'];
     const page = forcedPage(entries) ||
                  (CUR_OK.indexOf(here) >= 0 ? here : pageForDrop(entries));
     if (!page) {
@@ -3963,7 +4167,13 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       if (typeof d === 'string') { try { d = JSON.parse(d); } catch { return; } }
       if (!d) return;
       if (d.type === 'drag-enter') { showVeil(true); return; }
-      if (d.type === 'drag-leave') { showVeil(false); return; }
+      if (d.type === 'drag-over') { markSheetRow(dropPoint(d)); return; }
+      if (d.type === 'drag-leave') {
+        showVeil(false);
+        const b = $('#rn-xls');
+        if (b) b.classList.remove('drop-here');
+        return;
+      }
       if (d.type === 'drop' && d.entries && d.entries.length) {
         showVeil(false);
         handleDrop(d);
@@ -4271,7 +4481,22 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           else say.push('rar 由 ' + pack['rar'] + ' 打');
           hint.textContent = say.join('；') + '。';
         }
-      } catch (e) { /* 老版本没有这个接口 */ }
+      } catch (e) {
+        // 探测失败时绝不能把 rar / 7z 全放开：放开了用户一点就是一句报错。
+        // 这时只留 zip，它是内置的，不依赖任何外部软件。
+        btns.forEach(b => {
+          if (b.dataset.fmt === 'zip') return;
+          b.disabled = true;
+          b.title = '没探测到对应的压缩软件，这次只提供 zip';
+          if (b.classList.contains('is-on')) {
+            b.classList.remove('is-on');
+            const z = btns.find(o => o.dataset.fmt === 'zip');
+            if (z) z.classList.add('is-on');
+          }
+        });
+        if (hint) hint.textContent =
+          '没探测到这台机器装了什么压缩软件，这次只提供 zip（内置，不依赖任何软件）。';
+      }
     }
     if (rf) rf.addEventListener('click', async () => {
       rf.disabled = true;

@@ -4,7 +4,7 @@
 
 跨平台文件工具箱 · 制作人 ZACRE · izacre@163.com
 
-单文件、不装东西、全程不联网。Windows 一个 exe，Linux 一个 .run。
+单文件、不装东西、全程不联网。Windows 一个 exe，Linux 一个 tar.xz（麒麟龙芯另有一个 deb）。
 
 ## 直接拿走的成品
 
@@ -13,7 +13,8 @@
 | 文件 | 平台 | 用法 |
 |---|---|---|
 | `FileToolbox.exe` | Windows 10/11 | 双击打开窗口，文件直接拖进去 |
-| `FileToolbox-1.2-linux-x86_64.run` | Linux x86_64 | `chmod +x` 后执行，解到 `~/.cache/FileToolbox/1.2` |
+| `FileToolbox-1.2.5-linux-x86_64.tar.xz` | Linux x86_64 | 解开后执行 `start.sh` |
+| `filetoolbox_1.2.5_loongarch64.deb` | 麒麟 / LoongArch64 | `sudo dpkg -i filetoolbox_1.2.5_loongarch64.deb` |
 
 ## 版本号只改一处
 

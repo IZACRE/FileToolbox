@@ -163,8 +163,9 @@ def main() -> None:
             print(f"    · 说明里有 {miss} 处还没配英文，已保留原文")
 
     html = translate_html(html, tr)
-    html = html.replace("@@DOCBODY@@", doc_seg)
-    (OUT / "index.html").write_text(html, encoding="utf-8")
+    # 说明区先留占位符：它的译文归 en_doc.json 管，缺译时保留原文是既定行为，
+    # 不能让门禁因为它整页构建失败。写完 html 之前再拼回去。
+    doc_placeholder_in_use = "@@DOCBODY@@" in html
 
     # 翻译读现代写法原文（app.src.js），app.js 是给老内核的降级产物，结构已变，不适合按行翻译
     src_js = APP / "app.src.js"
@@ -193,6 +194,18 @@ def main() -> None:
         if set(t) <= DIGITS or "${" in t or "replace(/" in t:
             continue
         js_left.append(t)
+    if not left and not js_left:
+        # 门禁过了才把词典接到英文页开头：后端回来的整句（运行记录、提示条）要在运行时翻。
+        # 词典的键是中文，放前面会被上面的门禁当成"没翻干净"。
+        head = ("(function(){var D=" + json.dumps(d, ensure_ascii=False)
+                + ";window.FTLang={get:function(){return 'en';},"
+                  "T:function(z){return (typeof z==='string'&&D[z])?D[z]:z;}};})();\n")
+        (OUT / "app.js").write_text(head + js_en, encoding="utf-8")
+
+    if doc_placeholder_in_use:
+        html = html.replace("@@DOCBODY@@", doc_seg)
+    (OUT / "index.html").write_text(html, encoding="utf-8")
+
     if left or js_left:
         print("  !! 英文页仍有中文，构建中止：")
         for x in left[:10]:

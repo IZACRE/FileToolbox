@@ -58,7 +58,7 @@ import zlib
 from pathlib import Path
 from pathlib import PurePosixPath
 
-VERSION = "1.2.4"
+VERSION = "1.3"
 IS_WIN = os.name == "nt"
 
 # =============================================================================
@@ -254,6 +254,279 @@ def _cjk_ratio(text: str) -> float:
     return cjk / len(text)
 
 
+# ---------------------------------------------------------------------------
+# 按"解出来像不像人话"来选编码
+#
+# 老办法是让探测器报一个编码然后照它解，可探测器对中文特别容易把 UTF-8 认成
+# GBK —— 文件本来一字不差，就是这么一认，屏幕上变成「鍏徃鍚嶇О」，看着像坏了，
+# 其实字节一个没丢，换个解法学立刻恢复正常。所以这里不看探测器脸色：
+# 把几种解码都试一遍，谁解出来是正常中文就选谁。
+# ---------------------------------------------------------------------------
+_CN_COMMON_CACHE: set[str] | None = None
+
+
+def _cn_common() -> set[str]:
+    """GB2312 一级字表（3755 个最常用汉字），用来给解码结果打"像不像人话"的分。"""
+    global _CN_COMMON_CACHE
+    if _CN_COMMON_CACHE is None:
+        bag: set[str] = set()
+        for hi in range(0xB0, 0xD8):
+            for lo in range(0xA1, 0xFF):
+                try:
+                    bag.add(bytes([hi, lo]).decode("gb2312"))
+                except Exception:
+                    pass
+        _CN_COMMON_CACHE = bag
+    return _CN_COMMON_CACHE
+
+
+def text_score(s: str) -> float:
+    """给一段解出来的文本打分：常用汉字最值钱，生僻汉字扣分，替换符重罚。"""
+    if not s:
+        return 0.0
+    common = _cn_common()
+    cjk = 0
+    com = 0
+    asc = 0
+    ctrl = 0
+    lat = 0
+    for ch in s:
+        o = ord(ch)
+        if 0x4E00 <= o <= 0x9FFF:
+            cjk += 1
+            if ch in common:
+                com += 1
+        elif 0x20 <= o <= 0x7E:
+            asc += 1
+        elif 0x80 <= o <= 0x24F:
+            lat += 1          # 西欧扩展字母，见下
+        elif o < 32 and ch not in "\r\n\t":
+            ctrl += 1
+    # 成串的 é ´ Â 这类字，是 GBK 字节被当单字节方案硬解出来的典型长相；
+    # 单个（人名里的 é）不算问题，成串才有罪，所以按个数轻扣。
+    return com * 2 - (cjk - com) + asc * 0.5 - lat * 0.8 - ctrl * 5 - s.count("\ufffd") * 50
+
+
+# 严格编码：字节不合规范就解不开，所以它能解开就说明八成是它
+_DECODE_STRICT = ("utf-8-sig", "utf-8", "gb18030", "big5")
+# 宽松编码：什么字节都能解成"字符"，只有在严格编码全解不开时才轮到它们，
+# 否则一份乱码的 GBK 文件会被硬解成 "µ¥Î»Ãû" 这种西欧字符还看着挺像样
+_DECODE_LOOSE = ("utf-16", "cp1252", "latin-1")
+_DECODE_CANDIDATES = _DECODE_STRICT + _DECODE_LOOSE
+
+
+def _utf16_plausible(raw: bytes) -> bool:
+    """UTF-16 没有 BOM 时，只要字节数是偶数它就能"解成功"，解出来全是鬼画符。
+    所以没有 BOM 的 UTF-16 要先看到大量 0 字节（ASCII 区字符的高位）才认。"""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return True
+    return len(raw) >= 8 and raw.count(0) / len(raw) > 0.25
+
+
+def _euro_80(raw: bytes) -> bytes:
+    """GBK 里单独一个 0x80 代表欧元符「€」（微软自家扩展），可 Python 的
+    gbk / gb18030 全都不认这一个字节，整份文件就因为一个 € 解不开。
+    这里把它换成 GB18030 正规写法 A2E3。只动孤立出现的 0x80，
+    跟在汉字后面的那半个字节（GBK 低位也可以是 0x80）原样不动。
+    先看这文件到底像不像中文：连一对高位字节都没有（西欧文本里的 é 是孤零零
+    一个），就不该按中文那套去动它，否则一份 latin-1 文件会被贴上 GBK 的标签。"""
+    if b"\x80" not in raw:
+        return raw
+    if not _GB_PAIR_RE.search(raw):
+        return raw
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b >= 0x81 and i + 1 < n and 0x40 <= raw[i + 1] <= 0xFE and raw[i + 1] != 0x7F:
+            out += raw[i:i + 2]          # 一个完整的双字节汉字，连低位一起吃掉
+            i += 2
+        elif b == 0x80:
+            out += b"\xa2\xe3"           # 孤立 0x80 = €
+            i += 1
+        else:
+            out.append(b)
+            i += 1
+    return bytes(out)
+
+
+_VOTE_CHUNK = 4096
+
+# 值不值得按 GBK 去修：至少得有一对"高位字节 + 合法低位字节"，才像中文
+_GB_PAIR_RE = re.compile(rb"[\x81-\xfe][\x40-\xfe]")
+
+
+def _vote_decode(raw: bytes) -> tuple[str, str] | None:
+    """整体严格解都失败时（文件里夹了坏字节）用：按块投票选编码。
+
+    一块一块来，每块允许丢字节（错位劈开汉字也只是坏一个字），
+    谁能把整份文件的大部分认成正常中文，谁就是对的。
+    这样前面几百字节烂掉，不会把后面几万字一起连坐。
+    文件很大时只抽头、中、尾几段来投票 —— 够判断是哪一族编码了，
+    没必要为了一句话跑完几十 MB。
+    """
+    votes: dict[str, int] = {}
+    n = len(raw)
+    if n > 262144:                      # 256 KB 以上，抽四段
+        step = n // 4
+        pieces = [raw[0:65536], raw[step:step + 65536],
+                  raw[step * 2:step * 2 + 65536], raw[max(0, n - 65536):]]
+    else:
+        size = _VOTE_CHUNK if n <= _VOTE_CHUNK * 8 else max(_VOTE_CHUNK, n // 8)
+        pieces = [raw[i:i + size] for i in range(0, n, size)]
+    for piece in pieces:
+        best = None
+        for idx, c in enumerate(_DECODE_STRICT):
+            data = _euro_80(piece) if c == "gb18030" else piece
+            text = data.decode(c, "replace")
+            bad = text.count("\ufffd")
+            if bad == len(text):
+                continue                    # 整块都是替换符，等于没解开
+            key = (text_score(text) - bad * 30, -idx)
+            if best is None or key > best[0]:
+                best = (key, c)
+        if best is not None:
+            votes[best[1]] = votes.get(best[1], 0) + len(piece)
+    if not votes:
+        return None
+    pick = max(votes, key=votes.get)
+    if pick == "gb18030":
+        raw = _euro_80(raw)
+    return raw.decode(pick, "replace"), pick
+
+
+def _enc_name(enc: str, raw: bytes) -> str:
+    """没有 BOM 的文件不该叫 UTF-8-SIG —— 那只是个带 BOM 的变体名，
+    报给用户只会让人以为文件有问题。"""
+    if enc == "utf-8-sig" and not raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8"
+    return enc
+
+
+def _pick_in_group(raw: bytes, group: tuple[str, ...]) -> tuple[float, str, str] | None:
+    """在一组候选编码里挑解得最好的那个。返回 (分数, 文本, 编码名)。"""
+    best = None
+    for i, c in enumerate(group):
+        if c == "utf-16" and not _utf16_plausible(raw):
+            continue
+        data = _euro_80(raw) if (c == "gb18030" and group is _DECODE_STRICT) else raw
+        try:
+            text = data.decode(c)
+        except Exception:
+            continue
+        key = (text_score(text), -i)   # 分数一样时按候选顺序，utf-8 优先
+        if best is None or key > best[0]:
+            best = (key, text, c)
+    return None if best is None else (best[0][0], best[1], best[2])
+
+
+def best_decode(raw: bytes) -> tuple[str, str] | None:
+    """把字节解出来，选那种"解出来最像正常中文"的编码。返回 (文本, 编码名)。"""
+    if not raw:
+        return "", "utf-8"
+    strict = _pick_in_group(raw, _DECODE_STRICT)
+    if strict is not None:
+        return strict[1], _enc_name(strict[2], raw)
+
+    # 严格编码一个都解不开 —— 要么文件夹了坏字节，要么它压根不是中文编码
+    # （比如欧洲的 latin-1）。两种可能都摆出来，按解出来的样子比一比，
+    # 谁的文本更像人话选谁，免得把夹了坏字节的 GBK 文件整份降级成西欧乱码。
+    cands = []
+    loose = _pick_in_group(raw, _DECODE_LOOSE)
+    if loose is not None:
+        cands.append(loose)
+    if len(raw) >= 256:
+        voted = _vote_decode(raw)
+        if voted is not None:
+            cands.append((text_score(voted[0]) - voted[0].count("\ufffd") * 30,
+                          voted[0], voted[1]))
+    if not cands:
+        return None
+    best = max(cands, key=lambda t: t[0])
+    return best[1], _enc_name(best[2], raw)
+
+
+# 乱码文本的典型长相：这些字单看是汉字，正常公文里几乎不会连着出现
+_GARBLE_MARKS = ("锟斤拷", "烫烫烫", "屯屯屯", "銆", "锛", "鐨", "涓", "鏄", "浜", "浣",
+                 "杩", "鍜", "鍏", "鍚", "缁", "璇", "寰", "濂", "鏈", "瀹", "涓", "璺",
+                 "å", "ã", "â€", "Ã", "Â", "Ð", "ð")
+
+
+def looks_garbled(s: str) -> bool:
+    """解出来的东西是不是还是一团乱码。"""
+    if not s:
+        return False
+    if sum(s.count(m) for m in _GARBLE_MARKS) >= 2:
+        return True
+    if sum(1 for ch in s if "\ue000" <= ch <= "\uf8ff") >= 2:
+        return True                    # 私人区字符：正常文档里不会出现
+    cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    if cjk >= 8:
+        com = sum(1 for ch in s if ch in _cn_common())
+        if com / cjk < 0.45:           # 汉字不少，但大半是生僻字，基本就是乱码
+            return True
+    return False
+
+
+_RESCUE_CODECS = ("gb18030", "big5", "cp1252", "latin-1", "cp437", "shift_jis")
+
+
+def rescue_lines(text: str) -> tuple[str, int, int]:
+    """逐行反推：救得回来的行救回来，救不回来的原样留着。
+
+    按行做是因为乱码字节是按字走的，跨行拼接会错位；一行一行来，
+    最坏也只是那一行没救成，不会把别的行一起带坏。
+    返回 (新文本, 救回的行数, 救不回来的行数)。
+    """
+    out: list[str] = []
+    fixed_n = lost_n = 0
+    parts = text.splitlines(True) or [text]
+    for line in parts:
+        if "\ufffd" in line:                 # 这一行当初就被顶成了方块，字节没了
+            out.append(line)
+            lost_n += 1
+            continue
+        fx, hist = rescue_text(line)
+        if hist:
+            out.append(fx)
+            fixed_n += 1
+        else:
+            out.append(line)
+    return "".join(out), fixed_n, lost_n
+
+
+def rescue_text(s: str, rounds: int = 3) -> tuple[str, list[str]]:
+    """文本已经被存成乱码了：把字符按老编码编回字节，再按 UTF-8 重解一次。
+
+    能成功的前提是当初只是"编码认错、字节没被替换"。如果当初程序存的时候已经
+    用问号或方块顶掉了字节，那就真回不来，这里会原样返回。
+    """
+    cur = s
+    hist: list[str] = []
+    for _ in range(rounds):
+        pick = None
+        for c in _RESCUE_CODECS:
+            try:
+                b = cur.encode(c)
+            except Exception:
+                continue
+            try:
+                nxt = b.decode("utf-8")
+            except Exception:
+                continue
+            if nxt == cur:
+                continue
+            gain = text_score(nxt) - text_score(cur)
+            if gain > 0 and (pick is None or gain > pick[0]):
+                pick = (gain, nxt, c)
+        if not pick:
+            break
+        hist.append(f"按 {pick[2]} 编回字节、再按 UTF-8 解（+{pick[0]:.0f} 分）")
+        cur = pick[1]
+    return cur, hist
+
+
 def detect_encoding(raw: bytes) -> tuple[str, str]:
     """
     顺序：BOM → 严格 UTF-8 → 无 BOM 的 UTF-16 特征 → 第三方探测 → 中文先验 → 兜底。
@@ -284,48 +557,17 @@ def detect_encoding(raw: bytes) -> tuple[str, str]:
     except UnicodeDecodeError:
         pass
 
-    # 3) 第三方探测
-    pending: tuple[str, str] | None = None
-    try:
-        import chardet  # type: ignore
+    # 3) 剩下的交给解码打分：几种中文编码各解一遍，谁解出来最像正常中文就是谁。
+    #    以前这一步是问第三方探测器，可它对中文爱把 GBK 认成 BIG5、韩文、UTF-16，
+    #    一份好好的台账被认错，预览就是一片乱码，还会把结论带歪。
+    got = best_decode(raw[:1 << 20])
+    if got and not got[1].startswith("utf-16"):
+        text, enc = got
+        if enc in ("utf-8", "utf-8-sig"):
+            return enc, "UTF-8 严格校验通过"
+        return enc, enc.upper() + "（按内容判定，不是靠猜探测器）"
 
-        guess = chardet.detect(raw[:1 << 20])
-        enc = (guess.get("encoding") or "").lower()
-        conf = guess.get("confidence") or 0
-        if enc and conf >= 0.5:
-            enc = {"gb2312": "gb18030", "gbk": "gb18030", "ascii": "utf-8",
-                   "euc-kr": "cp949", "ks_c_5601-1987": "cp949"}.get(enc, enc)
-            pending = (enc, f"chardet 置信度 {conf:.2f}")
-    except Exception:
-        pass
-
-    if pending is None:
-        try:
-            from charset_normalizer import from_bytes  # type: ignore
-
-            best = from_bytes(raw[:1 << 20]).best()
-            if best and best.encoding:
-                enc = str(best.encoding).lower()
-                enc = {"gb2312": "gb18030", "gbk": "gb18030", "euc-kr": "cp949"}.get(enc, enc)
-                pending = (enc, "charset_normalizer")
-        except Exception:
-            pass
-
-    # 4) 中文先验：GB18030 能严格解码且中文占比高，就按 GB18030 处理
-    #    （短文本常被误判成 cp949/big5，这条规则能纠正绝大多数中文场景）
-    try:
-        text = raw.decode("gb18030")
-        ratio = _cjk_ratio(text)
-        if ratio >= 0.50 and (pending is None or pending[0] in (
-                "cp949", "big5", "shift_jis", "windows-1252", "cp1252", "iso-8859-1", "latin-1")):
-            return "gb18030", f"GB18030 严格解码，中文字符占比 {ratio:.0%}"
-    except UnicodeDecodeError:
-        pass
-
-    if pending is not None:
-        return pending
-
-    # 5) 兜底
+    # 4) 兜底
     for cand in ("gb18030", "big5", "cp1252"):
         try:
             raw.decode(cand)
@@ -778,6 +1020,82 @@ def read_table_auto(path: Path, sheet: str | None = None) -> list[list[str]]:
     return [[c.strip() for c in r] for r in rows]
 
 
+# 被人乱转过一遍之后留下的死字符。看见这些，说明原文已经没了，
+# 再怎么转也拼不回来，得如实告诉用户，别让他来回折腾。
+_ENC_DEAD = ("锟斤拷", "烫烫烫", "屯屯屯", "Ã¤", "Ã©", "â€", "ï¼", "Â·")
+
+
+def enc_advise(path: Path, enc: str = "", why: str = "", head: bytes = b"") -> dict:
+    """看一个文本文件，替用户拿主意：要不要动、怎么动、为什么。
+
+    判断顺序是"先看解出来的人话像不像，再看里面的字是不是本来就是乱码"：
+    编码这词没人愿意学，用户只知道"我打开是乱码"，剩下的都该程序给结论。
+    """
+    ext = path.suffix.lower()
+    excel_friendly = ext in (".csv", ".tsv")     # 这两种多半是要 Excel 双击打开的
+    target = "utf-8-sig" if excel_friendly else "utf-8"
+
+    text, real = ("", enc or "")
+    if not head and not enc:
+        return {"verdict": "ok", "target": "", "say": "空文件，里面没有内容要转。"}
+    if head:
+        got = best_decode(head)
+        if got:
+            text, real = got
+
+    # 一、解开是一团乱码：字节当初被存成了乱码字。能反推就反推，反推不了就说实话
+    if text and looks_garbled(text):
+        fixed, nfix, nlost = rescue_lines(text)
+        if nfix and text_score(fixed) > text_score(text) + 8:
+            good = fixed.replace("\ufffd", "").strip().replace("\n", " ")[:34]
+            if nlost:
+                return {"verdict": "rescue", "target": target,
+                        "say": f"能救回 {nfix} 行（比如：{good}…），"
+                               f"还有 {nlost} 行当初就被顶掉了，只能留着空位手补。"
+                               "点「一键修好」处理，原件留 .bak。"}
+            return {"verdict": "rescue", "target": target,
+                    "say": f"文件里存的是一堆乱码字，能完整反推回原文：{good}…。"
+                           "点「一键修好」就还原，原件留 .bak。"}
+        return {"verdict": "broken", "target": "",
+                "say": "里面已经有字被顶成了方块或问号——存进去那一步原文就没了，"
+                       "怎么转都变不回来，只能从原来那台机器或那个系统重新导一份。"}
+
+    # 二、字没坏，只是当初用别的方式存/读
+    if text:
+        dead = sum(text.count(g) for g in _ENC_DEAD)
+        if dead >= 2 or text.count("\ufffd") / max(len(text), 1) > 0.03:
+            return {"verdict": "broken", "target": "",
+                    "say": "里面已经有字被顶成了方块或问号——存进去那一步原文就没了，"
+                           "怎么转都变不回来，只能从原系统重新导一份。"}
+        ctrl = sum(1 for ch in text[:4000] if ord(ch) < 9 or 13 < ord(ch) < 32)
+        if len(text[:4000]) and ctrl / min(len(text), 4000) > 0.05:
+            return {"verdict": "binary", "target": "",
+                    "say": "这不像纯文本（里面有大量控制字符），转了会毁掉内容，先别动它。"}
+
+    if real in ("utf-8", "utf-8-sig", "ascii"):
+        return {"verdict": "ok", "target": "",
+                "say": "本身就是 UTF-8，文件没坏。看着乱是打开它的软件认错编码了，"
+                       "换 WPS、记事本或浏览器打开就正常，不用转。"}
+
+    if real.startswith(("utf-16", "utf-32")):
+        return {"verdict": "fix", "target": target,
+                "say": f"这是 {real.upper()} 存的（老程序常见），转成 UTF-8 后哪都能打开。"}
+
+    nice = {"gbk": "GBK", "gb18030": "GB18030", "gb2312": "GB2312", "cp936": "GBK",
+            "big5": "BIG5", "cp1252": "Windows-1252", "latin-1": "Latin-1",
+            "iso-8859-1": "Latin-1"}.get(real.lower(), real.upper())
+    if excel_friendly:
+        say = (f"这是 {nice} 编码，Excel 双击打开会乱码。"
+               f"转成「UTF-8 带 BOM」之后双击就正常，中文一个不丢。")
+    else:
+        say = (f"这是 {nice} 编码，现在很多软件按 UTF-8 读，所以显示乱码。"
+               f"转成 UTF-8 就好，中文一个不丢。")
+    if real.lower() == "big5":
+        say = ("这是 BIG5（港澳台繁体）编码，转成 UTF-8 之后简体系统也能正常显示。"
+               "注意：文件里如果本来没有简体字，转完不会变，只是不再乱码。")
+    return {"verdict": "fix", "target": target, "say": say}
+
+
 def cmd_enc(args) -> None:
     """编码检测（可选转成 UTF-8），对应"自动识别 utf8 或其它格式"。"""
     files = [Path(x).expanduser() for x in args.paths]
@@ -790,16 +1108,29 @@ def cmd_enc(args) -> None:
             continue
         raw = f.read_bytes()
         enc, why = detect_encoding(raw)
-        sample = raw[:200].decode(enc, errors="replace").replace("\n", " ").replace("\r", " ")[:60]
+        got = best_decode(raw)
+        text, real = got if got else (raw.decode(enc, errors="replace"), enc)
+        repaired = False
+        nfix = nlost = 0
+        if looks_garbled(text):
+            fixed, nfix, nlost = rescue_lines(text)
+            if nfix and text_score(fixed) > text_score(text) + 8:
+                text, repaired = fixed, True
         print(f"\n{f.name}")
-        print(f"  判定编码：{enc}（{why}；{human_size(len(raw))}）")
-        print(f"  内容预览：{sample}")
+        if repaired:
+            tail = f"；另有 {nlost} 行当初就被顶掉，原样保留" if nlost else ""
+            print(f"  原来是一团乱码，已反推回 {nfix} 行原文{tail}（{human_size(len(raw))}）")
+        elif real != enc:
+            print(f"  判定编码：{real}（探测器先报的是 {enc}，按实际解出来是正常中文改判）")
+        else:
+            print(f"  判定编码：{real}（{why}；{human_size(len(raw))}）")
+        print(f"  内容预览：{text[:60].replace(chr(10), ' ').replace(chr(13), ' ')}")
         if args.convert:
             target = args.to or "utf-8-sig"
-            if enc == target:
+            if real == target and not repaired:
                 print(f"  已经是 {target}，无需转换")
                 continue
-            text = raw.decode(enc, errors="replace")
+            text = text.lstrip("\ufeff")
             # 先试着编一遍：目标编码里没有的字先挑出来，别写到一半炸、也别丢字
             lost = []
             for ch in dict.fromkeys(text):
@@ -816,7 +1147,11 @@ def cmd_enc(args) -> None:
             backup = f.with_suffix(f.suffix + ".bak")
             if not backup.exists():
                 backup.write_bytes(raw)
-            nl = "\r\n" if args.newline == "crlf" else "\n"
+            if getattr(args, "newline", "lf") == "keep":
+                # 保持原来的换行习惯：本来 CRLF 的还 CRLF，本来 LF 的还 LF
+                nl = "\r\n" if raw.count(b"\r\n") * 2 >= max(raw.count(b"\n"), 1) else "\n"
+            else:
+                nl = "\r\n" if args.newline == "crlf" else "\n"
             tmp = f.with_suffix(f.suffix + ".fttmp")
             tmp.write_text(text, encoding=target, newline=nl)
             tmp.replace(f)                     # 整份写好再换，失败不会留半截
@@ -2416,9 +2751,15 @@ def _find_libcrypto():
             cands += _glob.glob(os.path.join(d, "libcrypto*.dll"))
         cands += ["libcrypto-3-x64.dll", "libcrypto-3.dll", "libcrypto-1_1-x64.dll"]
     else:
-        cands += ["libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so"]
+        # 系统自带的优先：新版 libcrypto 快一倍（实测 159 vs 82 MB/s）。
+        # 系统没有才用包里自带那份——保证没有 openssl 的机器也能跑原生 AES。
         cands += _glob.glob("/usr/lib/*/libcrypto.so.3")
+        cands += ["libcrypto.so.3"]
         cands += _glob.glob("/usr/lib/*/libcrypto.so.1.1")
+        cands += ["libcrypto.so.1.1", "libcrypto.so"]
+        _here = _prog_dir()
+        for _d in (_here / "app" / "fflib", _here / "fflib", _here / "app"):
+            cands += _glob.glob(str(_d / "libcrypto.so*"))
     import ctypes
     for c in cands:
         try:
@@ -3136,12 +3477,41 @@ def _progress_end() -> float:
 
 
 def _drives() -> list[str]:
-    """本机真实存在的盘符根目录（Windows）。"""
+    """本机可用的固定盘和移动盘根目录（Windows）。
+
+    以前是从 A 到 Z 逐个 os.path.isdir 摸一遍。光驱里没盘、网络映射盘断线时，
+    光这一个 isdir 就要等十几秒甚至几十秒，二十几个盘符串起来就是几分钟——
+    用户看到的现象是点了「解压」，状态一直「正在跑」，什么反应都没有。
+    现在先用 GetDriveTypeW 问系统这个盘是什么类型：只认固定盘(3)和移动盘(2)，
+    光驱(5)、网络盘(4)、RAM 盘(6)、未知(0/1) 一律不碰。查类型不读盘，不会卡。
+    """
     if os.name != "nt":
         return []
+    try:
+        import ctypes
+        _k32 = ctypes.windll.kernel32
+        ok_types = (2, 3)          # DRIVE_REMOVABLE / DRIVE_FIXED
+        out: list[str] = []
+        for d in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            root = d + ":\\"
+            try:
+                t = _k32.GetDriveTypeW(ctypes.c_wchar_p(root))
+            except Exception:
+                continue
+            if t not in ok_types:
+                continue
+            try:
+                if os.path.isdir(root):
+                    out.append(root)
+            except OSError:
+                continue
+        return out
+    except Exception:
+        pass
+    # 拿不到系统接口时退回老办法，但只试常见几个字母，不再从 A 扫到 Z
     out = []
-    for d in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-        root = f"{d}:\\"
+    for d in "CDEFGHIJKLMNOP":
+        root = d + ":\\"
         try:
             if os.path.isdir(root):
                 out.append(root)
@@ -3228,7 +3598,31 @@ def _exe_from(paths, names: tuple[str, ...]) -> str:
     return ""
 
 
+def _bundled(name: str) -> str | None:
+    """程序自带的命令行解压工具（7zr.exe / UnRAR.exe），随包走，不要求系统装东西。"""
+    for base in (_prog_dir(), _prog_dir() / "app", _prog_dir() / "1"):
+        for sub in ("tool", "tools", ""):
+            p = (base / sub / name) if sub else (base / name)
+            try:
+                if p.is_file():
+                    return str(p)
+            except Exception:
+                pass
+    return None
+
+
 def find_7z() -> str | None:
+    # Windows 用内嵌的 7zr.exe；Linux 用内嵌的 7zzs（全静态，能解 7z/rar/zip/xz/tar）
+    for _n in ("7zr.exe", "7zzs", "7zz", "7zz.exe"):
+        b = _bundled(_n)
+        if b:
+            # Linux 上从网络拷来的文件常丢可执行位，第一次用就补上，免得报权限错误
+            try:
+                if os.name != "nt" and not os.access(b, os.X_OK):
+                    os.chmod(b, 0o755)
+            except Exception:
+                pass
+            return b
     for name in ("7z", "7za", "7z.exe", "7zr", "7zr.exe"):
         p = shutil.which(name)
         if p:
@@ -3250,15 +3644,15 @@ def find_7z() -> str | None:
 
 
 # 压缩软件：识别到哪个就用哪个，7-Zip / WinRAR / Bandizip 都算
-_ARCH_EXT = {"7z": ".7z", "winrar": ".rar", "bandizip": ".zip"}
-_ARCH_LABEL = {"7z": "7-Zip", "winrar": "WinRAR", "bandizip": "Bandizip"}
+_ARCH_EXT = {"7z": ".7z", "winrar": ".rar", "bandizip": ".zip", "unrar": ".rar"}
+_ARCH_LABEL = {"7z": "7-Zip", "winrar": "WinRAR", "bandizip": "Bandizip", "unrar": "内置 UnRAR"}
 
 
 _ARCH_CACHE: list[tuple[str, str]] | None = None
 _ARCH_SCAN_TS = 0.0
 # 探测结果只留这么久。用户在程序外面装了软件、勾了文件关联，
 # 最迟两分钟后自己就更新了，不用惦记着去点按钮；急的话点「重新检测」立刻重扫。
-PROBE_TTL = 120.0
+PROBE_TTL = 600.0
 
 
 def _assoc_exes() -> list[str]:
@@ -3341,6 +3735,10 @@ def find_archivers(fresh: bool = False) -> list[tuple[str, str]]:
         rar = _exe_from(dirs, ("Rar.exe", "WinRAR.exe", "rar.exe"))
     if rar:
         found.append(("winrar", rar))
+    else:
+        bun = _bundled("UnRAR.exe")
+        if bun:
+            found.append(("unrar", bun))
 
     # 只认命令行版 bz.exe / bc.exe：Bandizip.exe 是图形界面，调它只会弹窗。
     # 注意 Bandizip 的名气全在图形界面上，注册表里记的 DisplayIcon 也是 Bandizip.exe，
@@ -3603,7 +4001,17 @@ def archiver_extract(src: Path, out_dir: Path, password: str = "") -> str:
     errs: list[str] = []
     for kind, exe in tools:
         if kind == "7z":
-            cmd = [exe, "x", f"-p{password}", f"-o{out_dir}", "-y", str(src)]
+            cmd = [exe, "x"]
+            # 空 -p 会被 7-Zip 当成「要密码，请从 stdin 读」，在无控制台环境里就是干等。
+            # 只有真有密码时才传。
+            if password:
+                cmd.append(f"-p{password}")
+            cmd += [f"-o{out_dir}", "-y", str(src)]
+        elif kind == "unrar":
+            cmd = [exe, "x", "-y"]
+            if password:
+                cmd.append(f"-p{password}")
+            cmd += [str(src), str(out_dir) + os.sep]
         elif kind == "winrar":
             cmd = [exe, "x", "-y", f"-p{password}", str(src), str(out_dir) + os.sep]
         else:
@@ -3653,6 +4061,8 @@ def pack_capabilities() -> dict:
             caps["7z"] = caps["7z"] or "Bandizip"
         elif kind == "winrar":
             caps["rar"] = caps["rar"] or "WinRAR"
+        elif kind == "unrar":
+            caps["rar"] = caps["rar"] or "内置"
     return caps
 
 
@@ -3676,10 +4086,16 @@ def _run_pack_tool(argv: list[str], timeout: int = 1800) -> tuple[bool, str]:
     try:
         cp = subprocess.run(argv, **kw)
     except subprocess.TimeoutExpired:
-        for name in ("bc.exe", "Bandizip.exe", "7z.exe", "Rar.exe"):
-            subprocess.run(["taskkill", "/F", "/IM", name],
-                           capture_output=True, stdin=subprocess.DEVNULL)
-        return False, f"超过 {timeout} 秒还没结束，已中止"
+        # 内嵌的 7zr.exe 名字不带 "7z.exe"，以前漏了它，超时后进程还赖着不走
+        for name in ("bc.exe", "Bandizip.exe", "7z.exe", "7zG.exe", "7zr.exe",
+                     "7zz.exe", "7zzs", "Rar.exe", "UnRAR.exe"):
+            try:
+                subprocess.run(["taskkill", "/F", "/IM", name],
+                               capture_output=True, stdin=subprocess.DEVNULL,
+                               timeout=10)
+            except Exception:
+                pass
+        return False, f"超过 {timeout} 秒还没结束，已中止（包太大或压缩软件卡住了）"
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
     raw = (cp.stdout or b"") + (cp.stderr or b"")
@@ -3775,12 +4191,19 @@ def anytxt_search(q: str, drive: str = "", ext: str = "") -> bool:
 
 
 def system_tar() -> str:
-    """Win10 1803 以后系统自带 tar.exe（其实是 bsdtar / libarchive）。
+    """系统自带的 tar。
 
-    它能读 7z 和一部分 rar，完全不用装任何东西。对「对方电脑连解压软件都没有」
-    这种情况，这是唯一能不下载就指望上的东西。
+    Windows：Win10 1803 以后自带 tar.exe（其实是 bsdtar / libarchive），
+    它能读 7z 和一部分 rar，不用装任何东西。
+    Linux / macOS：系统一定有 tar。GNU tar 读不了 7z，但 tar.gz / tar.xz / tgz
+    这些能直接解——麒麟上拖进来一个 .tar.gz，就不该报「装个压缩软件」。
     """
     if not IS_WIN:
+        # 优先进口带 bsdtar（libarchive），它连 7z 都能读
+        for name in ("bsdtar", "tar"):
+            q = shutil.which(name)
+            if q:
+                return q
         return ""
     root = os.environ.get("SystemRoot") or r"C:\Windows"
     for p in (os.path.join(root, "System32", "tar.exe"),
@@ -4376,6 +4799,17 @@ def zip_encrypt(inputs: list, out_zip: Path, password, compress: bool = True) ->
     return out
 
 
+def _arc_stem(name: str) -> str:
+    """压缩包的"名字"，双后缀要一起去掉。
+    t.tar.gz 的 stem 是 t.tar，解出来会得到一个叫 t.tar 的文件夹，
+    看着像没解开。这里把 .tar.gz / .tar.xz / .tar.bz2 / .tgz 之类一起剥掉。"""
+    low = name.lower()
+    for ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".tbz2", ".txz"):
+        if low.endswith(ext):
+            return name[:-len(ext)]
+    return Path(name).stem or "解压"
+
+
 def _extract_dir_for(pkg: Path, target: Path) -> Path:
     """解压落到哪个文件夹。
 
@@ -4389,7 +4823,7 @@ def _extract_dir_for(pkg: Path, target: Path) -> Path:
     except Exception:
         infos = []
 
-    sub = Path(unique_path(target / (pkg.stem or "解压")))
+    sub = Path(unique_path(target / _arc_stem(pkg.name)))
     if not infos:
         return sub                       # 7z / rar：版面未知，一律单独开文件夹
 
@@ -5439,8 +5873,16 @@ def cmd_decrypt(args) -> None:
                         # Win10 1803+ 自带 tar.exe 能读 7z / 部分 rar，不用装任何软件
                         used = "系统自带 tar"
                     else:
-                        hint = "" if system_tar() else "（这台机器连系统自带的 tar.exe 都没有，是很老的系统）"
-                        die(f"解这种包需要压缩软件：7-Zip / WinRAR / Bandizip 装一个即可{hint}")
+                        if IS_WIN:
+                            hint = "" if system_tar() else "（系统自带的 tar.exe 也没有，是很老的系统）"
+                            die(f"解这种包需要压缩软件：7-Zip / WinRAR / Bandizip 装一个即可{hint}")
+                        # Linux 上不存在 WinRAR / Bandizip，照着 Windows 的话去劝人装，
+                        # 用户只会一头雾水。这里直接给能照抄的命令。
+                        die("这个格式系统自带的东西解不了（.zip 和 .tar.gz 可以）。\n"
+                            "   要解 .7z / .rar，在终端装一个就行：\n"
+                            "     · 麒麟 / 统信（Debian 系）：sudo apt install p7zip-full\n"
+                            "     · 其他发行版：sudo dnf install p7zip  或  sudo yum install p7zip\n"
+                            "   装完不用重启，回来再点一次解压。")
                     # 外部引擎无法预知包内结构：根下只有一个散文件就平铺、
                     # 只有一个自带顶层文件夹就直接采用，都不额外套同名目录。
                     settled = _settle_single_top(stage, target)
@@ -5964,6 +6406,19 @@ def _print_order(items: list[Path]) -> None:
 # =============================================================================
 
 _VOLUME_RE = re.compile(r"^第[一二三四五六七八九十百千零〇两0-9]+[卷部篇册]")
+# 「北漠篇《水光之断》」「极地篇《天堂之匙》」这种不带序号的篇名。
+# 只认整行：1-8 个汉字 + 篇/卷/部/册 + 可选的《书名》/【书名】。
+# 故意不收「章」——正文里「本章」「这一章」太多，收了会到处误切。
+# 正文里「这一篇说了…」后面还有话，整行匹配不上，也不会被当成标题。
+_NAMED_PART_RE = re.compile(
+    r"^(?!(?:这|那|每|整|全|任|哪)一?[篇卷部册]$)"
+    r"[\u4e00-\u9fa5]{1,8}[篇卷部册]"
+    r"(?:\s*[《【\[][^》】\]]{1,40}[》】\]])?$"
+)
+# 一行里挤了两个以上篇名（排版合并时常见），拿它找边界把这一段劈开
+_NAMED_PART_ANY = re.compile(
+    r"[\u4e00-\u9fa5]{1,8}[篇卷部册]\s*[《【\[][^》】\]]{1,40}[》】\]]"
+)
 _ATTACH_RE = re.compile(r"^附件\s*[0-9一二三四五六七八九十百A-Za-z]+")
 _PAGE_LINE_RE = re.compile(r"^(?:第\s*\d+\s*页|[-—–\s]*\d+[-—–\s]*|[Pp]age\s*\d+)$")
 
@@ -6155,9 +6610,59 @@ def _dedupe_points(pts: list[tuple[int, str, str]]) -> list[tuple[int, str, str]
                 kinds.pop()
                 out.append((i, name, kind))
                 kinds.append("vol")
+            elif kinds[-1] == "vol" and kind == "vol":
+                # 两个篇名接连出现、中间没有正文：各自都算分界，合并会把前一篇整个吞掉
+                out.append((i, name, kind))
+                kinds.append(kind)
             continue
         out.append((i, name, kind))
         kinds.append(kind)
+    return out
+
+
+def _split_para_text(chunk: str, cuts: list[int]) -> list[str]:
+    """按"纯文字偏移"把一个段落劈成几段，各段保留原来的字体字号。
+    cuts 里的偏移按 <w:t> 里未反转义的原文来算（标题里不会有 & < > 这种）。"""
+    spans = []                       # (起, 止, 该 run 原文, 替换区间起, 替换区间止)
+    pos = 0
+    for m in re.finditer(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", chunk, re.S):
+        raw = m.group(1)
+        spans.append((pos, pos + len(raw), raw, m.start(1), m.end(1)))
+        pos += len(raw)
+    bounds = [0] + [c for c in cuts] + [pos]
+    outs: list[str] = []
+    for k in range(len(bounds) - 1):
+        s0, s1 = bounds[k], bounds[k + 1]
+        new = chunk
+        # 从后往前替换，前面那几个 <w:t> 的下标才不会被打乱
+        for a, b, raw, ts, te in reversed(spans):
+            if b <= s0 or a >= s1:
+                rep = ""
+            else:
+                rep = raw[max(0, s0 - a):min(len(raw), s1 - a)]
+            new = new[:ts] + rep + new[te:]
+        outs.append(new)
+    return outs
+
+
+def _explode_multi_part(chunks: list[str]) -> list[str]:
+    """一行里并排写了两个以上「XX篇《XX》」时，先按篇名边界把这段劈开。
+    不劈的话两个标题粘在同一段里，切点只能落在第二篇的开头，
+    第一篇的标题就会跟着上一份文档跑掉。"""
+    out: list[str] = []
+    for ch in chunks:
+        if "<w:tbl" in ch[:200]:
+            out.append(ch)
+            continue
+        raw = "".join(re.findall(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", ch, re.S))
+        if raw.count("&") > 0:            # 有转义字符，偏移会错，宁可不劈
+            out.append(ch)
+            continue
+        ms = list(_NAMED_PART_ANY.finditer(raw))
+        if len(ms) < 2:
+            out.append(ch)
+            continue
+        out.extend(_split_para_text(ch, [m.start() for m in ms[1:]]))
     return out
 
 
@@ -6187,6 +6692,9 @@ def _points_auto(chunks: list[str]) -> list[tuple[int, str, str]]:
         if not txt:
             continue
         if _VOLUME_RE.match(txt) and len(txt) <= 60:
+            pts.append((idx, txt[:20], "vol"))
+            continue
+        if _NAMED_PART_RE.match(txt) and len(txt) <= 40:
             pts.append((idx, txt[:20], "vol"))
             continue
         if _ATTACH_RE.match(txt) and len(txt) <= 40:
@@ -6442,6 +6950,9 @@ def cmd_word_split(args) -> None:
     if not chunks:
         die("文档是空的，没什么可拆")
 
+    # 一行里并排写了两个篇名的，先劈成两段，后面所有下标才对得上
+    chunks = _explode_multi_part(chunks)
+
     keep_marker = getattr(args, "keep_marker", False)
     drops: dict[int, bool] = {}
 
@@ -6454,7 +6965,7 @@ def cmd_word_split(args) -> None:
             die("没找到可用的拆分点。\n"
                 "  自动模式认这几种开头：\n"
                 "    · 每份开头的大号字标题行 / 用了「标题1、标题2」样式的行\n"
-                "    · 「第一卷 / 第二章 / 第三部」这类卷号\n"
+                "    · 「第一卷 / 第二章 / 第三部」这类卷号，或「北漠篇《水光之断》」这类篇名\n"
                 "    · 「附件1 / 附件二」这类附件抬头\n"
                 "    · 页码重新从 1 开始编号的地方\n"
                 "    · 反复出现的同结构表格表头\n"
@@ -6496,6 +7007,15 @@ def cmd_word_split(args) -> None:
             drops[i] = drop and not keep_marker
 
     starts = [0] + [i for i, _ in points if 0 < i < len(chunks)]
+    # 两个篇名紧挨着（中间一个字都没有）时，前一篇会拆出一个只有标题的空壳文件。
+    # 这种碎片没有任何意义，直接把那个拆分点作废，标题跟着并入上一份结尾。
+    if len(starts) > 2:
+        kept = [starts[0]]
+        for st in starts[1:]:
+            if st - kept[-1] <= 1:
+                continue
+            kept.append(st)
+        starts = kept
     segs: list[tuple[int, int, str]] = []
     for k, st in enumerate(starts):
         ed = starts[k + 1] if k + 1 < len(starts) else len(chunks)
@@ -7871,6 +8391,70 @@ def _first_exe(names: tuple[str, ...], paths: tuple[str, ...] = ()) -> str:
     return ""
 
 
+def _tess_exe() -> str:
+    """Tesseract 在哪。包内自带的先认（麒麟 x86 包里有），其次系统装的。
+
+    空串 = 这台机器没有。龙芯包不内置，靠用户在系统里装好被这里发现。
+    """
+    names = ("tesseract.exe", "tesseract") if os.name == "nt" else ("tesseract",)
+    cand = [d / n
+            for d in (_prog_dir() / "app" / "tool" / "tess" / "bin",
+                      _prog_dir() / "tool" / "tess" / "bin",
+                      _prog_dir() / "app" / "tools" / "tess" / "bin",
+                      _prog_dir() / "tools" / "tess" / "bin")
+            for n in names]
+    b = _bundled("tesseract")
+    for c in ([Path(b)] if b else []) + cand:
+        try:
+            if c.is_file():
+                if os.name != "nt" and not os.access(c, os.X_OK):
+                    os.chmod(c, 0o755)  # 从压缩包解出来的常丢可执行位
+                return str(c)
+        except OSError:
+            continue
+    # 包内没有就看系统里装没装。上面 docstring 一直写着"其次系统装的"，
+    # 但这里原先直接 return ""，等于用户在 apt 里装了 tesseract 也白装。
+    w = shutil.which("tesseract")
+    if w:
+        return w
+    return ""
+
+
+def _tess_data_dir() -> str:
+    """包内自带的语言数据目录；空串 = 用 tesseract 自己的默认路径。"""
+    for base in (_prog_dir(), _prog_dir() / "app", _prog_dir() / "1"):
+        for sub in ("tool/tess", "tools/tess", "tess", "tool", "tools", ""):
+            d = (base / sub / "tessdata") if sub else (base / "tessdata")
+            try:
+                if d.is_dir() and any(d.glob("*.traineddata")):
+                    return str(d)
+            except OSError:
+                continue
+    return ""
+
+
+def _tess_langs(t: str) -> list[str]:
+    """包里自带的 Tesseract 能认哪些语言。
+
+    只带了中文数据的时候，--list-langs 会先往 stderr 吐一串 "Error opening eng.traineddata"，
+    所以不能按行号取，得把报错行滤掉、只认像语言代码的那些行。
+    """
+    argv = [t, "--list-langs"]
+    d = _tess_data_dir()
+    if d:
+        argv += ["--tessdata-dir", d]
+    _okk, txt = _run_tool(argv, timeout=25)
+    out: list[str] = []
+    for ln in (txt or "").splitlines():
+        ln = ln.strip().rstrip(":")
+        if not ln or ln.startswith(("Error", "Please", "Failed", "Tesseract",
+                                    "List of", "Warning", "Cannot")):
+            continue
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_+~-]{1,19}", ln):
+            out.append(ln)
+    return out
+
+
 def ext_state() -> dict[str, str]:
     """当前机器上能用的外部程序；空串 = 没装。"""
     magick_names = ("magick",) if IS_WIN else ("magick", "convert")
@@ -7881,8 +8465,7 @@ def ext_state() -> dict[str, str]:
                               r"C:\Program Files (x86)\LibreOffice\program\soffice.exe")),
         "magick": _first_exe(magick_names,
                              (r"C:\Program Files\ImageMagick-7.1.1-Q16-HDRI\magick.exe",)),
-        "tesseract": _first_exe(("tesseract", "tesseract.exe"),
-                                (r"C:\Program Files\Tesseract-OCR\tesseract.exe",)),
+        "tesseract": _tess_exe(),
     }
 
 
@@ -8528,10 +9111,15 @@ def cmd_imgzip(args) -> None:
 
 
 def _tess_lang(t: str) -> str:
-    _okk, txt = _run_tool([t, "--list-langs"], timeout=20)
-    langs = [x.strip() for x in txt.splitlines()[1:] if x.strip()]
+    langs = _tess_langs(t)
     if "chi_sim" in langs:
         return "chi_sim+eng" if "eng" in langs else "chi_sim"
+    if "eng" in langs:
+        return "eng"
+    # 一个都没列出来：只要数据文件在，就按中文走，总比报错强
+    d = _tess_data_dir()
+    if d and (Path(d) / "chi_sim.traineddata").exists():
+        return "chi_sim"
     return "eng"
 
 
@@ -8679,6 +9267,7 @@ function OcrScore([string]$t) {
 }
 
 $sb = New-Object System.Text.StringBuilder
+$bx = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine('OCRINFO|' + $engineTag)
 $files = @(Get-ChildItem -LiteralPath $Folder -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { $_.Extension -match '^\.(jpg|jpeg|png|bmp|tif|tiff)$' } | Sort-Object FullName)
@@ -8710,6 +9299,7 @@ foreach ($f in $files) {
         $best = $null
         $bestScore = -1
         $bestScale = 1.0
+        $bestBox = $null
         foreach ($sc in $scales) {
             try {
                 if ($sc -eq 1.0) {
@@ -8733,13 +9323,33 @@ foreach ($f in $files) {
                 $txt = [string]$res.Text
                 try { $bmp.Dispose() } catch {}
                 $s = OcrScore $txt
-                if ($s -gt $bestScore) { $bestScore = $s; $best = $txt; $bestScale = $sc }
+                if ($s -gt $bestScore) {
+                    $bestScore = $s; $best = $txt; $bestScale = $sc
+                    # 顺手把每个词的位置抄下来：文件对比要靠它把差异框在原处。
+                    # 必须在 $bmp.Dispose() 之前抄，之后对象就可能失效了。
+                    $arr = New-Object System.Collections.ArrayList
+                    foreach ($ln in $res.Lines) {
+                        foreach ($wd in $ln.Words) {
+                            $rc = $wd.BoundingRect
+                            [void]$arr.Add(('{0:F1}|{1:F1}|{2:F1}|{3:F1}|{4}' -f
+                                $rc.X, $rc.Y, $rc.Width, $rc.Height, $wd.Text))
+                        }
+                    }
+                    $bestBox = $arr
+                }
             } catch { }
         }
         if ($null -eq $best) { throw (New-Object System.Exception('这张认不出（图片可能损坏或格式特殊）')) }
         [void]$sb.AppendLine('===== ' + $f.Name + ' =====')
         [void]$sb.AppendLine($best)
         [void]$sb.AppendLine('')
+        # 坐标写另一份：S|识别时放大倍数|原图宽|原图高，后面每行 x|y|宽|高|字
+        [void]$bx.AppendLine('===== ' + $f.Name + ' =====')
+        [void]$bx.AppendLine(('S|{0:F2}|{1}|{2}' -f $bestScale, $ow, $oh))
+        if ($bestBox) {
+            foreach ($bl in $bestBox) { [void]$bx.AppendLine([string]$bl) }
+        }
+        [void]$bx.AppendLine('')
         $done++
     } catch {
         [void]$sb.AppendLine('===== ' + $f.Name + ' =====')
@@ -8752,6 +9362,7 @@ foreach ($f in $files) {
 }
 
 [IO.File]::WriteAllText($Out, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($Out + '.box', $bx.ToString(), (New-Object System.Text.UTF8Encoding($false)))
 [Console]::Out.WriteLine('OCRDONE|' + $done + '|' + $failed)
 '@
 
@@ -8930,16 +9541,37 @@ exit 0
 
 
 def ocr_engine_state() -> dict:
-    """只有一种情况能用：Windows 自带的识别组件在。
+    """这台机器能不能认字、用的是哪个引擎、用不了是为什么。
 
-    不做"下载引擎"、不内嵌第三方引擎、不推荐装 Tesseract——
-    这工具是离线单文件，看不到这一页就说明这台机器认不了字。
+    顺序：Windows 先用系统自带的 Windows.Media.Ocr（Win7 没有，Win10/11 有）；
+    用不上就退回包里带的 Tesseract（Win7、精简版 LTSC、麒麟都走这条）。
+    两条都没有才算真不支持——那时这一页也留着，只写原因，不藏。
     """
     out = {"name": "", "ok": False, "supported": False, "note": "",
-           "why": ""}
+           "why": "", "howto": "", "url": ""}
     if not IS_WIN:
-        out["note"] = "这个系统没有可用的文字识别组件"
-        out["why"] = "只有 Windows 10/11 自带识别能在这上面用"
+        # 麒麟 / 统信 / 其他 Linux：只认包里自带的那一份。
+        # 不做"探测系统装没装、装了就自动启用"的插件——一台机器一个样，不如说死不支持。
+        t = _tess_exe()
+        if t:
+            langs = _tess_langs(t)
+            zh = "chi_sim" in langs
+            out.update(name="Tesseract", ok=True, supported=True,
+                       note=("中文可用" if zh else
+                             "只认英文，装中文语言包后才能认中文"))
+            if not zh:
+                out["why"] = "缺中文语言包 chi_sim"
+                out["howto"] = "sudo apt install tesseract-ocr-chi-sim"
+            return out
+        # 没装：这一页留着不藏，把原因写清楚，别让人以为功能丢了
+        out["note"] = "这台系统不支持文字识别"
+        # 别再写死"龙芯"：x86 包缺引擎时也走这条路，写死就等于骗人
+        _pkg = "龙芯包" if pf.machine().startswith("loongarch") else "这个包"
+        out["why"] = ("文字识别靠 Tesseract，%s里没放，系统里也没找到能用的。"
+                      "在系统里装上就能用（%s）。这一页留着，是告诉你原因，不是坏了。"
+                      % (_pkg, "sudo apt install tesseract-ocr tesseract-ocr-chi-sim"))
+        out["howto"] = ""
+        out["url"] = ""
         return out
     if win_ocr_ready():
         lang = globals().get("_WIN_OCR_DETAIL", "") or ""
@@ -8950,8 +9582,21 @@ def ocr_engine_state() -> dict:
                    note=note or "扫描件、截图都能认")
         return out
     out["note"] = "这台系统的识别组件被精简掉了"
-    out["why"] = ("设置 → 时间和语言 → 语言和区域 → 中文(简体) → 语言选项 → "
-                  "添加「光学字符识别」")
+    t = _tess_exe()
+    if t:
+        langs = _tess_langs(t)
+        if not langs:
+            # 文件在，但调不起来：Windows 上几乎都是缺「通用 C 运行库」(KB2999226)
+            out["why"] = ("包里带的识别引擎起不来，这台 Windows 缺「通用 C 运行库」。\n"
+                          "   装一次 Windows 更新里的 KB2999226 就能用，装完重开这个工具。")
+            return out
+        zh = "chi_sim" in langs
+        out.update(name="Tesseract", ok=True, supported=True,
+                   note=("中文可用（包里带的，不装系统组件也能认）" if zh else
+                         "只认英文，缺中文语言包"))
+        return out
+    out["why"] = ("这台 Windows 既没有系统识别组件，包里那份也没找到。\n"
+                  "   设置 → 时间和语言 → 语言和区域 → 中文(简体) → 语言选项 → 添加「光学字符识别」")
     return out
 
 
@@ -9120,9 +9765,38 @@ def ocr_text(paths, lang=None, save_to=None):
         engine = "PDF 文字层"
         got: dict[str, str] = {}
 
+        if need and not (IS_WIN and win_ocr_ready()):
+            # 系统 OCR 用不上就退回包里自带的 Tesseract。两种情况：
+            #   不是 Windows（麒麟 x86 / 龙芯），系统里根本没有 Windows.Media.Ocr；
+            #   是 Windows 但组件被裁了（Win7、LTSC、精简版），以前这里直接断掉。
+            exe = _tess_exe()
+            if not exe:
+                if IS_WIN:
+                    raise RuntimeError(
+                        "这台 Windows 的识别组件被精简掉了，包里也没带备用引擎，认不了字。\n"
+                        "   设置 → 时间和语言 → 语言和区域 → 中文(简体) → 语言选项 → 添加「光学字符识别」")
+                raise RuntimeError("这个系统的包里没带文字识别引擎，认不了字"
+                                   "（纯文字 PDF 倒是能抽）")
+            lang_s = lang or _tess_lang(exe)
+            ddir = _tess_data_dir()
+            for _title, obj in pieces:
+                if not isinstance(obj, Path):
+                    continue
+                base = obj.with_suffix("")
+                argv = [exe, str(obj), str(base), "-l", lang_s]
+                if ddir:
+                    argv += ["--tessdata-dir", ddir]
+                okk, _m = _run_tool(argv, timeout=300)
+                f = base.with_suffix(".txt")
+                if okk and f.exists() and f.stat().st_size > 0:
+                    got[obj.name] = f.read_text(encoding="utf-8", errors="ignore")
+                    n_ok += 1
+                else:
+                    n_bad += 1
+            engine = "包内 Tesseract"
+            need = []
+
         if need:
-            if not IS_WIN:
-                raise RuntimeError("这个系统没有文字识别组件，认不了字（纯文字 PDF 倒是能抽）")
             if not win_ocr_ready():
                 raise RuntimeError(
                     "这台 Windows 的识别组件被精简掉了，认不了字。\n"
@@ -9188,6 +9862,252 @@ def ocr_text(paths, lang=None, save_to=None):
         if save_to:
             _write_ocr_file(Path(str(save_to)).expanduser(), text)
         return text, engine, (n_ok or len(blocks)), n_bad
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+
+
+# ---------- 认字还原表格：照字的位置摆回行列 ----------
+
+def _ocr_words_of(img: Path, tmpd: Path, tag: str = "", psm: int = 4) -> list[tuple]:
+    """一张图里每个词的框和字，像素坐标。
+
+    表格要用 psm 4（整页当一列竖排文本读）。默认的 psm 6 会把表格线当成字，
+    整页只剩几个乱码——实测过，不是猜的。
+    """
+    import subprocess
+    exe = _tess_exe()
+    if not exe:
+        return []
+    stem = "w_" + (re.sub(r"[^0-9A-Za-z]", "", tag) or "img")
+    base = tmpd / stem
+    argv = [exe, str(img), str(base), "-l", _tess_lang(exe), "--psm", str(psm), "tsv"]
+    d = _tess_data_dir()
+    if d:
+        argv += ["--tessdata-dir", d]
+    try:
+        subprocess.run(argv, capture_output=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    # 表格要的是"每个词自己的框"，不是"一整行的框"——一行里跨列的几个词
+    # 要是被拼成一条，后面就再也分不出它们属于不同列了。
+    import csv
+    words: list[tuple] = []
+    try:
+        with open(Path(str(base) + ".tsv"), newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh, delimiter="\t"):
+                if r.get("level") != "5" or not (r.get("text") or "").strip():
+                    continue
+                try:
+                    lft = int(r["left"])
+                    top = int(r["top"])
+                    wid = int(r["width"])
+                    hei = int(r["height"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                words.append((lft, top, lft + wid, top + hei, r["text"]))
+    except (OSError, ValueError):
+        return []
+    return words
+
+
+def _win_words_batch(imgs: list[Path], tmpd: Path) -> dict[str, list[tuple]]:
+    """Windows 系统识别一次认一批图，回来给每张图的词级框（像素坐标）。
+
+    一张一张弹 PowerShell 要等一两秒的启动开销，一批只付一次。
+    """
+    import shutil
+    if not imgs:
+        return {}
+    sub = tmpd / "winbatch"
+    sub.mkdir(parents=True, exist_ok=True)
+    for f in imgs:
+        try:
+            shutil.copy2(f, sub / f.name)
+        except OSError:
+            continue
+    out = tmpd / "winbatch_out.txt"
+    try:
+        win_ocr_folder(sub, out)
+    except Exception:
+        return {}
+    metas = _read_win_box(Path(str(out) + ".box"))
+    res: dict[str, list[tuple]] = {}
+    for name, meta in metas.items():
+        sc = meta.get("scale") or 1.0
+        rows: list[tuple] = []
+        for w in meta.get("words") or []:
+            x = w[0] / sc
+            y = w[1] / sc
+            rows.append((x, y, x + w[2] / sc, y + w[3] / sc, w[4]))
+        if rows:
+            res[name] = rows
+    return res
+
+
+def _table_grid(words: list[tuple]) -> list[list[str]]:
+    """把"每个词在哪儿"摆成行列。
+
+    三步：竖着挨得上的归一行 → 一行里挨得近的并成一格 → 所有格的左边缘对齐的算一列。
+    没有框线也能还原，因为靠的是字的实际位置，不是表格线。
+    """
+    import statistics
+    if not words:
+        return []
+    hs = [w[3] - w[1] for w in words]
+    ws = [max(1, w[2] - w[0]) for w in words]
+    mh = statistics.median(hs) or 10.0
+    mw = statistics.median(ws) or 10.0
+
+    ordered = sorted(words, key=lambda z: (z[1] + z[3]) / 2)
+    lines: list[list[tuple]] = []
+    for w in ordered:
+        cy = (w[1] + w[3]) / 2
+        tol = mh * 0.6
+        hit = None
+        for ln in lines:
+            top = min(x[1] for x in ln)
+            bot = max(x[3] for x in ln)
+            if top - tol <= cy <= bot + tol:
+                hit = ln
+                break
+        if hit is None:
+            lines.append([w])
+        else:
+            hit.append(w)
+
+    cells_rows: list[list[tuple]] = []
+    for ln in lines:
+        # 按词框中心点排，不能按左边界。
+        # Tesseract 给出的词框会互相压边：原文「部门必须严格执行」里，
+        # 「必须」的左边界(118)比「门」(121)还靠左，按左边排就串成
+        # 「部必须门严格执行」。中心点(x+右)/2 不受这种压边影响。
+        ln.sort(key=lambda z: (z[0] + z[2]) / 2.0)
+        cells: list[tuple] = []
+        for w in ln:
+            if cells and w[0] - cells[-1][2] <= mw * 1.5:
+                c = cells[-1]
+                cells[-1] = (c[0], min(c[1], w[1]), max(c[2], w[2]), max(c[3], w[3]),
+                             c[4] + w[4])
+            else:
+                cells.append(w)
+        cells_rows.append(cells)
+
+    lefts = sorted({round(c[0]) for row in cells_rows for c in row})
+    starts: list[int] = []
+    for x in lefts:
+        if not starts or x - starts[-1] > mw * 1.8:
+            starts.append(x)
+
+    def col_of(x: int) -> int:
+        best, bd = 0, 1e18
+        for i, c in enumerate(starts):
+            d = abs(x - c)
+            if d < bd:
+                bd, best = d, i
+        return best
+
+    grid: list[list[str]] = [["" for _ in starts] for _ in cells_rows]
+    for r, row in enumerate(cells_rows):
+        for c in row:
+            k = col_of(c[0])
+            grid[r][k] = (grid[r][k] + " " + c[4]).strip() if grid[r][k] else c[4]
+    return grid
+
+
+def _save_table_xlsx(sheets: list[tuple[str, list[list[str]]]], target: Path) -> Path:
+    """一个工作簿，每张图一个工作表。"""
+    from openpyxl import Workbook
+    wb = Workbook()
+    wb.remove(wb.active)
+    for title, grid in sheets:
+        name = re.sub(r"[\\/*?:\[\]]", "_", title)[:28] or "Sheet"
+        ws = wb.create_sheet(title=name)
+        for row in grid:
+            ws.append([c for c in row])
+        # 列宽按内容放宽一点，中文按两个字符算
+        for ci in range(max((len(r) for r in grid), default=0)):
+            wide = 8
+            for r in grid:
+                if ci < len(r) and r[ci]:
+                    n = sum(2 if ord(ch) > 0x2E80 else 1 for ch in str(r[ci]))
+                    wide = max(wide, min(48, n + 3))
+            ws.column_dimensions[ws.cell(row=1, column=ci + 1).column_letter].width = wide
+        ws.freeze_panes = "A2"
+    if target.suffix.lower() != ".xlsx" or target.is_dir():
+        target = target / f"识别表格_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(target))
+    return target
+
+
+def ocr_table(paths, save_to=None):
+    """给界面用：把图片 / 扫描 PDF 里的表格还原成 Excel。
+
+    返回 (份数, 输出路径, 引擎名, 行数合计, 说明)。靠字的位置摆行列，不靠表格线。
+    """
+    import shutil
+    import tempfile
+
+    items: list[tuple[str, Path]] = []
+    tmpd = Path(tempfile.mkdtemp(prefix="fttbl_"))
+    engine = "包内 Tesseract"
+    try:
+        from pypdf import PdfReader
+    except Exception:
+        PdfReader = None
+
+    try:
+        for k, one in enumerate(paths or []):
+            p = Path(str(one)).expanduser()
+            if p.is_dir():
+                for q in sorted(p.rglob("*"), key=lambda z: _nat_key(z)):
+                    if q.is_file() and (q.suffix.lower() in _IMG_EXT or q.suffix.lower() == ".pdf"):
+                        items.append((q.stem, q))
+            elif p.is_file():
+                items.append((p.stem, p))
+        if not items:
+            raise RuntimeError("没有能识别的图片或 PDF")
+
+        if not _tess_exe() and not (IS_WIN and win_ocr_ready()):
+            raise RuntimeError("这台机器没有可用的文字识别引擎，还原不了表格")
+        if IS_WIN and win_ocr_ready():
+            engine = "Windows 自带识别"
+
+        # 先把要认的页都摊平：PDF 拆成页图，图片就是它自己
+        jobs: list[tuple[str, Path]] = []
+        for i, (title, src) in enumerate(items):
+            if src.suffix.lower() == ".pdf":
+                if PdfReader is None:
+                    continue
+                try:
+                    got = [(t, o) for t, o in _pdf_chunks(src, tmpd, f"t{i:02d}")
+                           if isinstance(o, Path)]
+                except Exception:
+                    continue
+                many = len(got) > 1
+                for t, o in got:
+                    jobs.append((t if many else title, o))
+            else:
+                jobs.append((title, src))
+
+        use_win = bool(IS_WIN and win_ocr_ready())
+        batch = _win_words_batch([g[1] for g in jobs], tmpd) if use_win else {}
+
+        sheets: list[tuple[str, list[list[str]]]] = []
+        total_rows = 0
+        for j, (jt, img) in enumerate(jobs):
+            words = (batch.get(img.name) or []) if use_win else _ocr_words_of(img, tmpd, tag=f"{j:02d}")
+            grid = _table_grid(words)
+            if not grid:
+                continue
+            sheets.append((jt, grid))
+            total_rows += len(grid)
+        if not sheets:
+            raise RuntimeError("没认出表格（图太糊，或者里面本来就不是表格）")
+        target = Path(str(save_to)).expanduser() if save_to else Path.cwd()
+        out = _save_table_xlsx(sheets, target)
+        cols = max(len(g[0]) for _, g in sheets)
+        return len(sheets), out, engine, total_rows, f"{len(sheets)} 张表，最多 {cols} 列"
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
 
@@ -9335,7 +10255,11 @@ def cmd_ocr(args) -> None:
     for i, src in enumerate(imgs, start=1):
         _prog_count(i - 1, len(imgs), note=src.name[:20])
         base = src.with_suffix("")
-        okk, msg = _run_tool([t, str(src), str(base), "-l", lang], timeout=300)
+        argv = [t, str(src), str(base), "-l", lang]
+        _tdd = _tess_data_dir()
+        if _tdd:
+            argv += ["--tessdata-dir", _tdd]   # 包内自带的语言数据，不碰系统的
+        okk, msg = _run_tool(argv, timeout=300)
         txt_file = base.with_suffix(".txt")
         if okk and txt_file.exists() and txt_file.stat().st_size > 0:
             merged.append(f"===== {src.name} =====")
@@ -9467,6 +10391,31 @@ def _sheet_head_and_rows(ws, scan: int = 20):
     return heads, data_it
 
 
+def _xlsx_image_rows(src: Path, sheet_name: str) -> list[int]:
+    """返回插了图片的那些行（行号从 1 起）。没有图片就返回空，不加载整本工作簿。"""
+    try:
+        import zipfile
+        with zipfile.ZipFile(src) as z:
+            if not any(x.startswith("xl/media/") for x in z.namelist()):
+                return []
+    except Exception:
+        return []
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(src)
+        ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb[wb.sheetnames[0]]
+        rows: set[int] = set()
+        for im in (getattr(ws, "_images", None) or []):
+            fr = getattr(getattr(im, "anchor", None), "_from", None)
+            r = getattr(fr, "row", None)
+            if r is not None:
+                rows.add(int(r) + 1)
+        wb.close()
+        return sorted(x for x in rows if x > 0)
+    except Exception:
+        return []
+
+
 def cmd_xlsx_split(args) -> None:
     """Excel 拆分：按列值 / 每 N 行 / 每张工作表，拆成多个 xlsx。
 
@@ -9528,9 +10477,211 @@ def cmd_xlsx_split(args) -> None:
     if max_row <= header:
         die("这张表只有表头，没有数据行")
 
+    # ---------- 智能：判断"哪里是另一份"，不是找空行 ----------
+    # 依据强弱：标题行 → 页眉图片 → 重复表头 → 每段开头同样的文字 → 分组列 → 空行。
+    # 空行只在别的证据全都没有时才用：它只是排版习惯，有的表全篇不留空行，
+    # 也有的表随手空一行歇口气，拿它当分段证据最容易拆错。
+    groups0: list[tuple[str, list[int]]] = []
+    if mode == "auto":
+        cols_n = min(ws0.max_column or 1, 30)
+
+        def _row_texts(r: int) -> list[str]:
+            out = []
+            for c in range(1, cols_n + 1):
+                try:
+                    v = ws0.cell(row=r, column=c).value
+                except Exception:
+                    v = None
+                out.append("" if v is None else str(v).strip())
+            return out
+
+        def _row_blank(r: int) -> bool:
+            try:
+                return all(t == "" for t in _row_texts(r))
+            except Exception:
+                return False
+
+        def _seg_from_starts(starts: list[int], why: str) -> bool:
+            """段起点 → 段。起点少于两个就当没认出来，不硬拆。"""
+            starts = sorted({s for s in starts if header + 1 <= s <= max_row})
+            if not starts:                 # 一个起点也能切出两段，别急着否掉
+                return False
+            b = list(starts)
+            if b[0] > header + 1:
+                b = [header + 1] + b
+            b.append(max_row + 1)
+            segs = [(b[k], b[k + 1] - 1) for k in range(len(b) - 1)]
+            segs = [(a, e) for a, e in segs
+                    if e >= a and not all(_row_blank(r) for r in range(a, e + 1))]
+            if len(segs) < 2:
+                return False
+            info(f"按{why}认出 {len(segs)} 段")
+            for k, (a, e) in enumerate(segs, 1):
+                groups0.append((f"第{k}段({a}-{e}行)", list(range(a, e + 1))))
+            return True
+
+        # —— 1. 标题行：一两格有字、字不多，下一行突然变成一张表 ——
+        try:
+            merged_rows: set[int] = set()
+            try:
+                for m in ws0.merged_cells.ranges:
+                    if (m.max_col - m.min_col + 1) >= max(2, cols_n // 2):
+                        merged_rows.update(range(m.min_row, m.max_row + 1))
+            except Exception:
+                pass
+            title_rows: list[int] = []
+            for r in range(header + 1, max_row + 1):
+                texts = [t for t in _row_texts(r) if t]
+                if not (1 <= len(texts) <= 2):
+                    continue
+                t0 = texts[0]
+                if not (2 <= len(t0) <= 40):
+                    continue
+                nxt = [t for t in _row_texts(r + 1) if t] if r < max_row else []
+                if len(nxt) < 3:                      # 下一行不是表头/数据，不算标题
+                    continue
+                big = bold = False
+                try:
+                    f = ws0.cell(row=r, column=1).font
+                    bold = bool(f and f.bold)
+                    big = bool(f and f.sz and float(f.sz) >= 14)
+                except Exception:
+                    pass
+                if bold or big or r in merged_rows:
+                    title_rows.append(r)
+            if not _seg_from_starts(title_rows, "标题行"):
+                groups0.clear()
+        except Exception:
+            groups0.clear()
+
+        # —— 2. 页眉图片：每份文档第一页放的那个 logo ——
+        if not groups0:
+            try:
+                img_rows = _xlsx_image_rows(src, sheet_name)
+                if 2 <= len(img_rows) <= 60:
+                    gaps = [b - a for a, b in zip(img_rows, img_rows[1:])]
+                    if gaps and min(gaps) >= 2:       # 每行都有图的是图标列，不是分段
+                        if not _seg_from_starts(img_rows, "图片位置"):
+                            groups0.clear()
+            except Exception:
+                groups0.clear()
+
+        # —— 3. 重复表头：一张表里叠了好几份，隔一段又出现一次同样的表头 ——
+        if not groups0 and header:
+            try:
+                hdr = [tuple(_row_texts(r)) for r in range(1, header + 1)]
+                reps: list[int] = []
+                for r in range(header + 1, max_row - header + 2):
+                    if [tuple(_row_texts(x)) for x in range(r, r + header)] == hdr:
+                        reps.append(r)
+                if not _seg_from_starts(reps, "重复出现的表头"):
+                    groups0.clear()
+            except Exception:
+                groups0.clear()
+
+        # —— 4. 每段开头是同样格式的文字，比如都以「合同编号：」起头 ——
+        if not groups0:
+            try:
+                good_rows: list[int] = []
+                for c in range(1, cols_n + 1):
+                    seen: dict[str, list[int]] = {}
+                    for r in range(header + 1, max_row + 1):
+                        v = ws0.cell(row=r, column=c).value
+                        if v is None:
+                            continue
+                        t = str(v).strip()
+                        m = re.match(r"^([^:：]{2,10})[:：]", t)
+                        if m:
+                            seen.setdefault(m.group(1), []).append(r)
+                    for _k, rows in seen.items():
+                        if len(rows) >= 2:
+                            good_rows = rows
+                            break
+                    if good_rows:
+                        break
+                if not _seg_from_starts(good_rows, "每段开头同样的文字"):
+                    groups0.clear()
+            except Exception:
+                groups0.clear()
+
+        # —— 5. 分组列：部门、类别、月份这类，一种值一份 ——
+        if not groups0:
+            kw = re.compile(r"(部门|单位|科室|班组|类别|类型|分类|分组|组别|项目|区域|地区|"
+                            r"月份|年月|日期|状态|级别|归属|公司|客户|供应商|负责人)")
+            best: tuple[float, int, str, dict] | None = None
+            for c in range(1, cols_n + 1):
+                name = ws0.cell(row=header, column=c).value if header else None
+                name = str(name).strip() if name not in (None, "") else f"第{c}列"
+                cnt: dict[str, int] = {}
+                for r in range(header + 1, max_row + 1):
+                    v = ws0.cell(row=r, column=c).value
+                    if v is None or str(v).strip() == "":
+                        continue
+                    k = str(v).strip()
+                    cnt[k] = cnt.get(k, 0) + 1
+                u = len(cnt)
+                if u < 2 or u > 60 or u >= max_row - header:
+                    continue
+                # 每个值只有一行就等于"每行拆一份"，那不叫按类别分组，别硬拆
+                if sum(cnt.values()) / u < 1.3:
+                    continue
+                score = 0.0
+                if kw.search(name):
+                    score += 50
+                if 3 <= u <= 20:
+                    score += 30
+                elif u < 3:
+                    score += 5
+                if sum(cnt.values()) / u >= 2:
+                    score += 15
+                score -= abs(u - 8) * 0.5
+                if best is None or score > best[0]:
+                    best = (score, c, name, cnt)
+            if best:
+                _sc, c, name, cnt = best
+                info(f"没有更硬的证据，按「{name}」这一列的值分组，共 {len(cnt)} 组")
+                for key in cnt:
+                    rows = [r for r in range(header + 1, max_row + 1)
+                            if ws0.cell(row=r, column=c).value is not None
+                            and str(ws0.cell(row=r, column=c).value).strip() == key]
+                    groups0.append((_safe_name(key, "组"), rows))
+
+        # —— 6. 空行：最后才用 ——
+        if not groups0:
+            blanks = [r for r in range(header + 1, max_row + 1) if _row_blank(r)]
+            edge: list[int] = []
+            for r in blanks:
+                if not edge or r - edge[-1] > 1:
+                    edge.append(r)
+            if edge:
+                segs: list[tuple[int, int]] = []
+                st = header + 1
+                for r in edge:
+                    if r - st >= 1:
+                        segs.append((st, r - 1))
+                    st = r + 1
+                if max_row - st >= 1:
+                    segs.append((st, max_row))
+                segs = [(a, b) for a, b in segs
+                        if not all(_row_blank(r) for r in range(a, b + 1))]
+                if len(segs) >= 2:
+                    info(f"没有别的线索，只能按空行分段：{len(segs)} 段（空行不一定代表分页，"
+                         f"拆完请核对）")
+                    for k, (a, b) in enumerate(segs, 1):
+                        groups0.append((f"第{k}段({a}-{b}行)", list(range(a, b + 1))))
+
+        if not groups0:
+            die("没找到能自动拆分的依据：\n"
+                "   · 没有标题行、没有重复表头、也没有一列的值适合分组；\n"
+                "   · 改成「按某一列的值」自己指定列，或「按每 N 行」。")
+        mode = "_filled"
+
+
     # ---------- 分组：拿到 每一组 → 行号列表 ----------
     groups: list[tuple[str, list[int]]] = []
-    if mode == "rows":
+    if mode == "_filled":
+        groups = groups0
+    elif mode == "rows":
         every = max(1, int(getattr(args, "every", 20) or 20))
         data = list(range(header + 1, max_row + 1))
         for i in range(0, len(data), every):
@@ -9778,6 +10929,93 @@ def cmd_pdf_merge(args) -> None:
     open_out(out)
 
 
+# PDF 拆分的"智能"两档：先看目录书签（作者标的，最准），没有再看页面开头标题
+_PDF_HEAD_PAT = re.compile(
+    r"^(?:第\s*[一二三四五六七八九十百零两0-9]+\s*[章节篇部卷条]"
+    r"|[一二三四五六七八九十]+\s*[、.．]"
+    r"|[0-9]{1,2}\s*[、.．]\s*\S"
+    r"|附\s*[件表录]\s*[0-9一二三四五六七八九十]*"
+    r"|附录\s*[A-Z0-9一二三四五六七八九十]*"
+    r"|(?:Chapter|Part|Section)\s+\d+"
+    r"|[\u4e00-\u9fa5]{1,8}[篇卷部册]\s*[《【\[]"
+    r")"
+)
+
+
+def _pdf_outline_marks(reader) -> list[tuple[int, str]]:
+    """从 PDF 的目录书签里取拆分点：[(页码, 标题)]。书签是作者自己标的，不会错。"""
+    try:
+        items = reader.outline
+    except Exception:
+        return []
+    marks: list[tuple[int, str]] = []
+
+    def walk(node):
+        for it in node:
+            if isinstance(it, list):
+                walk(it)
+                continue
+            try:
+                pg = reader.get_destination_page_number(it) + 1
+            except Exception:
+                continue
+            if pg <= 0:
+                continue
+            t = str(getattr(it, "title", "") or "").strip()
+            marks.append((pg, t or f"第{pg}页"))
+
+    walk(items)
+    seen: set[int] = set()
+    out: list[tuple[int, str]] = []
+    for pg, t in marks:
+        if pg in seen:
+            continue
+        seen.add(pg)
+        out.append((pg, t))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _pdf_heading_marks(reader, limit: int = 400) -> list[tuple[int, str]]:
+    """没有书签时，只看每页最开头几行里的章节标题，正文里出现的"第X章"不算。"""
+    marks: list[tuple[int, str]] = []
+    n = len(reader.pages)
+    for i in range(min(n, limit)):
+        try:
+            txt = reader.pages[i].extract_text() or ""
+        except Exception:
+            continue
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()][:4]
+        for ln in lines:
+            if len(ln) > 40:
+                break
+            if _PDF_HEAD_PAT.match(ln):
+                marks.append((i + 1, ln))
+                break
+    out: list[tuple[int, str]] = []
+    for pg, t in marks:
+        # 同一页只会有一个标记（上面找到就 break），所以这里只防重复页，
+        # 不能按"相差不到 2 页就丢"——那样每页一个章节的文档会被砍掉一半。
+        if out and pg <= out[-1][0]:
+            continue
+        out.append((pg, t))
+    return out
+
+
+def _pdf_spans_from_marks(marks: list[tuple[int, str]], n: int) -> list[tuple[int, int, str]]:
+    """把 (页码, 标题) 变成 (起始页, 结束页, 标题)，页号从 1 开始、含端点。"""
+    spans: list[tuple[int, int, str]] = []
+    for k, (pg, t) in enumerate(marks):
+        start = max(1, pg)
+        end = marks[k + 1][0] - 1 if k + 1 < len(marks) else n
+        if start > end:
+            continue
+        spans.append((start, end, t))
+    if spans and spans[0][0] > 1:            # 第一个书签不在第 1 页，前面那截单独一份
+        spans.insert(0, (1, spans[0][0] - 1, "开头"))
+    return spans
+
+
 def cmd_pdf_split(args) -> None:
     """拆 PDF：按页、每 N 页一份、或只抽指定页。"""
     try:
@@ -9836,6 +11074,45 @@ def cmd_pdf_split(args) -> None:
         open_out(dest)
         return
 
+    # 智能两档：目录书签 → 页面标题。都不沾再退回按页数均分
+    mode = (getattr(args, "mode", None) or "auto").lower()
+    if mode in ("auto", "bookmark", "heading"):
+        marks: list[tuple[int, str]] = []
+        where = ""
+        if mode in ("auto", "bookmark"):
+            marks = _pdf_outline_marks(reader)
+            where = "目录书签"
+        if not marks and mode in ("auto", "heading"):
+            marks = _pdf_heading_marks(reader)
+            where = "页面开头标题"
+        if not marks:
+            if mode == "bookmark":
+                die("这个 PDF 没有目录书签。\n"
+                    "   · 改成「智能」让它按页面标题猜，或选「每 N 页一份」按页数拆")
+            if mode == "heading":
+                die("没在页面开头认出章节标题。\n"
+                    "   · 可能这份 PDF 是扫描件（图片），文字提取不出来；\n"
+                    "   · 改用「按每 N 页一份」按页数拆更稳")
+            info("这份 PDF 没有书签，页面开头也没认出标题，改成按每页拆。")
+        if marks:
+            spans = _pdf_spans_from_marks(marks, n)
+            if not spans:
+                die("识别到的拆分点都在同一页，没法拆")
+            info(f"识别到 {len(marks)} 个拆分点（来自{where}）：")
+            for pg, t in marks[:20]:
+                print(f"     第 {pg} 页  {t}")
+            if len(marks) > 20:
+                print(f"     …还有 {len(marks) - 20} 个")
+            made: list[Path] = []
+            width = max(2, len(str(len(spans))))
+            for i, (a, b, t) in enumerate(spans, start=1):
+                _prog_count(i - 1, len(spans), note=f"{a}-{b} 页")
+                tag = f"{i:0{width}d}_{_safe_name(t, 'part')[:24]}"
+                made.append(_write(list(range(a - 1, b)), tag))
+            ok(f"按{where}拆成 {len(made)} 份（共 {n} 页）→ {out_dir}")
+            open_out(made[0].parent)
+            return
+
     every = getattr(args, "every", None) or 1
     every = max(1, int(every))
     made: list[Path] = []
@@ -9856,8 +11133,11 @@ def _seven_out(args: list, password: str = "", timeout: int = 300) -> str:
         cmd.insert(1, f"-p{password}")
     cmd.insert(1, "-y")
     _log_ext(cmd)
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       timeout=timeout)
+    kw = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
+          "stdin": subprocess.DEVNULL, "timeout": timeout}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000
+    p = subprocess.run(cmd, **kw)
     raw = p.stdout or b""
     for enc in ("utf-8", "mbcs" if os.name == "nt" else "utf-8", "gbk"):
         try:
@@ -10929,7 +12209,7 @@ def vault_recovery_note(container, rec: str) -> Path | None:
     """把恢复码按时间抄一份到 程序目录/1/恢复码备份.md。
 
     密码忘了、恢复码也没抄，柜子就真打不开了。所以建柜时顺手记一行：
-    时间 + 名字 + 名字的拼音 + 恢复码 + 柜子在哪。手里有这个文件就还能救。
+    时间 + 名字 + 恢复码 + 柜子在哪。手里有这个文件就还能救。
     """
     rec = (rec or "").strip()
     if not rec:
@@ -10941,11 +12221,6 @@ def vault_recovery_note(container, rec: str) -> Path | None:
         fresh = not f.exists()
         box = Path(container)
         name = box.stem
-        try:
-            from pypinyin import lazy_pinyin
-            py = "".join(lazy_pinyin(name))
-        except Exception:
-            py = ""
         when = time.strftime("%Y-%m-%d %H:%M")
         if f.exists():
             try:
@@ -10959,9 +12234,9 @@ def vault_recovery_note(container, rec: str) -> Path | None:
             out += ["# 恢复码备份", "",
                     "> 建柜时自动记的。密码和恢复码都忘了，翻这里还能救回来。",
                     "> 这份文件等于备用钥匙，别连柜子一起发出去。", "",
-                    "| 时间 | 名称 | 拼音 | 恢复码 | 柜子位置 |",
-                    "| --- | --- | --- | --- | --- |"]
-        out.append(f"| {when} | {name} | {py} | {rec} | {box} |")
+                    "| 时间 | 名称 | 恢复码 | 柜子位置 |",
+                    "| --- | --- | --- | --- |"]
+        out.append(f"| {when} | {name} | {rec} | {box} |")
         with open(f, "a", encoding="utf-8") as fh:
             fh.write("\n".join(out) + "\n")
         return f
@@ -11091,7 +12366,7 @@ def _vault_save(f, hdr: dict, master: bytes) -> None:
 
 
 def _vault_create(container: Path, password: str,
-                  recovery: str | None = None) -> str:
+                  recovery: str | None = None, _want_master: bool = False):
     """建柜子。返回恢复码（调用方负责让用户抄下来）。
 
     恢复码不再从密码派生——它就是另一把独立的钥匙：柜子头里存一份
@@ -11114,6 +12389,8 @@ def _vault_create(container: Path, password: str,
     with open(container, "wb") as f:
         f.write(_VAULT_MAGIC + struct.pack("<Q", 16) + b"\0" * 8)
         _vault_save(f, hdr, master)
+    if _want_master:
+        return rec, master, hdr
     return rec
 
 
@@ -11201,8 +12478,12 @@ def _crypt_big(fkey: bytes, src: Path, fh, mac,
     return true_size, written
 
 
-def _vault_add(container: Path, password: str, items: list[Path]) -> tuple[int, int]:
-    hdr, master = _vault_load(container, password)
+def _vault_add(container: Path, password: str, items: list[Path],
+               master: bytes | None = None, hdr: dict | None = None) -> tuple[int, int]:
+    # 调用方已经开过柜就别再派生一次：scrypt 是故意做贵的（64MB / 几十万轮），
+    # 一次 1~3 秒，重复跑就是白等。
+    if master is None or hdr is None:
+        hdr, master = _vault_load(container, password)
     added = 0
     total = 0
     jobs = [(src, arc) for item in items for src, arc in _vault_pairs(item)]
@@ -11408,6 +12689,9 @@ def _vault_extract(container: Path, master: bytes, entries: list[dict],
     if missing:
         raise RuntimeError(f"有 {len(missing)} 个文件没落盘（目录只读或被安全软件拦截）：{missing[0]}")
     info(f"落地复核通过：{len(entries)} 个文件均已写盘，合计 {_vault_human(total)}")
+    # 最后给一句总括：完成弹窗只显示一句，"逐条已写出"容易被当成结果本身，
+    # 看着就像"整个柜子只解出一个 dll"。
+    ok(f"解锁完成：共 {len(entries)} 个文件（{_vault_human(total)}）→ {out_dir}")
     if note is not None:
         note["rels"] = rels
         note["over"] = over
@@ -11523,17 +12807,26 @@ def _vault_lock(container: Path | None = None) -> int:
     return removed
 
 
-def _vault_compact(container: Path, password: str) -> tuple[int, int]:
-    hdr, master = _vault_load(container, password)
+def _vault_compact(container: Path, password: str,
+                   master: bytes | None = None, hdr: dict | None = None) -> tuple[int, int]:
+    if master is None or hdr is None:
+        hdr, master = _vault_load(container, password)
     tmp = container.with_name(container.name + ".compact")
     old_total = container.stat().st_size
-    new_hdr = {"v": 1, "salt": hdr["salt"], "iters": hdr["iters"], "files": []}
+    # 整份 header 照抄，只把文件表换成重排后的。
+    # 以前这里是手写 {"v":1,"salt","iters","files"}，把 kdf / n / r / p 和
+    # rec_salt / rec_sealed 全丢了 —— 于是 scrypt 柜子压缩一次就变成"pbkdf2 柜子"，
+    # 密码和恢复码双双失效，数据永久锁死。
+    new_hdr = dict(hdr)
+    new_hdr["files"] = []
     with open(tmp, "wb") as out:
         out.write(_VAULT_MAGIC + struct.pack("<Q", 16) + b"\0" * 8)
         with open(container, "rb") as src:
             for e in hdr["files"]:
                 src.seek(e["o"])
-                blob = src.read(e["s"])
+                # 拷的是密文，长度是 e["z"]（补齐后），不是 e["s"]（明文原长）。
+                # 按明文长度读会少拷几个字节，压缩完就成了坏柜子——解到这一条校验必挂。
+                blob = src.read(e["z"])
                 new_e = dict(e)
                 new_e["o"] = out.seek(0, 2)
                 out.write(blob)
@@ -11580,13 +12873,15 @@ def cmd_vault(args) -> None:
         pw = _ask_password(args, "设置")
         if container.exists():
             die("同名文件已存在，换个名字或先删掉它")
-        rec = _vault_create(container, pw,
-                            getattr(args, "recovery_code_in", None))
+        rec, _vm, _vh = _vault_create(container, pw,
+                                      getattr(args, "recovery_code_in", None),
+                                      _want_master=True)
         _vault_state_set(vault=str(container))
         items = [Path(_clean_path(x)).expanduser() for x in (args.paths or [])]
         n, size = 0, 0
         if items:
-            n, size = _vault_add(container, pw, items)
+            # 刚派生过密钥，直接复用：再 load 一次等于把 scrypt 白跑一遍
+            n, size = _vault_add(container, pw, items, master=_vm, hdr=_vh)
         # 空不空直接写在结论那一行：弹窗只留一句话，说明放下面等于没说
         if n:
             ok(f"保险柜建好了：{container}（顺手放进去 {n} 个文件，{_vault_human(size)}）")
@@ -11611,7 +12906,7 @@ def cmd_vault(args) -> None:
         items = [Path(_clean_path(x)).expanduser() for x in (args.paths or [])]
         if not items:
             die("要放什么进去？把文件或文件夹路径写上")
-        n, size = _vault_add(container, pw, items)
+        n, size = _vault_add(container, pw, items, master=master, hdr=hdr)
         ok(f"放进去了 {n} 个文件（{_vault_human(size)}），柜子现在共 {len(hdr['files']) + n} 个")
     elif action == "get":
         if not hdr["files"]:
@@ -11652,7 +12947,7 @@ def cmd_vault(args) -> None:
             _vault_save(f, hdr, master)
         ok(f"从柜里删掉 {len(hit)} 个（柜子体积要 compress 一下才会变小）")
     elif action == "compact":
-        n, saved = _vault_compact(container, pw)
+        n, saved = _vault_compact(container, pw, master=master, hdr=hdr)
         ok(f"压缩完成：{n} 个文件，省了 {_vault_human(max(saved, 0))}")
     else:
         die("不认识的操作")
@@ -13495,12 +14790,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_pm.add_argument("--password", help="有密码的 PDF 统一用这个密码（不给就跳过）")
     p_pm.set_defaults(func=cmd_pdf_merge)
 
-    p_ps = sub.add_parser("pdf-split", help="拆 PDF：按页 / 每 N 页一份 / 只抽指定页")
+    p_ps = sub.add_parser("pdf-split", help="拆 PDF：智能（书签/标题）/ 每 N 页 / 抽指定页")
     p_ps.add_argument("file", help="要拆的 PDF")
     p_ps.add_argument("--pages", help="只抽这些页，例：1-3,7,10-12")
     p_ps.add_argument("--every", type=int, default=1, help="每 N 页一份（默认 1=每页一份）")
     p_ps.add_argument("-o", "--out", help="输出文件夹")
     p_ps.add_argument("--password", help="PDF 有打开密码时用这个")
+    p_ps.add_argument("--mode", default="auto",
+                      choices=["auto", "bookmark", "heading", "pages"],
+                      help="auto=智能（有书签按书签，没有按标题）；bookmark=只按目录书签；"
+                           "heading=只按页面标题；pages=按页数（--every）")
     p_ps.set_defaults(func=cmd_pdf_split)
 
     p_enc = sub.add_parser("enc", help="检测文件编码（UTF-8/GBK/UTF-16…），可转 UTF-8")
@@ -13512,7 +14811,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_enc.add_argument("--convert", action="store_true", help="转成 UTF-8（原文件留 .bak 备份）")
     p_enc.add_argument("--to", default="utf-8-sig",
                        help="目标编码，默认 utf-8-sig（Excel 双击不乱码）")
-    p_enc.add_argument("--newline", default="lf", choices=["lf", "crlf"],
+    p_enc.add_argument("--newline", default="keep", choices=["lf", "crlf", "keep"],
                        help="换行符：lf(默认) 或 crlf（Windows 记事本更友好）")
     p_enc.set_defaults(func=cmd_enc)
 
@@ -13755,10 +15054,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fill.add_argument("--x2w", action="store_true", help="反向：Excel → Word 表格")
     p_fill.set_defaults(func=cmd_fill)
 
-    p_cmp = sub.add_parser("compare", help="对比两个 Word / Excel / PDF，导出差异报告")
+    p_cmp = sub.add_parser("compare", help="对比两个文件，把差异直接涂在原稿上")
     p_cmp.add_argument("a", help="左边的文件（原稿）")
     p_cmp.add_argument("b", help="右边的文件（改后的）")
-    p_cmp.add_argument("--out", help="报告放哪（默认跟左边文件放一起）")
+    p_cmp.add_argument("--out", help="输出放哪（默认跟文件放一起）")
+    p_cmp.add_argument("--style", choices=["mark", "report", "both"], default="mark",
+                       help="mark=同类型标注文件（默认）；report=差异清单；both=两份都出")
     p_cmp.set_defaults(func=cmd_compare)
 
     p_menu = sub.add_parser("menu", help="交互式菜单")
@@ -13813,8 +15114,9 @@ _CMP_KIND = {
     ".docx": "word", ".doc": "word", ".wps": "word",
     ".xlsx": "excel", ".xlsm": "excel", ".xls": "excel", ".csv": "excel", ".et": "excel",
     ".pdf": "pdf",
+    ".txt": "text", ".md": "text", ".log": "text", ".text": "text", ".ini": "text",
 }
-_CMP_LABEL = {"word": "Word", "excel": "Excel", "pdf": "PDF"}
+_CMP_LABEL = {"word": "Word", "excel": "Excel", "pdf": "PDF", "text": "文本"}
 
 
 def _cmp_kind(path: Path) -> str:
@@ -13864,9 +15166,19 @@ def _cmp_word_lines(path: Path, tmpd: Path) -> list[str]:
 
 
 def _col_index(letters: str) -> int:
+    """列字母转 1-based 列号。
+
+    只吃字母，碰到数字/符号就停。入参有两种：纯字母（'A'、'AB'），
+    也有整格坐标（'A1'、'B2'）。以前没做这个过滤，'A1' 里的 '1'
+    被算成 ord('1')-64 = -15，于是 A1 变成 1*26-15 = 11、B1 变成 37，
+    读出来的列全部错位。
+    """
     n = 0
     for ch in letters.upper():
-        n = n * 26 + (ord(ch) - 64)
+        if "A" <= ch <= "Z":
+            n = n * 26 + (ord(ch) - 64)
+        else:
+            break
     return n
 
 
@@ -13916,6 +15228,1249 @@ def _col_letters(n: int) -> str:
     return s or "A"
 
 
+# ---------------------------------------------------------------------------
+# 标注版结果文件：不是"列一张差异清单"，而是把差异直接画回原表/原文档里
+# 红＝改后缺了（原稿有），绿＝改后多了，蓝＝整处不同（显示原稿那个值）
+# ---------------------------------------------------------------------------
+_MK_RED, _MK_GREEN, _MK_BLUE, _MK_GREY = "C0392B", "1E7B34", "1F5FAF", "808080"
+_MK_BG = {"missing": "FDE8E6", "extra": "E8F5EA", "diff": "E8F0FE",
+          "char": "FFF9E6", "space": "F2F2F2"}
+_MK_SPACE = "空格"
+
+
+def _mk_has_rich() -> bool:
+    try:
+        from openpyxl.cell.rich_text import CellRichText  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _mk_blocks(left: str, right: str) -> list[tuple[str, str]]:
+    """按字符比，产出 [(种类, 文本)]。
+
+    种类：keep 相同 / missing 原稿有改后没有（红）/ extra 改后有原稿没有（绿）
+    空格单独拎出来，因为肉眼看不见，要写成"空格"两个字。
+    """
+    sm = difflib.SequenceMatcher(None, left, right, autojunk=False)
+    out: list[tuple[str, str]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            out.append(("keep", right[j1:j2]))
+        elif tag == "insert":
+            out.append(("extra", right[j1:j2]))
+        elif tag == "delete":
+            out.append(("missing", left[i1:i2]))
+        else:
+            out.append(("missing", left[i1:i2]))
+            out.append(("extra", right[j1:j2]))
+    # 合并相邻同类，少几段富文本
+    merged: list[tuple[str, str]] = []
+    for kind, text in out:
+        if not text:
+            continue
+        if merged and merged[-1][0] == kind:
+            merged[-1] = (kind, merged[-1][1] + text)
+        else:
+            merged.append((kind, text))
+    return merged
+
+
+def _mk_runs(left: str, right: str) -> tuple[list[tuple[str, str]], bool]:
+    """把 blocks 再拆一遍空格，空格变成"空格"字样。返回 (runs, 是否真不同)。"""
+    runs: list[tuple[str, str]] = []
+    changed = False
+    for kind, text in _mk_blocks(left, right):
+        if kind == "keep":
+            runs.append(("keep", text))      # 相同的空格照原样，别全换成"空格"两个字
+            continue
+        changed = True
+        buf = ""
+        for ch in text:
+            if ch in (" ", "\u3000", "\t"):
+                if buf:
+                    runs.append((kind, buf))
+                    buf = ""
+                runs.append((kind + "_space", _MK_SPACE if ch != "\t" else "制表符"))
+            else:
+                buf += ch
+        if buf:
+            runs.append((kind, buf))
+    return runs, changed
+
+
+def _mk_rich(runs: list[tuple[str, str]]):
+    """runs → CellRichText（openpyxl 太老就退回纯文本，颜色靠底色兜住）。"""
+    if not _mk_has_rich():
+        return "".join(t for k, t in runs if k in ("keep", "extra", "missing"))
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+    color = {"missing": _MK_RED, "extra": _MK_GREEN, "diff": _MK_BLUE,
+             "missing_space": _MK_GREY, "extra_space": _MK_GREY, "keep": None}
+    parts = []
+    for kind, text in runs:
+        c = color.get(kind)
+        font = InlineFont(color="FF" + c) if c else InlineFont()
+        parts.append(TextBlock(font, text))
+    return CellRichText(parts)
+
+
+def _mk_cell(left, right) -> tuple[object, str]:
+    """一个格子的标注结果：(写进格子的东西, 种类)。种类为空表示一样。"""
+    ls = "" if left is None else str(left)
+    rs = "" if right is None else str(right)
+    if ls == rs:
+        return rs, ""
+    if not ls:
+        return _mk_rich([("extra", rs)]), "extra"
+    if not rs:
+        return _mk_rich([("missing", ls)]), "missing"
+    runs, _ch = _mk_runs(ls, rs)
+    # 两段文字差得太多：不是"改了几个字"，是整处换了，直接把原稿那个值亮出来
+    try:
+        ratio = difflib.SequenceMatcher(None, ls, rs, autojunk=False).ratio()
+    except Exception:
+        ratio = 0.0
+    if ratio < 0.45:
+        return _mk_rich([("diff", ls)]), "diff"
+    # 以改后的文本为底，缺的补红、多的标绿
+    return _mk_rich(runs), "x"
+
+
+# ------------------------- Word 标注：写成 Word 自己的"修订" -------------------------
+_MK_AUTHOR = "ZACRE"
+
+
+# Word 标注直接改 document.xml，不依赖 python-docx / lxml。
+# 以前这里用 python-docx，而 exe 的 pylibs 里根本没带它（也没带它依赖的 lxml），
+# 结果 Windows 上 import 就失败，标注版静默降级成差异清单。
+# docx 本身就是个 zip + XML，用标准库读写就够，还省得三个平台各带一份 C 扩展。
+def _wqn(tag: str) -> str:
+    """'w:p' / 'w:r' -> '{命名空间}p'"""
+    return "{%s}%s" % (W_NS, tag.split(":", 1)[1])
+
+
+def _et(qn: str):
+    import xml.etree.ElementTree as ET
+    return ET.Element(_wqn(qn))
+
+
+def _et_addprev(parent, anchor, new) -> None:
+    """相当于 lxml 的 addprevious：插到 anchor 前面。"""
+    if parent is None or anchor is None:
+        return
+    kids = list(parent)
+    try:
+        idx = kids.index(anchor)
+    except ValueError:
+        parent.append(new)
+        return
+    parent.insert(idx, new)
+
+
+def _docx_load(path: Path):
+    """读 docx：返回 (各部件字节, document.xml 的根元素, 原始 XML 文本)。"""
+    import xml.etree.ElementTree as ET
+    with zipfile.ZipFile(path) as z:
+        parts = {i.filename: z.read(i.filename) for i in z.infolist()}
+    if "word/document.xml" not in parts:
+        raise RuntimeError(f"{path.name} 里没有 word/document.xml，不是正常的 docx")
+    raw = parts["word/document.xml"].decode("utf-8", "replace")
+    for prefix, uri in _NS_DECL_RE.findall(raw):
+        if prefix == "xml":
+            continue
+        try:
+            ET.register_namespace(prefix, uri)
+        except Exception:
+            pass
+    return parts, ET.fromstring(raw), raw
+
+
+def _docx_save(out: Path, parts: dict, root, raw_orig: str) -> None:
+    """把改过的 document.xml 写回 zip，其余部件原样保留。"""
+    import xml.etree.ElementTree as ET
+    body = ET.tostring(root, encoding="unicode")
+    # ET 只会输出"元素真正用到"的命名空间声明。原文档头上声明的 mc / w14 / wp14
+    # 这些通常只出现在 mc:Ignorable 里，不补回去 Word 会认为文档损坏打不开。
+    m = re.match(r"<([A-Za-z0-9_:.\-]+)([^>]*)>", body)
+    if m:
+        head, attrs = m.group(0), m.group(2)
+        have = {p for p, _u in _NS_DECL_RE.findall(attrs)}
+        add = ""
+        for prefix, uri in _NS_DECL_RE.findall(raw_orig):
+            if prefix != "xml" and prefix not in have:
+                add += f' xmlns:{prefix}="{uri}"'
+        if add:
+            tag = m.group(1)
+            body = body.replace(head, f"<{tag}{attrs}{add}>", 1)
+    parts["word/document.xml"] = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + body
+    ).encode("utf-8")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+
+
+def _w_rpr(p_el):
+    """拿段落第一个 run 的字符格式，新写的 run 照着抄，别把字体字号丢掉。"""
+    import copy
+    r = p_el.find(_wqn("w:r"))
+    if r is not None:
+        rpr = r.find(_wqn("w:rPr"))
+        if rpr is not None:
+            return copy.deepcopy(rpr)
+    return None
+
+
+def _w_run(text: str, rpr=None, color: str | None = None,
+           strike: bool = False, deleted: bool = False, underline: bool = False):
+    import copy
+    r = _et("w:r")
+    rp = copy.deepcopy(rpr) if rpr is not None else _et("w:rPr")
+    if color:
+        for old in rp.findall(_wqn("w:color")):
+            rp.remove(old)
+        c = _et("w:color")
+        c.set(_wqn("w:val"), color)
+        rp.append(c)
+        # Word 的「修订按作者着色」会盖掉 run 自己的字色，光设颜色可能看不见。
+        # 加一层淡底纹：不管查看器怎么配修订色，绿底=改后有、红底=原稿有。
+        for old in rp.findall(_wqn("w:shd")):
+            rp.remove(old)
+        shd = _et("w:shd")
+        shd.set(_wqn("w:val"), "clear")
+        shd.set(_wqn("w:color"), "auto")
+        # 底色要够重：淡淡一层在 Word 的红色删除线下面根本看不出来
+        shd.set(_wqn("w:fill"), "C8E6C9" if color == _MK_GREEN else
+                ("FFCDD2" if color == _MK_RED else "FFFFFF"))
+        rp.append(shd)
+    if strike and rp.find(_wqn("w:strike")) is None:
+        rp.append(_et("w:strike"))
+    if underline and rp.find(_wqn("w:u")) is None:
+        _u = _et("w:u")
+        _u.set(_wqn("w:val"), "single")
+        rp.append(_u)
+    if len(rp):
+        r.append(rp)
+    t = _et("w:delText" if deleted else "w:t")
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t.text = text
+    r.append(t)
+    return r
+
+
+class _RevId:
+    def __init__(self):
+        self.n = 1000
+
+    def next(self) -> str:
+        self.n += 1
+        return str(self.n)
+
+
+# Word 的修订标记在「显示标记」下会被它自己的修订配色（通常按作者=红）盖掉，
+# 红绿区分根本看不出来，还多出一堆「XX 删除:」的批注框。既然要的是"一眼看出
+# 哪多哪少"，就不用修订，直接把字染成红/绿——颜色写进 run，任何查看器都认。
+_MK_REVISION = False
+
+
+def _w_rev(tag: str, child, rid: str, date: str):
+    if not _MK_REVISION:
+        # delText 只有在 w:del 里才显示，脱掉修订就得换回普通文本节点
+        for _dt in list(child.iter(_wqn("w:delText"))):
+            _dt.tag = _wqn("w:t")
+        return child
+    el = _et(tag)
+    el.set(_wqn("w:id"), rid)
+    el.set(_wqn("w:author"), _MK_AUTHOR)
+    el.set(_wqn("w:date"), date)
+    el.append(child)
+    return el
+
+
+def _w_clear(p_el) -> None:
+    for tag in ("w:r", "w:ins", "w:del", "w:hyperlink"):
+        for e in list(p_el.findall(_wqn(tag))):
+            p_el.remove(e)
+
+
+def _w_para_mark(p_el, kind: str, rid: str, date: str) -> None:
+    """段落标记本身也标修订，不然"整段删/增"在 Word 里显示不全。"""
+    if not _MK_REVISION:
+        return
+    ppr = p_el.find(_wqn("w:pPr"))
+    if ppr is None:
+        ppr = _et("w:pPr")
+        p_el.insert(0, ppr)
+    rpr = ppr.find(_wqn("w:rPr"))
+    if rpr is None:
+        rpr = _et("w:rPr")
+        ppr.append(rpr)
+    if rpr.find(_wqn("w:" + kind)) is not None:
+        return
+    el = _et("w:" + kind)
+    el.set(_wqn("w:id"), rid)
+    el.set(_wqn("w:author"), _MK_AUTHOR)
+    el.set(_wqn("w:date"), date)
+    rpr.insert(0, el)
+
+
+def _w_mark_para(p_el, left: str, right: str, ids: _RevId, date: str) -> None:
+    """一个段落：相同的留着，原稿有改后没有的标删除，改后新增的标插入。"""
+    base = _w_rpr(p_el)
+    _w_clear(p_el)
+    sm = difflib.SequenceMatcher(None, left, right, autojunk=False)
+    # 两段话基本没共同处：说明是整段换掉了，逐字标反而看不清
+    if left and right and sm.ratio() < 0.5:
+        p_el.append(_w_rev("w:del",
+                           _w_run(left, base, color=_MK_RED, strike=True, deleted=True),
+                           ids.next(), date))
+        p_el.append(_w_rev("w:ins", _w_run(right, base, color=_MK_GREEN, underline=True), ids.next(), date))
+        return
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            seg = right[j1:j2]
+            if seg:
+                p_el.append(_w_run(seg, base))
+        elif tag == "insert":
+            seg = right[j1:j2]
+            if seg:
+                p_el.append(_w_rev("w:ins",
+                                   _w_run(seg, base, color=_MK_GREEN, underline=True), ids.next(), date))
+        elif tag == "delete":
+            seg = left[i1:i2]
+            if seg:
+                p_el.append(_w_rev("w:del",
+                                   _w_run(seg, base, color=_MK_RED, strike=True, deleted=True),
+                                   ids.next(), date))
+        else:
+            seg_l, seg_r = left[i1:i2], right[j1:j2]
+            if seg_l:
+                p_el.append(_w_rev("w:del",
+                                   _w_run(seg_l, base, color=_MK_RED, strike=True, deleted=True),
+                                   ids.next(), date))
+            if seg_r:
+                p_el.append(_w_rev("w:ins",
+                                   _w_run(seg_r, base, color=_MK_GREEN), ids.next(), date))
+
+
+def _w_all_paras(body) -> list:
+    """正文段落 + 表格里的段落，按文档顺序。"""
+    return list(body.iter(_wqn("w:p")))
+
+
+def _w_para_text(p_el) -> str:
+    return "".join(t.text or "" for t in p_el.iter(_wqn("w:t")))
+
+
+def _mark_word(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
+    """Word 标注版：以改后那份为底，用 Word 自己的修订标记写差异。
+
+    修订的好处是审阅者能在 Word 里直接"接受/拒绝"，比一张图或一堆红字更正规。
+    全程标准库：docx 就是 zip + document.xml，不用 python-docx。
+    """
+    from datetime import datetime, timezone
+    date = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ids = _RevId()
+
+    src_b = _cmp_prepare(b, "word", tmpd)
+    parts, root, raw = _docx_load(src_b)
+    body = root.find(_wqn("w:body"))
+    if body is None:
+        raise RuntimeError(f"{src_b.name} 结构异常：找不到 w:body")
+
+    # 左边按同一把尺子抽（老 .doc 先转），不然表格段落数和右边对不上
+    _pa, root_a, _raw_a = _docx_load(_cmp_prepare(a, "word", tmpd))
+    body_a = root_a.find(_wqn("w:body"))
+    la = [_w_para_text(x) for x in _w_all_paras(body_a if body_a is not None else root_a)]
+    rp = _w_all_paras(body)
+    lb = [_w_para_text(p) for p in rp]
+
+    sm = difflib.SequenceMatcher(None, la, lb, autojunk=False)
+    stat = {"chg": 0, "add": 0, "del": 0, "moved": 0, "cells": 0, "sheets": 1}
+
+    # 同一段文字两边都有、只是排到了别的位置，不该算"删掉+新增"。
+    # 按"每种文本左右各出现几次"发配额，删除和插入各抵一次；
+    # 只有多出来的那几份才真的标红/标绿。
+    def _nz(t: str) -> str:
+        return "".join(t.split())
+
+    def _is_moved(t: str, side: str = "both") -> bool:
+        """这段文字在对面也有、只是位置不同 → 不算增删。
+
+        删除侧和插入侧各用一份配额：两边都要能各自抵掉一次，
+        共用一个计数会被先跑到的一侧吃光，另一侧就抵不上了。
+        """
+        k = _nz(t)
+        if not k:
+            return False
+        hit = False
+        if side in ("both", "del") and quota_del.get(k, 0) > 0:
+            quota_del[k] -= 1
+            hit = True
+        if side in ("both", "ins") and quota_ins.get(k, 0) > 0:
+            quota_ins[k] -= 1
+            hit = True
+        if hit:
+            stat["moved"] += 1
+        return hit
+
+    _ca: dict = {}
+    _cb: dict = {}
+    for _x in la:
+        _k = _nz(_x)
+        if _k:
+            _ca[_k] = _ca.get(_k, 0) + 1
+    for _x in lb:
+        _k = _nz(_x)
+        if _k:
+            _cb[_k] = _cb.get(_k, 0) + 1
+    quota = {k: min(_ca[k], _cb[k]) for k in _ca if k in _cb}
+    quota_del = dict(quota)
+    quota_ins = dict(quota)
+
+    # 从后往前改，插入段落不影响前面
+    for tag, i1, i2, j1, j2 in reversed(sm.get_opcodes()):
+        if tag == "equal":
+            continue
+        if tag == "insert":                 # 改后新加的段落
+            for k in range(j1, j2):
+                if _is_moved(lb[k], "ins"):  # 只是挪了位置，不算新增
+                    continue
+                p_el = rp[k]
+                rpr = _w_rpr(p_el)
+                for r in list(p_el.findall(_wqn("w:r"))):
+                    p_el.remove(r)
+                text = lb[k]
+                if text:
+                    p_el.append(_w_rev("w:ins", _w_run(text, rpr, color=_MK_GREEN, underline=True),
+                                       ids.next(), date))
+                _w_para_mark(p_el, "ins", ids.next(), date)
+                stat["add"] += 1
+            continue
+        if tag == "delete":                 # 原稿有、改后删掉的段落：补回来并标删除
+            anchor = rp[j1] if j1 < len(rp) else None
+            for k in range(i1, i2):
+                text = la[k]
+                if _is_moved(text, "del"):   # 只是挪了位置，不算删除
+                    continue
+                newp = _et("w:p")
+                if text:
+                    newp.append(_w_rev("w:del",
+                                       _w_run(text, None, color=_MK_RED, strike=True,
+                                              deleted=True), ids.next(), date))
+                _w_para_mark(newp, "del", ids.next(), date)
+                if anchor is not None:
+                    _et_addprev(body, anchor, newp)
+                else:
+                    body.append(newp)
+                stat["del"] += 1
+            continue
+        # replace：成对段落逐字标
+        rp_j = list(range(j1, j2))
+        la_i = list(range(i1, i2))
+        # 先把"只是挪了地方"的段挑出来（走全局配额，和 insert/delete 共用），
+        # 剩下来的才按位置配对逐字标——不然左第 3 段会硬配右第 3 段，
+        # 两边一换位就整段刷红。
+        la_i = [ii for ii in la_i if not _is_moved(la[ii], "del")]
+        rp_j = [jj for jj in rp_j if not _is_moved(lb[jj], "ins")]
+        if not rp_j and not la_i:
+            continue
+        pair = min(len(rp_j), len(la_i))
+        for k in range(pair):
+            _w_mark_para(rp[rp_j[k]], la[la_i[k]], lb[rp_j[k]], ids, date)
+            stat["chg"] += 1
+        for k in range(pair, len(la_i)):     # 原稿多出来的段落
+            anchor = rp[j1] if j1 < len(rp) else None
+            text = la[la_i[k]]
+            newp = _et("w:p")
+            if text:
+                newp.append(_w_rev("w:del",
+                                   _w_run(text, None, color=_MK_RED, strike=True,
+                                          deleted=True), ids.next(), date))
+            _w_para_mark(newp, "del", ids.next(), date)
+            if anchor is not None:
+                _et_addprev(body, anchor, newp)
+            else:
+                body.append(newp)
+            stat["del"] += 1
+        for k in range(pair, len(rp_j)):     # 改后多出来的段落
+            p_el = rp[rp_j[k]]
+            rpr = _w_rpr(p_el)
+            for r in list(p_el.findall(_wqn("w:r"))):
+                p_el.remove(r)
+            text = lb[rp_j[k]]
+            if text:
+                p_el.append(_w_rev("w:ins", _w_run(text, rpr, color=_MK_GREEN, underline=True),
+                                   ids.next(), date))
+            _w_para_mark(p_el, "ins", ids.next(), date)
+            stat["add"] += 1
+
+    _docx_save(out, parts, root, raw)
+    return stat
+
+
+# ---------------------- PDF 标注：在原页面上画彩色框 ----------------------
+def _pdf_spans(path: Path) -> list[tuple[int, float, float, float, float, str]]:
+    """每一小段文字连它落在页面上的位置一起取出来：(页, x, y, 宽, 高, 文字)。
+
+    PDF 的坐标原点在左下，单位是点（1/72 英寸）。屏幕上想框住"那一行"，
+    就得靠这个位置信息，光有文字是不够的。
+    """
+    from pypdf import PdfReader
+    reader = PdfReader(str(path))
+    out: list[tuple[int, float, float, float, float, str]] = []
+    for pi, page in enumerate(reader.pages):
+        found: list[tuple[float, float, float, float, str]] = []
+
+        def visit(text, cm, tm, _fd, fs):
+            if not text or not text.strip():
+                return
+            try:
+                x = float(cm[0]) * float(tm[4]) + float(cm[2]) * float(tm[5]) + float(cm[4])
+                y = float(cm[1]) * float(tm[4]) + float(cm[3]) * float(tm[5]) + float(cm[5])
+            except Exception:
+                x, y = float(tm[4]), float(tm[5])
+            size = float(fs or 10) or 10.0
+            # 中文一个字差不多一个字号宽，英文数字只有一半，混着算才不会框短
+            wide = sum(size if ord(c) > 0x2E80 else size * 0.52 for c in text)
+            wide = max(size * 0.5, wide)
+            found.append((x, y, wide, size * 1.35, text))
+
+        try:
+            page.extract_text(visitor_text=visit)
+        except Exception:
+            pass
+        for f in found:
+            out.append((pi, *f))
+    return out
+
+
+def _pdf_lines_with_boxes(path: Path):
+    """把碎文字按"同一水平线"聚成行，并算出这一行的外框。"""
+    spans = _pdf_spans(path)
+    rows: dict[tuple[int, int], list] = {}
+    for pi, x, y, w, h, t in spans:
+        key = (pi, round(y / 3.0))
+        rows.setdefault(key, []).append((x, y, w, h, t))
+    lines = []
+    for (pi, _k), items in rows.items():
+        items.sort(key=lambda z: z[0])
+        text = "".join(z[4] for z in items)
+        if not text.strip():
+            continue
+        x0 = min(z[0] for z in items)
+        y0 = min(z[1] for z in items)
+        x1 = max(z[0] + z[2] for z in items)
+        y1 = max(z[1] + z[3] for z in items)
+        lines.append({"page": pi, "x0": x0, "y0": y0, "x1": x1, "y1": y1, "text": text})
+    lines.sort(key=lambda z: (z["page"], -z["y1"], z["x0"]))
+    return lines
+
+
+def _pdf_drop_furniture(lines: list[dict]) -> list[dict]:
+    """去掉页眉页脚和页码。
+
+    它们每页都出现，两份文件之间往往只差个页码或"修订版"几个字，
+    留着的话 10 页文档能报出 10 条假差异，把真改动埋掉。
+    """
+    from collections import Counter
+    bypage: dict[int, list[dict]] = {}
+    for z in lines:
+        bypage.setdefault(z["page"], []).append(z)
+    for lst in bypage.values():
+        lst.sort(key=lambda z: -z["y1"])          # 从上往下
+    n = len(bypage)
+    if n < 3:
+        return lines
+
+    def norm(t: str) -> str:
+        return re.sub(r"\d+", "#", t.strip())
+
+    head, tail = Counter(), Counter()
+    for lst in bypage.values():
+        if lst:
+            head[norm(lst[0]["text"])] += 1
+            tail[norm(lst[-1]["text"])] += 1
+    drop: set[int] = set()
+    th = max(2, int(n * 0.6))
+    for lst in bypage.values():
+        if len(lst) < 3:
+            continue
+        if head[norm(lst[0]["text"])] >= th:
+            drop.add(id(lst[0]))
+        if tail[norm(lst[-1]["text"])] >= th:
+            drop.add(id(lst[-1]))
+    return [z for z in lines if id(z) not in drop]
+
+
+def _img_hw(data: bytes) -> tuple[int, int]:
+    """图片宽高，只读文件头，不把整张图解出来。
+
+    包里没装图像库，也不能假设用户机器上有，所以 PNG/JPEG 自己解析。
+    认不出来的（TIFF 之类）返回 0，交给 Tesseract 报尺寸。
+    """
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 24:
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    if data[:2] == b"\xff\xd8":                      # JPEG：一路跳过段，找 SOFn
+        i, n = 2, len(data)
+        while i < n - 9:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            m = data[i + 1]
+            if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                     0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                return (int.from_bytes(data[i + 7:i + 9], "big"),
+                        int.from_bytes(data[i + 5:i + 7], "big"))
+            if m in (0xD8, 0xD9) or 0xD0 <= m <= 0xD7:
+                i += 2
+                continue
+            seg = int.from_bytes(data[i + 2:i + 4], "big")
+            if seg <= 0:
+                break
+            i += 2 + seg
+    return 0, 0
+
+
+def _tsv_lines(tsv: Path) -> tuple[int, int, list[tuple[int, int, int, int, str]]]:
+    """把 Tesseract 的 tsv 收成"一行一条"：(左, 上, 右, 下, 文字)，单位是图片像素。
+
+    它自己已经把词分好行（block/par/line 三级编号），不用我再按 y 坐标猜，
+    猜的时候粘连的两行会被合成一行。
+    """
+    import csv
+    iw = ih = 0
+    byline: dict[tuple[str, str, str], list] = {}
+    try:
+        with open(tsv, newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh, delimiter="\t"):
+                lv = r.get("level")
+                if lv == "1":
+                    iw = int(r.get("width") or 0)
+                    ih = int(r.get("height") or 0)
+                elif lv == "5" and (r.get("text") or "").strip():
+                    byline.setdefault((r["block_num"], r["par_num"], r["line_num"]),
+                                      []).append(r)
+    except (OSError, ValueError):
+        return 0, 0, []
+    out: list[tuple[int, int, int, int, str]] = []
+    for ws in byline.values():
+        try:
+            top = min(int(w["top"]) for w in ws)
+            bot = max(int(w["top"]) + int(w["height"]) for w in ws)
+            lft = min(int(w["left"]) for w in ws)
+            rgt = max(int(w["left"]) + int(w["width"]) for w in ws)
+        except (TypeError, ValueError):
+            continue
+        # 中文之间不能有空格，英文单词之间必须有：只有两侧都是洋文才补空格
+        txt = ""
+        for w in ws:
+            s = w.get("text") or ""
+            if (txt and txt[-1].isascii() and txt[-1].isalnum()
+                    and s[:1].isascii() and s[:1].isalnum()):
+                txt += " "
+            txt += s
+        if txt.strip():
+            out.append((lft, top, rgt, bot, txt))
+    out.sort(key=lambda z: (z[1], z[0]))
+    return iw, ih, out
+
+
+def _pdf_page_images(path: Path, sub: Path, tag: str) -> list[dict]:
+    """把每页最大的那张内嵌图导出成文件。
+
+    扫描件就是一页一张整页图，页面上另贴的图标不是正文，认它只会多出几行假字。
+    """
+    from pypdf import PdfReader
+    reader = PdfReader(str(path))
+    out: list[dict] = []
+    for pi, page in enumerate(reader.pages):
+        try:
+            pw = float(page.mediabox.width)
+            ph = float(page.mediabox.height)
+        except Exception:
+            continue
+        try:
+            imgs = list(page.images)
+        except Exception:
+            imgs = []
+        if not imgs:
+            continue
+        best = max(imgs, key=lambda im: len(getattr(im, "data", b"") or b""))
+        blob = getattr(best, "data", b"") or b""
+        if not blob:
+            continue
+        ext = os.path.splitext(getattr(best, "name", "") or "")[1].lower()
+        if ext not in (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"):
+            ext = ".png"
+        stem = f"ocr_{re.sub(r'[^0-9A-Za-z]', '', tag) or 'pdf'}_{pi + 1:03d}"
+        f = sub / (stem + ext)
+        try:
+            f.write_bytes(blob)
+        except OSError:
+            continue
+        out.append({"page": pi, "file": f, "pw": pw, "ph": ph})
+    return out
+
+
+def _read_win_box(boxf: Path) -> dict:
+    """读 Windows 那边另存的坐标文件：文件名 -> {scale, w, h, words}。"""
+    res: dict = {}
+    cur = None
+    name = None
+    try:
+        txt = boxf.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    for ln in txt.splitlines():
+        if ln.startswith("=====") and ln.rstrip().endswith("====="):
+            name = ln.strip("= ").strip()
+            cur = None
+            continue
+        if not ln.strip():
+            continue
+        if ln.startswith("S|"):
+            f = ln.split("|")
+            try:
+                res[name] = {"scale": float(f[1]) or 1.0, "w": int(f[2]), "h": int(f[3]),
+                             "words": []}
+                cur = res[name]
+            except (IndexError, ValueError):
+                cur = None
+            continue
+        if cur is None:
+            continue
+        p = ln.split("|")
+        if len(p) < 5:
+            continue
+        try:
+            cur["words"].append((float(p[0]), float(p[1]), float(p[2]), float(p[3]),
+                                 "|".join(p[4:])))
+        except ValueError:
+            continue
+    return res
+
+
+def _cluster_words(words: list) -> list[list]:
+    """系统识别只给每个词的位置，没分好行，这里按"竖直方向挨得上"归行。"""
+    ws = sorted(words, key=lambda z: z[1] + z[3] / 2)
+    lines: list[list] = []
+    for w in ws:
+        cy = w[1] + w[3] / 2
+        tol = max(2.0, w[3] * 0.45)
+        hit = None
+        for ln in lines:
+            top = min(x[1] for x in ln)
+            bot = max(x[1] + x[3] for x in ln)
+            if top - tol <= cy <= bot + tol:
+                hit = ln
+                break
+        if hit is None:
+            lines.append([w])
+        else:
+            hit.append(w)
+    return lines
+
+
+def _join_words(items: list) -> str:
+    """中文之间不留空格，洋文单词之间留——两边都是洋文才补。"""
+    txt = ""
+    for it in items:
+        s = it[4]
+        if (txt and txt[-1].isascii() and txt[-1].isalnum()
+                and s[:1].isascii() and s[:1].isalnum()):
+            txt += " "
+        txt += s
+    return txt
+
+
+def _pdf_ocr_lines(path: Path, tmpd: Path, tag: str = "") -> list[dict]:
+    """扫描件 PDF：认字认出行和框，回填成和文字层一样的结构。
+
+    能用的引擎两种：Windows 自带的（Win10/11 都有，不用装）、包内自带的 Tesseract。
+    """
+    sub = tmpd / (f"pages_{re.sub(r'[^0-9A-Za-z]', '', tag) or 'pdf'}")
+    try:
+        sub.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    pages = _pdf_page_images(path, sub, tag)
+    if not pages:
+        return []
+    total = len(pages)
+
+    # ---- 一路：Windows 自带的识别 ----
+    if IS_WIN and win_ocr_ready():
+        print(f"   {tag or 'PDF'}：{total} 页，用系统自带识别认字…")
+        outfile = sub / "_ocr.txt"
+        try:
+            win_ocr_folder(sub, outfile)
+        except Exception:
+            return []
+        boxes = _read_win_box(Path(str(outfile) + ".box"))
+        res: list[dict] = []
+        for ent in pages:
+            meta = boxes.get(ent["file"].name)
+            if not meta or not meta["words"]:
+                continue
+            ow = meta["w"] or 0
+            oh = meta["h"] or 0
+            if ow <= 0 or oh <= 0:
+                continue
+            sc = meta["scale"] or 1.0
+            sx = ent["pw"] / ow
+            sy = ent["ph"] / oh
+            for ln in _cluster_words(meta["words"]):
+                ln.sort(key=lambda z: z[0])
+                x0 = min(w[0] for w in ln) / sc * sx
+                x1 = max(w[0] + w[2] for w in ln) / sc * sx
+                y0 = min(w[1] for w in ln) / sc * sy
+                y1 = max(w[1] + w[3] for w in ln) / sc * sy
+                txt = _join_words(ln)
+                if txt.strip():
+                    # 系统给的是"从上往下"的坐标，PDF 是"从下往上"，翻一下
+                    res.append({"page": ent["page"], "x0": x0, "x1": x1,
+                                "y0": ent["ph"] - y1, "y1": ent["ph"] - y0,
+                                "text": txt})
+        return res
+
+    # ---- 另一路：包里的 Tesseract ----
+    import subprocess
+    exe = _tess_exe()
+    if not exe:
+        raise RuntimeError(
+            "这份 PDF 是扫描件，里面没有文字层（或者字体没嵌进去）。"
+            "要定位差异得先认字，而这台机器上没有可用的文字识别引擎。"
+            + ("Windows 10/11 自带的识别组件好像被精简掉了。"
+               if IS_WIN else "这个系统的包里没带识别引擎。"))
+    lang = _tess_lang(exe)
+    ddir = _tess_data_dir()
+    out: list[dict] = []
+    for ent in pages:
+        base = ent["file"].with_suffix("")
+        iw, ih = _img_hw(ent["file"].read_bytes())
+        if total > 1:
+            print(f"   {tag or 'PDF'}：第 {ent['page'] + 1}/{total} 页认字中…")
+        argv = [exe, str(ent["file"]), str(base), "-l", lang, "--psm", "6", "tsv"]
+        if ddir:
+            argv += ["--tessdata-dir", ddir]
+        try:
+            subprocess.run(argv, capture_output=True, timeout=600)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        tw, th, rows = _tsv_lines(Path(str(base) + ".tsv"))
+        iw = iw or tw
+        ih = ih or th
+        if not rows or iw <= 0 or ih <= 0:
+            continue
+        sx, sy = ent["pw"] / iw, ent["ph"] / ih
+        for lft, top, rgt, bot, txt in rows:
+            out.append({"page": ent["page"],
+                        "x0": lft * sx, "x1": rgt * sx,
+                        "y0": ent["ph"] - bot * sy, "y1": ent["ph"] - top * sy,
+                        "text": txt})
+    return out
+
+
+def _mark_text(a: Path, b: Path, out: Path) -> dict:
+    """文本标注版：以改后那份为底，缺的字用〔-…-〕括起来，多的用〔+…+〕。
+
+    纯文本没有颜色，只能用符号。汉字里这两种括号不常见，不会和正文撞。
+    """
+    la, _ea = _cmp_text_lines(a)
+    lb, _eb = _cmp_text_lines(b)
+    sm = difflib.SequenceMatcher(None, [t for _, t in la], [t for _, t in lb], autojunk=False)
+    stat = {"chg": 0, "add": 0, "del": 0, "cells": 0, "sheets": 1}
+    lines: list[str] = []
+
+    def _inline(left: str, right: str) -> str:
+        parts = []
+        for kind, text in _mk_blocks(left, right):
+            if not text:
+                continue
+            if kind == "missing":
+                parts.append("〔-" + text + "-〕")
+            elif kind == "extra":
+                parts.append("〔+" + text + "+〕")
+            else:
+                parts.append(text)
+        return "".join(parts)
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for j in range(j1, j2):
+                lines.append(lb[j][1])
+        elif tag == "insert":
+            for j in range(j1, j2):
+                lines.append("〔+新增+〕" + lb[j][1])
+                stat["add"] += 1
+        elif tag == "delete":
+            for i in range(i1, i2):
+                lines.append("〔-原稿有，改后删了-〕" + la[i][1])
+                stat["del"] += 1
+        else:
+            pair = min(i2 - i1, j2 - j1)
+            for k in range(pair):
+                lines.append(_inline(la[i1 + k][1], lb[j1 + k][1]))
+                stat["chg"] += 1
+            for i in range(i1 + pair, i2):
+                lines.append("〔-原稿有，改后删了-〕" + la[i][1])
+                stat["del"] += 1
+            for j in range(j1 + pair, j2):
+                lines.append("〔+新增+〕" + lb[j][1])
+                stat["add"] += 1
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    return stat
+
+
+def _mark_pdf(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
+    """PDF 标注版：以改后那份为底，在原页面上把差异行框出来。
+
+    有文字层的 PDF 能直接框（位置从文字矩阵算出来）；扫描件没有文字，框不了，
+    这一点会在结果里说清楚，不假装标出来了。
+    """
+    from pypdf import PdfWriter
+    from pypdf.annotations import Rectangle, FreeText
+    from pypdf.generic import (ArrayObject, DictionaryObject, FloatObject,
+                              NameObject, NumberObject, RectangleObject,
+                              TextStringObject)
+
+    raw_a = _pdf_lines_with_boxes(a)
+    raw_b = _pdf_lines_with_boxes(b)
+
+    def _no_text(lines) -> bool:
+        return (not lines) or _cmp_pdf_garbled([(z["page"], 0, z["text"]) for z in lines])
+
+    # 扫描件没有文字层，就得先认字。认出来的行带着"这一行在页面哪儿"，
+    # 后面画框那段完全不用改——它只认坐标，不关心坐标是从文字矩阵算的还是认字来的。
+    used_ocr = False
+    if _no_text(raw_a):
+        la = _pdf_ocr_lines(a, tmpd, "原稿")
+        used_ocr = True
+    else:
+        la = raw_a
+    if _no_text(raw_b):
+        lb = _pdf_ocr_lines(b, tmpd, "改后")
+        used_ocr = True
+    else:
+        lb = raw_b
+    la = _pdf_drop_furniture(la)
+    lb = _pdf_drop_furniture(lb)
+
+    stat = {"chg": 0, "add": 0, "del": 0, "cells": 0, "sheets": 1,
+            "ocr": 1 if used_ocr else 0, "near": 0}
+    if not lb:
+        if used_ocr:
+            raise RuntimeError("两份都是扫描件，但这台机器认不出里面的字，"
+                               "没法知道改动落在哪一行。")
+        raise RuntimeError("这份 PDF 抽不出文字（扫描件或字体没嵌入），没法定位差异。"
+                           "先做 OCR 加一层文字再来比。")
+
+    sm = difflib.SequenceMatcher(None, [z["text"] for z in la],
+                                 [z["text"] for z in lb], autojunk=False)
+    marks: list[tuple[int, float, float, float, float, str, str]] = []
+    # 同一行文字两边都有、只是挪了位置：不算增删。跟 Word 标注一个道理——
+    # 只按顺序配对的话，一段换位就会让整篇都判成"不同"，满页蓝框谁也看不懂。
+    def _nz(t) -> str:
+        return "".join(str(t).split())
+
+    _ca: dict = {}
+    _cb: dict = {}
+    for z in la:
+        k = _nz(z["text"])
+        if k:
+            _ca[k] = _ca.get(k, 0) + 1
+    for z in lb:
+        k = _nz(z["text"])
+        if k:
+            _cb[k] = _cb.get(k, 0) + 1
+    quota_del = {k: min(_ca[k], _cb[k]) for k in _ca if k in _cb}
+    quota_ins = dict(quota_del)
+
+    def _moved(t, side: str) -> bool:
+        k = _nz(t)
+        if not k:
+            return False
+        q = quota_del if side == "del" else quota_ins
+        if q.get(k, 0) > 0:
+            q[k] -= 1
+            return True
+        return False
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "insert":
+            for j in range(j1, j2):
+                z = lb[j]
+                if _moved(z["text"], "ins"):
+                    continue
+                marks.append((z["page"], z["x0"], z["y0"], z["x1"], z["y1"], "extra", z["text"]))
+                stat["add"] += 1
+            continue
+        if tag == "delete":
+            # 改后没有这一行：框在它应该在的位置（上一行下方），红框，写明原文
+            anchor = lb[j1 - 1] if j1 > 0 else (lb[0] if lb else None)
+            for i in range(i1, i2):
+                z = la[i]
+                if _moved(z["text"], "del"):
+                    continue
+                page = anchor["page"] if anchor else z["page"]
+                y = (anchor["y0"] - 18) if anchor else z["y0"]
+                marks.append((page, z["x0"], y, z["x1"], y + 14, "missing", z["text"]))
+                stat["del"] += 1
+            continue
+        il = [i for i in range(i1, i2) if not _moved(la[i]["text"], "del")]
+        jl = [j for j in range(j1, j2) if not _moved(lb[j]["text"], "ins")]
+        pair = min(len(il), len(jl))
+        for k in range(pair):
+            z = lb[jl[k]]
+            old = la[il[k]]["text"]
+            if used_ocr:
+                # 认字会把"鑫"认成"奔"、"门"认成"让"。这种一字之差的照样用蓝框框住——
+                # 真改动也常常只差一个字，没法在图上分，分着标就等于把真改动标弱了。
+                near = difflib.SequenceMatcher(None, old, z["text"]).ratio() >= 0.75
+                if near and abs(len(old) - len(z["text"])) <= 3:
+                    stat["near"] += 1
+            marks.append((z["page"], z["x0"], z["y0"], z["x1"], z["y1"], "diff",
+                          z["text"] + "\n原稿：" + old))
+            stat["chg"] += 1
+        for j in jl[pair:]:
+            z = lb[j]
+            marks.append((z["page"], z["x0"], z["y0"], z["x1"], z["y1"], "extra", z["text"]))
+            stat["add"] += 1
+        for i in il[pair:]:
+            z = la[i]
+            anchor = lb[j1] if j1 < len(lb) else None
+            page = anchor["page"] if anchor else z["page"]
+            y = (anchor["y0"] - 18) if anchor else z["y0"]
+            marks.append((page, z["x0"], y, z["x1"], y + 14, "missing", z["text"]))
+            stat["del"] += 1
+
+    color = {"missing": "C0392B", "extra": "1E7B34", "diff": "1F5FAF"}
+    writer = PdfWriter(clone_from=str(b))
+    made = 0
+    for page_no, x0, y0, x1, y1, kind, _note in marks:
+        if page_no >= len(writer.pages):
+            continue
+        try:
+            _mb = writer.pages[page_no].mediabox
+            _pw, _ph = float(_mb.width), float(_mb.height)
+        except Exception:
+            _pw, _ph = 4000.0, 4000.0
+        _x0 = max(1.0, min(x0 - 2, _pw - 2))
+        _x1 = max(_x0 + 1.0, min(x1 + 2, _pw - 2))
+        _y0 = max(1.0, min(y0 - 2, _ph - 2))
+        _y1 = max(_y0 + 1.0, min(y1 + 2, _ph - 2))
+        rect = (_x0, _y0, _x1, _y1)
+        try:
+            # 不同 pypdf 版本对颜色的参数名五花八门，干脆只传坐标，其余自己写进字典
+            ann = Rectangle(rect=rect)
+        except Exception:
+            ann = DictionaryObject()
+            ann[NameObject("/Type")] = NameObject("/Annot")
+            ann[NameObject("/Subtype")] = NameObject("/Square")
+            ann[NameObject("/Rect")] = RectangleObject(rect)
+
+        def _rgb(hexs: str):
+            return ArrayObject([FloatObject(int(hexs[k:k + 2], 16) / 255.0)
+                                for k in (0, 2, 4)])
+
+        # 只描边不填色：填了会把正文盖住，等于把要看的字糊掉了
+        ann[NameObject("/C")] = _rgb(color[kind])
+        bs = DictionaryObject()
+        bs[NameObject("/W")] = NumberObject(2)
+        bs[NameObject("/S")] = NameObject("/S")
+        ann[NameObject("/BS")] = bs
+        ann[NameObject("/F")] = NumberObject(4)         # 打印时也显示
+        # 点开框能看到这一处到底是"原稿哪句话"——光一个框，谁都对不上原文
+        if _note:
+            _nm = {"/Text": "原文/改动", "/Subj": "缺（原稿有）" if kind == "missing"
+                   else ("多（改后新增）" if kind == "extra" else "整处不同")}
+            ann[NameObject("/Contents")] = TextStringObject(str(_note)[:800])
+            ann[NameObject("/T")] = TextStringObject("FileToolbox")
+        try:
+            writer.add_annotation(page_number=page_no, annotation=ann)
+            made += 1
+        except Exception:
+            continue
+    stat["boxes"] = made
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "wb") as fh:
+        writer.write(fh)
+    return stat
+
+
+def _mark_excel(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
+    """Excel 标注版：以改后那份为底，把和原稿的差异直接涂回表里。
+
+    红＝改后缺了（原稿有），绿＝改后多了，蓝＝整处不同（亮出原稿的值），
+    空格写成"空格"两个字（灰），不然肉眼根本看不出。
+    """
+    import openpyxl
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Font, PatternFill
+
+    ra = _cmp_excel_rows(a, tmpd)
+    rb = _cmp_excel_rows(b, tmpd)
+    wb = openpyxl.load_workbook(str(b))
+    stat = {"chg": 0, "add": 0, "del": 0, "cells": 0, "sheets": 0}
+
+    def _paint(cell, kind: str, note: str = "") -> None:
+        cell.fill = PatternFill("solid", fgColor=_MK_BG.get(kind, _MK_BG["diff"]))
+        if note:
+            try:
+                cell.comment = Comment(note[:900], "FileToolbox")
+            except Exception:
+                pass
+
+    for sheet, lb in rb.items():
+        ws = wb[sheet]
+        la = ra.get(sheet, [])
+        stat["sheets"] += 1
+        if not la:
+            for rn, _sig, _vals in lb:
+                for c in range(1, ws.max_column + 1):
+                    _paint(ws.cell(rn, c), "extra")
+            stat["add"] += len(lb)
+            continue
+        sm = difflib.SequenceMatcher(None, [x[1] for x in la], [x[1] for x in lb],
+                                     autojunk=False)
+        # 从后往前改，插行才不会把还没处理的行号挤乱
+        for tag, i1, i2, j1, j2 in reversed(sm.get_opcodes()):
+            if tag == "equal":
+                continue
+            if tag == "insert":          # 改后多出来的行
+                for j in range(j1, j2)[::-1]:
+                    rn = lb[j][0]
+                    for c in range(1, ws.max_column + 1):
+                        _paint(ws.cell(rn, c), "extra")
+                    stat["add"] += 1
+                continue
+            if tag == "delete":          # 原稿有、改后删掉的行：补回去，涂红
+                at = lb[j1][0] if j1 < len(lb) else ws.max_row + 1
+                for i in range(i1, i2)[::-1]:
+                    _rn, _sig, vals = la[i]
+                    ws.insert_rows(at)
+                    for col, text in vals.items():
+                        cell = ws[f"{col}{at}"]
+                        cell.value = _mk_rich([("missing", text)])
+                        _paint(cell, "missing", f"原稿第 {_rn} 行有这一格：{text}")
+                    for c in range(1, ws.max_column + 1):
+                        _paint(ws.cell(at, c), "missing")
+                    stat["del"] += 1
+                continue
+            # replace：成对的行逐格比
+            pair = min(i2 - i1, j2 - j1)
+            for k in range(pair):
+                _rna, _sa, va = la[i1 + k]
+                rnb = lb[j1 + k][0]
+                vb = lb[j1 + k][2]
+                for col in sorted(set(va) | set(vb)):
+                    cell = ws[f"{col}{rnb}"]
+                    left = va.get(col, "")
+                    right = vb.get(col, "")
+                    val, kind = _mk_cell(left or None, right or None)
+                    if not kind:
+                        continue
+                    cell.value = val
+                    kk = "char" if kind == "x" else kind
+                    cell.fill = PatternFill("solid", fgColor=_MK_BG.get(kk, _MK_BG["diff"]))
+                    if kk != "char":
+                        cell.font = Font(color={"missing": _MK_RED, "extra": _MK_GREEN,
+                                                "diff": _MK_BLUE}.get(kk, "000000"))
+                    if left != right:
+                        cell.comment = Comment(
+                            f"原稿：{left or '（空）'}\n改后：{right or '（空）'}", "FileToolbox")
+                    stat["chg"] += 1
+                    stat["cells"] += 1
+            for i in range(i1 + pair, i2):          # 原稿多出来的行
+                at = lb[j1 + pair][0] if j1 + pair < len(lb) else ws.max_row + 1
+                _rn, _sig, vals = la[i]
+                ws.insert_rows(at)
+                for col, text in vals.items():
+                    cell = ws[f"{col}{at}"]
+                    cell.value = _mk_rich([("missing", text)])
+                    _paint(cell, "missing", f"原稿第 {_rn} 行有这一格：{text}")
+                for c in range(1, ws.max_column + 1):
+                    _paint(ws.cell(at, c), "missing")
+                stat["del"] += 1
+            for j in range(j1 + pair, j2):          # 改后多出来的行
+                rn = lb[j][0]
+                for c in range(1, ws.max_column + 1):
+                    _paint(ws.cell(rn, c), "extra")
+                stat["add"] += 1
+
+    # 原稿有、改后整张表都没了
+    for sheet, la in ra.items():
+        if sheet in rb:
+            continue
+        ws = wb.create_sheet(f"{sheet}（原稿有）")
+        for rn, _sig, vals in la:
+            for col, text in vals.items():
+                cell = ws[f"{col}{rn}"]
+                cell.value = _mk_rich([("missing", text)])
+                _paint(cell, "missing", f"原稿「{sheet}」第 {rn} 行")
+        stat["del"] += len(la)
+        stat["sheets"] += 1
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    try:
+        wb.close()
+    except Exception:
+        pass
+    return stat
+
+
+def _cmp_excel_rows(path: Path, tmpd: Path) -> dict[str, list[tuple[int, tuple, dict]]]:
+    """Excel → {工作表: [(行号, 行内容签名, {列: 值})]}，空行不收。
+
+    按行做序列比对才能认出"中间插了一行"：照单元格坐标硬比的话，
+    插一行会让后面每一格都对不上，全报成"改了"。
+    """
+    src = _cmp_prepare(path, "excel", tmpd)
+    out: dict[str, list[tuple[int, tuple, dict]]] = {}
+    if src.suffix.lower() == ".csv":
+        rows = read_table_auto(src)
+        lst: list[tuple[int, tuple, dict]] = []
+        for ri, row in enumerate(rows, start=1):
+            vals: dict[str, str] = {}
+            for ci, v in enumerate(row):
+                t = "" if v is None else str(v).strip()
+                if t:
+                    vals[_col_letters(ci + 1)] = t
+            if vals:
+                lst.append((ri, tuple(sorted(vals.items())), vals))
+        out["CSV"] = lst
+        return out
+    import openpyxl
+    wb = openpyxl.load_workbook(str(src), data_only=True)
+    for ws in wb.worksheets:
+        lst = []
+        for row in ws.iter_rows():
+            vals: dict[str, str] = {}
+            for c in row:
+                v = c.value
+                if v is None:
+                    continue
+                t = str(v).strip()
+                if t and t.lower() != "none":
+                    vals[c.column_letter] = t
+            if vals:
+                lst.append((row[0].row, tuple(sorted(vals.items())), vals))
+        out[ws.title] = lst
+    try:
+        wb.close()
+    except Exception:
+        pass
+    return out
+
+
 def _cmp_pdf_lines(path: Path) -> list[tuple[int, int, str]]:
     """PDF → [(页码, 页内第几行, 文字)]；行内多余空白压成一个空格。"""
     from pypdf import PdfReader
@@ -13934,6 +16489,59 @@ def _cmp_pdf_lines(path: Path) -> list[tuple[int, int, str]]:
             n += 1
             out.append((pi, n, s))
     return out
+
+
+def _cmp_pdf_garbled(lines: list[tuple[int, int, str]]) -> bool:
+    """抽出来的全是方块/替换符，说明是扫描件或字体没嵌入，比文字没意义。"""
+    body = "".join(t for _, _, t in lines)
+    if not body:
+        return True
+    bad = sum(1 for ch in body if ch in "\ufffd\u25a0\u25a1\u25a2")
+    return bad / max(1, len(body)) > 0.3
+
+
+_CMP_PAGENUM = re.compile(
+    r"^(?:第\s*\d+\s*页(?:\s*[/／]?\s*共\s*\d+\s*页)?"
+    r"|共\s*\d+\s*页"
+    r"|[-—–\s]*\d+[-—–\s]*"
+    r"|\d+\s*[/／]\s*\d+"
+    r"|Page\s+\d+(?:\s*(?:of|/)\s*\d+)?)$", re.I)
+
+
+def _cmp_pdf_lines_clean(path: Path) -> tuple[list[tuple[int, int, str]], list[str]]:
+    """抽 PDF 文字，顺手把页眉页脚剔掉。
+
+    页眉页脚是"每页开头/结尾都会出现、只有编号或版本不同"的那类行。留着比，
+    10 页的文档能报出 10 条假差异，把真改动埋掉。判定用两把尺子：
+    纯页码（第 3 页 / 3/10 / Page 3 of 10），或者去掉数字以后多页都一样的首尾行。
+    """
+    raw = _cmp_pdf_lines(path)
+    bypage: dict[int, list[tuple[int, str]]] = {}
+    for pi, li, txt in raw:
+        bypage.setdefault(pi, []).append((li, txt))
+    n = len(bypage)
+    drop: set[tuple[int, int]] = set()
+    samples: list[str] = []
+
+    def _norm(t: str) -> str:
+        return re.sub(r"\d+", "#", t)
+
+    if n >= 2:
+        for pos in (0, -1):
+            cnt: dict[str, int] = {}
+            for lst in bypage.values():
+                if lst:
+                    cnt[_norm(lst[pos][1])] = cnt.get(_norm(lst[pos][1]), 0) + 1
+            for pi, lst in bypage.items():
+                if len(lst) < 3:            # 整页就一两行的是正文，别动
+                    continue
+                t = lst[pos][1]
+                if _CMP_PAGENUM.match(t) or cnt[_norm(t)] >= max(2, int(n * 0.6)):
+                    drop.add((pi, lst[pos][0]))
+                    if t not in samples:
+                        samples.append(t)
+    out = [x for x in raw if (x[0], x[1]) not in drop]
+    return out, samples
 
 
 def _cmp_ops(a: list, b: list) -> list[tuple[str, int, int]]:
@@ -14044,6 +16652,61 @@ def _cmp_trim(s: str, n: int = 120) -> str:
     return s if len(s) <= n else s[:n] + "…"
 
 
+def _cmp_text_lines(path: Path) -> tuple[list[tuple[int, str]], str]:
+    """纯文本按行读，编码自动认（GBK 的老 txt 也不会乱码）。"""
+    text, enc = read_text_auto(path)
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out = [(i + 1, t.rstrip()) for i, t in enumerate(lines)]
+    while out and not out[-1][1]:
+        out.pop()                     # 末尾空行不算差异
+    return out, enc
+
+
+_MARK_EXT = {"excel": ".xlsx", "word": ".docx", "pdf": ".pdf", "text": ".txt"}
+_MARK_READY = {"excel", "word", "pdf", "text"}      # 已经能出标注版的类型，做一种加一种
+
+
+def _mark_supported(kind: str) -> bool:
+    return kind in getattr(sys.modules[__name__], "_MARK_READY", set())
+
+
+def _mark_prepare_out(out_arg, a: Path, b: Path, kind: str) -> Path:
+    ext = _MARK_EXT.get(kind, a.suffix)
+    name = f"{_on('标注', 'Marked')}_{a.stem}_对比_{b.stem}{ext}"
+    if not out_arg:
+        return unique_path(a.parent / name)
+    out = Path(str(out_arg).strip().strip('"')).expanduser()
+    if out.is_dir():
+        return out / name
+    if out.suffix.lower() != ext:
+        out = out.with_suffix(ext)
+    return out
+
+
+def _mark_run(kind: str, a: Path, b: Path, out: Path) -> None:
+    t0 = time.time()
+    with tempfile.TemporaryDirectory(prefix="ftmark_") as td:
+        tmpd = Path(td)
+        if kind == "excel":
+            st = _mark_excel(a, b, out, tmpd)
+        elif kind == "word":
+            st = _mark_word(a, b, out, tmpd)
+        elif kind == "text":
+            st = _mark_text(a, b, out)
+        else:
+            st = _mark_pdf(a, b, out, tmpd)
+    cost = time.time() - t0
+    print(f" 标注版：{out.name}")
+    print(f" 改了 {st['chg']} 处，补回原稿有而改后没的 {st['del']} 行/处，"
+          f"标出改后新增的 {st['add']} 行/处；颜色：红=缺、绿=多、蓝=整处不同、灰=空格")
+    if st.get("ocr"):
+        print(" 这份是扫描件：框是先认字、再按认出来的位置画的，准到行，不保证准到字。")
+        if st.get("near"):
+            print(f" 其中 {st['near']} 处两边只差一两个字——可能真改了一个字，也可能是认错了，"
+                  f"这几处请自己核一眼。")
+    print(f" 用时 {cost:.1f} 秒")
+
+
 def cmd_compare(args) -> None:
     a = Path(str(args.a).strip().strip('"')).expanduser()
     b = Path(str(args.b).strip().strip('"')).expanduser()
@@ -14053,13 +16716,34 @@ def cmd_compare(args) -> None:
     a, b = a.resolve(), b.resolve()
     ka, kb = _cmp_kind(a), _cmp_kind(b)
     if not ka or not kb:
-        die("只能比 Word（.docx/.doc）、Excel（.xlsx/.xls/.csv）和 PDF")
+        die("只能比 Word（.docx/.doc）、Excel（.xlsx/.xls/.csv）、PDF 和纯文本（.txt/.md/.log）")
     if ka != kb:
         die(f"两边不是同一种文件：左边是 {_CMP_LABEL[ka]}，右边是 {_CMP_LABEL[kb]}")
     label = _CMP_LABEL[ka]
+    style = getattr(args, "style", "mark") or "mark"
+
+    # 标注版：把差异画回原文件里，出来的是一份同类型的文件，不是清单
+    if style in ("mark", "both"):
+        if _mark_supported(ka):
+            try:
+                _mark_run(ka, a, b, _mark_prepare_out(getattr(args, "out", None), a, b, ka))
+                if style == "mark":
+                    return
+            except Exception as e:                  # 做不成标注也别让整件事断掉
+                # 这一行开头带 [降级]，接口靠它把原因原样告诉用户，
+                # 不能只在后台打一行日志就当标注版做成了。
+                print(f" [降级] 标注版没做成：{e}")
+                print(" 改出差异清单。")
+                style = "report"
+        else:
+            print(f" [降级] {_CMP_LABEL[ka]} 暂时只出差异清单（标注版还在做）")
+            style = "report"
 
     T_CHG, T_LEFT, T_RIGHT = "改了", "只有左边", "右边新加"
     RED, GREEN, GREY = "C0392B", "1E7B34", "7F7F7F"
+
+    if style == "mark":
+        return
 
     t0 = time.time()
     print(f"正在对比：{a.name}  ⇄  {b.name}")
@@ -14091,39 +16775,103 @@ def cmd_compare(args) -> None:
                     add([f"第 {j + 1} 行", T_RIGHT, "", R], [GREY, GREY, None, GREEN], T_RIGHT)
             stats = f"左边 {len(la)} 段，右边 {len(lb)} 段"
         elif ka == "excel":
-            ca = _cmp_excel_cells(a, tmpd)
-            cb = _cmp_excel_cells(b, tmpd)
-            keys = sorted(set(ca) | set(cb), key=_cmp_cell_key)
-            sheets = sorted({k[0] for k in list(ca) + list(cb)})
+            ra = _cmp_excel_rows(a, tmpd)
+            rb = _cmp_excel_rows(b, tmpd)
+            sheets = list(ra.keys()) + [x for x in rb.keys() if x not in ra]
             multi = len(sheets) > 1
             if multi:
-                heads = ["单元格", "在哪张表", "情形", "左边（原稿）", "右边（改后）"]
-                widths = [10, 16, 9, 32, 33]
+                heads = ["位置", "在哪张表", "情形", "左边（原稿）", "右边（改后）"]
+                widths = [11, 14, 9, 33, 33]
             else:
-                heads = ["单元格", "情形", "左边（原稿）", "右边（改后）"]
-                widths = [10, 10, 40, 40]
-            for k in keys:
-                coord, sheet = k[1], k[0]
-                lead = [coord] + ([sheet] if multi else [])
-                grey_lead = [GREY] * len(lead)
-                va, vb = ca.get(k), cb.get(k)
-                if va is not None and vb is not None:
-                    if va == vb:
+                heads = ["位置", "情形", "左边（原稿）", "右边（改后）"]
+                widths = [11, 10, 39, 40]
+            na = sum(len(v) for v in ra.values())
+            nb = sum(len(v) for v in rb.values())
+
+            def _line(vals: dict) -> str:
+                """一行按 列=值 拼出来，看报告时不用回原表找。"""
+                return "  ".join(f"{k}={v}" for k, v in sorted(vals.items()))
+
+            for sheet in sheets:
+                la = ra.get(sheet, [])
+                lb = rb.get(sheet, [])
+                if not la:
+                    for rn, _sig, vals in lb:
+                        lead = [f"第 {rn} 行"] + ([sheet] if multi else [])
+                        add(lead + [T_RIGHT, "", _cmp_trim(_line(vals))],
+                            [GREY] * len(lead) + [None, GREEN], T_RIGHT)
+                    continue
+                if not lb:
+                    for rn, _sig, vals in la:
+                        lead = [f"第 {rn} 行"] + ([sheet] if multi else [])
+                        add(lead + [T_LEFT, _cmp_trim(_line(vals)), ""],
+                            [GREY] * len(lead) + [RED, None], T_LEFT)
+                    continue
+                sm = difflib.SequenceMatcher(None, [x[1] for x in la],
+                                             [x[1] for x in lb], autojunk=False)
+                for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                    if tag == "equal":
                         continue
-                    L, R = _cmp_clip(va, vb)
-                    add(lead + [T_CHG, _cmp_trim(L), _cmp_trim(R)],
-                        grey_lead + [GREY, RED, GREEN], T_CHG)
-                elif va is not None:
-                    add(lead + [T_LEFT, _cmp_trim(va), ""],
-                        grey_lead + [GREY, RED, None], T_LEFT)
-                else:
-                    add(lead + [T_RIGHT, "", _cmp_trim(vb)],
-                        grey_lead + [GREY, None, GREEN], T_RIGHT)
-            stats = (f"左边 {len(ca)} 个有字的格子，右边 {len(cb)} 个；"
-                     f"{len(sheets)} 张工作表")
-        else:
-            pa = _cmp_pdf_lines(a)
-            pb = _cmp_pdf_lines(b)
+                    if tag == "insert":
+                        for j in range(j1, j2):
+                            rn, _sig, vals = lb[j]
+                            lead = [f"第 {rn} 行"] + ([sheet] if multi else [])
+                            add(lead + [T_RIGHT, "", _cmp_trim(_line(vals))],
+                                [GREY] * len(lead) + [None, GREEN], T_RIGHT)
+                        continue
+                    if tag == "delete":
+                        for i in range(i1, i2):
+                            rn, _sig, vals = la[i]
+                            lead = [f"第 {rn} 行"] + ([sheet] if multi else [])
+                            add(lead + [T_LEFT, _cmp_trim(_line(vals)), ""],
+                                [GREY] * len(lead) + [RED, None], T_LEFT)
+                        continue
+                    # replace：成对的行逐格比，多出来的按整行算
+                    pair = min(i2 - i1, j2 - j1)
+                    for k in range(pair):
+                        _rn_a, _sa, va = la[i1 + k]
+                        rn_b, _sb, vb = lb[j1 + k]
+                        shared = set(va) & set(vb)
+                        diff_cols = [c for c in sorted(shared) if va[c] != vb[c]]
+                        only_a = sorted(set(va) - set(vb))
+                        only_b = sorted(set(vb) - set(va))
+                        if not diff_cols and not only_a and not only_b:
+                            continue
+                        # 两边几乎没共同列，说明是整行换掉而不是改了几格
+                        if shared and len(shared) / max(len(va), len(vb)) >= 0.5:
+                            for c in diff_cols:
+                                lead = [f"{c}{rn_b}"] + ([sheet] if multi else [])
+                                L, R = _cmp_clip(va[c], vb[c])
+                                add(lead + [T_CHG, _cmp_trim(L), _cmp_trim(R)],
+                                    [GREY] * len(lead) + [RED, GREEN], T_CHG)
+                            for c in only_a:
+                                lead = [f"{c}{_rn_a}"] + ([sheet] if multi else [])
+                                add(lead + [T_LEFT, _cmp_trim(va[c]), ""],
+                                    [GREY] * len(lead) + [RED, None], T_LEFT)
+                            for c in only_b:
+                                lead = [f"{c}{rn_b}"] + ([sheet] if multi else [])
+                                add(lead + [T_RIGHT, "", _cmp_trim(vb[c])],
+                                    [GREY] * len(lead) + [None, GREEN], T_RIGHT)
+                        else:
+                            lead = [f"第 {rn_b} 行"] + ([sheet] if multi else [])
+                            L, R = _cmp_clip(_line(va), _line(vb))
+                            add(lead + [T_CHG, _cmp_trim(L), _cmp_trim(R)],
+                                [GREY] * len(lead) + [RED, GREEN], T_CHG)
+                    for i in range(i1 + pair, i2):
+                        rn, _sig, vals = la[i]
+                        lead = [f"第 {rn} 行"] + ([sheet] if multi else [])
+                        add(lead + [T_LEFT, _cmp_trim(_line(vals)), ""],
+                            [GREY] * len(lead) + [RED, None], T_LEFT)
+                    for j in range(j1 + pair, j2):
+                        rn, _sig, vals = lb[j]
+                        lead = [f"第 {rn} 行"] + ([sheet] if multi else [])
+                        add(lead + [T_RIGHT, "", _cmp_trim(_line(vals))],
+                            [GREY] * len(lead) + [None, GREEN], T_RIGHT)
+            stats = f"左边 {na} 个有字的行，右边 {nb} 行；{len(sheets)} 张工作表"
+        elif ka == "pdf":
+            pa, furn_a = _cmp_pdf_lines_clean(a)
+            pb, furn_b = _cmp_pdf_lines_clean(b)
+            furn = list(dict.fromkeys(furn_a + furn_b))
             la = [x[2] for x in pa]
             lb = [x[2] for x in pb]
             for tag, i, j in _cmp_ops(la, lb):
@@ -14140,6 +16888,41 @@ def cmd_compare(args) -> None:
                     R = lb[j] if len(lb[j]) <= 60 else lb[j][:60] + "…"
                     add([pos, T_RIGHT, "", R], [GREY, GREY, None, GREEN], T_RIGHT)
             stats = f"左边 {len(pa)} 行，右边 {len(pb)} 行"
+            if furn:
+                _f = "、".join(f"「{x[:18]}」" for x in furn[:3])
+                stats += f"；已跳过页眉页脚 {len(furn)} 种（{_f}）"
+            if _cmp_pdf_garbled(pa) or _cmp_pdf_garbled(pb):
+                stats += "；⚠ 文字抽不出来（多半是扫描件或字体没嵌入），这里只比出了页数和版面，文字差异得先做 OCR"
+        elif ka == "text":
+            la, enca = _cmp_text_lines(a)
+            lb, encb = _cmp_text_lines(b)
+            sm = difflib.SequenceMatcher(None, [x[1] for x in la],
+                                         [x[1] for x in lb], autojunk=False)
+            for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                if tag == "equal":
+                    continue
+                if tag == "insert":
+                    for j in range(j1, j2):
+                        add([f"第 {lb[j][0]} 行", T_RIGHT, "", _cmp_trim(lb[j][1])],
+                            [GREY, None, GREEN], T_RIGHT)
+                    continue
+                if tag == "delete":
+                    for i in range(i1, i2):
+                        add([f"第 {la[i][0]} 行", T_LEFT, _cmp_trim(la[i][1]), ""],
+                            [GREY, RED, None], T_LEFT)
+                    continue
+                pair = min(i2 - i1, j2 - j1)
+                for k in range(pair):
+                    L, R = _cmp_clip(la[i1 + k][1], lb[j1 + k][1])
+                    add([f"第 {lb[j1 + k][0]} 行", T_CHG,
+                         _cmp_trim(L), _cmp_trim(R)], [GREY, RED, GREEN], T_CHG)
+                for i in range(i1 + pair, i2):
+                    add([f"第 {la[i][0]} 行", T_LEFT, _cmp_trim(la[i][1]), ""],
+                        [GREY, RED, None], T_LEFT)
+                for j in range(j1 + pair, j2):
+                    add([f"第 {lb[j][0]} 行", T_RIGHT, "", _cmp_trim(lb[j][1])],
+                        [GREY, None, GREEN], T_RIGHT)
+            stats = f"左边 {len(la)} 行（{enca}），右边 {len(lb)} 行（{encb}）"
 
     cost = time.time() - t0
     n_chg, n_left, n_right = tally[T_CHG], tally[T_LEFT], tally[T_RIGHT]
@@ -14164,6 +16947,8 @@ def cmd_compare(args) -> None:
     _rule("-")
     print(f" {label} 对比：左边 {a.name} ⇄ 右边 {b.name}")
     print(f" {info[2]}")
+    if stats:
+        print(f" {stats}")
     if rows:
         for r in rows[:12]:
             left = r[-2] or "—"

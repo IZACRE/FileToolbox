@@ -1132,8 +1132,12 @@ def api_pdfsplit(body):
         except Exception:
             pass       # 探不出来就照常往下试，真打不开再报
 
+    mode = (body.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "bookmark", "heading", "pages"):
+        mode = "auto"
     log = _clean_log(call(F.cmd_pdf_split, file=f, pages=pages,
-                          every=every or 1, out=out, password=pw or None))
+                          every=every or 1, out=out, password=pw or None,
+                          mode=mode))
     low = log.lower()
     if pw and ("密码" in log and ("错" in log or "不对" in log or "失败" in log)
                or "wrong password" in low or "incorrect password" in low
@@ -1217,18 +1221,27 @@ def api_enc_detect(body):
                 binary = len(head) > 0 and ctrl / len(head) > 0.03
             preview = ""
             try:
-                preview = head.decode(enc, errors="replace")[:70].replace("\r", " ").replace("\n", " ")
+                # 用和解码判定同一套逻辑取预览，否则界面会出现
+                # "结论说能转、预览却是方块"这种自相矛盾
+                _bd = F.best_decode(head)
+                _txt = _bd[0] if _bd else head.decode(enc, errors="replace")
+                preview = _txt[:70].replace("\r", " ").replace("\n", " ")
             except Exception:
                 pass
-            suggest = ""
-            if not binary and enc not in ("utf-8-sig",):
-                suggest = "utf-8-sig"
+            # 该不该转、转成什么，由程序判断后直接告诉用户，
+            # 不再丢一个编码下拉框让人自己挑
+            adv = F.enc_advise(q, enc, why, head) if not binary else {
+                "verdict": "binary", "target": "",
+                "say": "这不是纯文本（像是程序或压缩数据），改了会坏，先别动它。"}
+            suggest = adv.get("target", "")
             if binary:
                 preview = ""
             item.update({
                 "ok": True, "enc": enc, "why": why, "size": size,
                 "binary": binary, "preview": preview.strip(),
                 "suggest": suggest, "empty": size == 0,
+                "verdict": adv.get("verdict", "fix"),
+                "say": adv.get("say", ""),
             })
         except Exception as exc:
             item.update({"ok": False, "error": str(exc)})
@@ -1241,10 +1254,42 @@ def api_enc(body):
     if not paths:
         raise ValueError("先把文本文件加进来")
     convert = bool(body.get("convert"))
-    to = (body.get("to") or "utf-8-sig").strip()
-    nl = (body.get("newline") or "lf").strip()
-    log = call(F.cmd_enc, paths=paths, convert=convert, to=to, newline=nl)
-    return {"log": _clean_log(log)}
+    to = (body.get("to") or "auto").strip()
+    nl = (body.get("newline") or "keep").strip()
+    if to != "auto":
+        log = call(F.cmd_enc, paths=paths, convert=convert, to=to, newline=nl)
+        return {"log": _clean_log(log)}
+
+    # 自动：一个一个看，各自决定转到哪去；已经不用转的就跳过
+    chunks: list[str] = []
+    done = skipped = failed = 0
+    for one in paths:
+        q = Path(one).expanduser()
+        try:
+            head = q.open("rb").read(1 << 20)
+        except Exception as exc:
+            chunks.append(f"[跳过] {q.name}：读不了（{exc}）")
+            failed += 1
+            continue
+        enc, why = F.detect_encoding(head)
+        adv = F.enc_advise(q, enc, why, head)
+        if adv.get("verdict") not in ("fix", "rescue") or not adv.get("target"):
+            chunks.append(f"[不用动] {q.name}：{adv.get('say', '')}")
+            skipped += 1
+            continue
+        try:
+            chunks.append(call(F.cmd_enc, paths=[str(q)], convert=True,
+                               to=adv["target"], newline=nl))
+            done += 1
+        except Exception as exc:
+            chunks.append(f"[没转成] {q.name}：{exc}")
+            failed += 1
+    head_line = f"修好 {done} 个"
+    if skipped:
+        head_line += f"，{skipped} 个本来就不用转"
+    if failed:
+        head_line += f"，{failed} 个没做成"
+    return {"log": head_line + "\n" + "\n".join(chunks), "auto": True}
 
 
 # ---------- Word 表格 ⇄ Excel ----------
@@ -1273,7 +1318,7 @@ def api_mailto(body):
 
 
 def api_compare(body):
-    """两个文件直接对比，出 Word 报告。不做预览，前端只等一句结论。"""
+    """两个文件直接对比。默认出"标注版"：差异画回原文件，同类型输出。"""
     a = (body.get("a") or "").strip().strip('"')
     b = (body.get("b") or "").strip().strip('"')
     for tag, v in (("左边", a), ("右边", b)):
@@ -1281,15 +1326,23 @@ def api_compare(body):
             raise ValueError(f"{tag}的文件还没选")
         if not Path(v).exists():
             raise ValueError(f"{tag}这个文件找不到：{Path(v).name}")
-    log = call(F.cmd_compare, a=a, b=b, out=(body.get("out") or "").strip() or None)
+    style = (body.get("style") or "mark").strip()
+    log = call(F.cmd_compare, a=a, b=b,
+               out=(body.get("out") or "").strip() or None, style=style)
     log = _clean_log(log)
     m = re.search(r"报告已生成[:：]\s*(.+?)\s*$", log, re.M)
     report = m.group(1).strip() if m else ""
-    if not report:
+    mk = re.search(r"标注版[:：]\s*(.+?)\s*$", log, re.M)
+    marked = mk.group(1).strip() if mk else ""
+    # 标注版做不成会退回清单，原因必须原样带给用户，不能让他以为选的就是清单
+    fb = re.search(r"\[降级\]\s*(.+?)\s*$", log, re.M)
+    fallback = fb.group(1).strip() if fb else ""
+    if not report and not marked:
         # 类型不一样、文件坏了这类，得原话弹给用户，别只丢在运行记录里
         err = re.search(r"\[错误\]\s*(.+)", log)
         raise ValueError(err.group(1).strip() if err else "没比成，原因见下面的运行记录")
-    return {"log": log, "report": report}
+    return {"log": log, "report": report, "marked": marked, "style": style,
+            "fallback": fallback}
 
 
 def api_fill(body):
@@ -1402,22 +1455,31 @@ def api_zipmake(body):
         out = F.unique_path(out)
     pw = (body.get("password") or "").strip()
 
-    # 7z / rar 交给本机压缩软件，认不到就直接说不支持
+    # 7z / rar 交给本机压缩软件。认不到不要只丢一句报错——rar 尤其常见：
+    # 只有 WinRAR 能写 rar，7-Zip/Bandizip 都只能解。这时自动改打 zip，
+    # 至少让用户当场拿到一个能用的包，并且明说是换了格式。
+    downgraded = ""
     if fmt != "zip":
         have = F.pack_capabilities().get(fmt) or ""
         if not have:
-            if fmt == "7z":
-                raise ValueError("打 7z 要有 7-Zip 或 Bandizip 的命令行工具（bz.exe），"
-                                 "这台机器上没找到，只能打 zip")
-            raise ValueError("rar 格式只有 WinRAR 能打（Bandizip 只能解 rar，不能打），"
-                             "这台机器没找到 WinRAR，只能打 zip")
-        _con_write(f'\n> {fmt} "{out}"\n')
-        out = F.pack_archive(list(paths), out, fmt, pw)
-        n = _zipmake_count(paths)
-        tail = "（已加密）" if pw else ""
-        return {"log": f"[完成] 打好包：{out.name}（{n} 个文件，"
-                       f"{F.human_size(out.stat().st_size)}{tail}，用 {have}）",
-                "out": str(out)}
+            downgraded = ("rar 格式只有 WinRAR 能写，7-Zip 和 Bandizip 都只能解不能写；"
+                          "这台机器上没有 WinRAR，已改打成 zip（zip 什么都能解）。"
+                          if fmt == "rar" else
+                          "打 7z 需要 7-Zip 或 Bandizip 的命令行工具（bz.exe），"
+                          "这台机器上没有，已改打成 zip。")
+            print(f" {downgraded}")
+            fmt = "zip"
+            out = out.with_suffix(".zip")
+            if not name:
+                out = F.unique_path(out)
+        else:
+            _con_write(f'\n> {fmt} "{out}"\n')
+            out = F.pack_archive(list(paths), out, fmt, pw)
+            n = _zipmake_count(paths)
+            tail = "（已加密）" if pw else ""
+            return {"log": f"[完成] 打好包：{out.name}（{n} 个文件，"
+                           f"{F.human_size(out.stat().st_size)}{tail}，用 {have}）",
+                    "out": str(out)}
 
     # 有密码就走自家 AES-256，7-Zip / WinRAR / Bandizip 输密码都能开
     if pw:
@@ -1425,7 +1487,8 @@ def api_zipmake(body):
         F.zip_encrypt(list(paths), out, pw, compress=True)
         n = _zipmake_count(paths)
         size = out.stat().st_size
-        return {"log": f"[完成] 打好包（AES-256 加密）：{out.name}"
+        lead = f"{downgraded}\n" if downgraded else ""
+        return {"log": f"{lead}[完成] 打好包（AES-256 加密）：{out.name}"
                        f"（{n} 个文件，{F.human_size(size)}）",
                 "out": str(out)}
 
@@ -1442,7 +1505,8 @@ def api_zipmake(body):
                 z.write(src, src.name)
                 n += 1
     size = out.stat().st_size
-    return {"log": f"[完成] 打好包：{out.name}（{n} 个文件，{F.human_size(size)}）",
+    lead = f"{downgraded}\n" if downgraded else ""
+    return {"log": f"{lead}[完成] 打好包：{out.name}（{n} 个文件，{F.human_size(size)}）",
             "out": str(out)}
 
 
@@ -1453,6 +1517,19 @@ def api_ocr(body):
         raise ValueError("先把图片加进来")
     save = str(body.get("save") or "").strip()
     lang = str(body.get("lang") or "").strip() or None
+    mode = str(body.get("mode") or "text").strip().lower()
+
+    if mode == "table":
+        try:
+            n_tab, path, engine, rows, note = F.ocr_table(paths, save_to=save or None)
+        except RuntimeError as exc:
+            raise ValueError(str(exc))
+        return {"log": f"[完成] {engine}把表格还原出来了：{note}，一共 {rows} 行，"
+                       f"存到 {path.name}。行列是照字的实际位置摆的，认错的字也在格子里，"
+                       f"打开核对一下。",
+                "text": "", "engine": engine, "ok": n_tab, "bad": 0,
+                "saved": str(path), "table": True}
+
     try:
         text, engine, n_ok, n_bad = F.ocr_text(paths, lang=lang, save_to=save or None)
     except RuntimeError as exc:
@@ -2518,6 +2595,25 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _url_alive(url: str) -> bool:
+    """锁里那个地址还真的有服务在听吗。
+
+    打包时如果不小心把 instance.lock 带进了安装包，里面记的是打包机上那个 pid 和地址。
+    万一这个 pid 在用户的机器上恰好被别的进程占着，_pid_alive 就会说有实例在跑，
+    于是程序不启动服务、直接把界面指到一个根本不存在的地址——用户看到的就是白屏。
+    所以拿到旧地址时必须真的连一下，连不上就当没有锁。
+    """
+    try:
+        from urllib.parse import urlparse
+        u = urlparse(url)
+        host = u.hostname or "127.0.0.1"
+        port = u.port or (443 if u.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=0.6):
+            return True
+    except Exception:
+        return False
+
+
 def _take_instance() -> str:
     """同一份程序只允许跑一个实例。
 
@@ -2530,7 +2626,7 @@ def _take_instance() -> str:
         pid, url = int(info.get("pid") or 0), (info.get("url") or "").strip()
     except Exception:
         info, pid, url = {}, 0, ""
-    if pid and url and _pid_alive(pid):
+    if pid and url and _pid_alive(pid) and _url_alive(url):
         return url
     try:
         lock.write_text(json.dumps({"pid": os.getpid(), "url": ""}),

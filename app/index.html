@@ -21,15 +21,32 @@
   var box = document.createElement("div");
   box.setAttribute("style", "position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;" +
     "background:#f6f8fa;color:#1a1f24;font:16px/1.9 'Microsoft YaHei',SimSun,sans-serif;padding:40px;");
+  // Win7 上没有 Edge（Chromium 版 Edge 从 Win10 才有），原来那个
+  // microsoft-edge: 按钮在 Win7 上点了什么都不会发生。按系统给对路：
+  // Win7 让装 Chrome 109（Google 官方给 Win7/8.1 的最后一个版本），其余系统才推 Edge。
+  var ua = navigator.userAgent || "";
+  var isWin7 = /Windows NT 6\.1/.test(ua);
+  var tip = isWin7
+    ? '功能本身没问题，是浏览器太旧。这台是 Windows 7，系统自带的 IE 带不动界面 —— 装一个 Chrome 就行（109 是官方给 Win7 的最后一版，装好就能用）。'
+    : '功能本身没问题，是浏览器的内核版本太低（需要 Edge / Chrome 80 以上）。换个浏览器打开同一个地址就好。';
+  var act = isWin7
+    ? '<a href="https://www.google.cn/chrome/" target="_blank" ' +
+      'style="display:inline-block;background:#12a594;color:#fff;text-decoration:none;' +
+      'padding:10px 20px;border-radius:8px;font-weight:600">打开 Chrome 下载页</a>' +
+      '<div style="margin-top:10px;font-size:13px;color:#5b6570;line-height:1.8">' +
+      '注意：官方下载页现在只给最新版，最新版装不上 Win7。要装的是 <b>109.0.5414.120</b> 这一版（Google 给 Win7 的最后版本）。' +
+      '下载页若只给新版，就在搜索框里搜「Chrome 109.0.5414.120 离线安装包」，或让单位管电脑的人装。' +
+      '<br>装好后重新双击程序，它会自己找到 Chrome，不会再弹这一页。</div>'
+    : '<a href="microsoft-edge:' + src + '" style="display:inline-block;background:#12a594;color:#fff;' +
+      'text-decoration:none;padding:10px 20px;border-radius:8px;font-weight:600">用 Edge 打开</a>';
   box.innerHTML = '<div style="max-width:680px;margin:0 auto">' +
     '<div style="font-size:22px;font-weight:700;margin-bottom:6px">这个浏览器太旧，界面开不出来</div>' +
-    '<div style="color:#5b6570;margin-bottom:22px">功能本身没问题，是浏览器的内核版本太低（需要 Edge / Chrome 80 以上）。换个浏览器打开同一个地址就好。</div>' +
+    '<div style="color:#5b6570;margin-bottom:22px">' + tip + '</div>' +
     '<div style="background:#fff;border:1px solid #dfe4ea;border-radius:10px;padding:16px;margin-bottom:18px">' +
-    '<div style="font-size:13px;color:#5b6570;margin-bottom:8px">把下面这个地址复制出来，粘到 Edge 或 Chrome 的地址栏：</div>' +
+    '<div style="font-size:13px;color:#5b6570;margin-bottom:8px">地址是这个，装好浏览器后粘进地址栏也能开：</div>' +
     '<div id="ftb-url" style="font:15px/1.6 Consolas,monospace;word-break:break-all;user-select:all">' + src + '</div>' +
     '</div>' +
-    '<div><a href="microsoft-edge:' + src + '" style="display:inline-block;background:#12a594;color:#fff;' +
-    'text-decoration:none;padding:10px 20px;border-radius:8px;font-weight:600">用 Edge 打开</a></div>' +
+    '<div>' + act + '</div>' +
     '<div style="margin-top:20px;font-size:13px;color:#8b949e">窗口先别关，它是后台服务；关掉服务就停了。</div>' +
     '</div>';
   var mount = function () { try { document.body.appendChild(box); } catch (e) {} };
@@ -118,7 +135,7 @@
 <aside class="rail">
   <div class="brand">
     <img class="logo" src="icon.png" alt="">
-    <div class="brand-txt"><b>FileToolbox</b><span id="ver" class="ver-btn" title="点开看说明">v1.2.4</span></div>
+    <div class="brand-txt"><b>FileToolbox</b><span id="ver" class="ver-btn" title="点开看说明">v1.3</span></div>
   </div>
 
   <p class="nav-label" id="recent-label">最近用过</p>
@@ -130,13 +147,11 @@
     <a class="nav-item" data-page="vault"><svg><use href="#i-vault"/></svg>加密保险柜</a>
     <a class="nav-item" data-page="arc"><svg><use href="#i-unzip"/></svg>压缩解压</a>
     <a class="nav-item" data-page="convert"><svg><use href="#i-audio"/></svg>格式转换</a>
-    <a class="nav-item" data-page="img"><svg><use href="#i-img"/></svg>图片处理</a>
     <a class="nav-item" data-page="ocr"><svg><use href="#i-text"/></svg>文字识别</a>
 
     <p class="nav-label">更多</p>
     <a class="nav-item" data-page="split"><svg><use href="#i-split"/></svg>拆分</a>
     <a class="nav-item" data-page="fill"><svg><use href="#i-table"/></svg>表格互填</a>
-    <a class="nav-item" data-page="text"><svg><use href="#i-text"/></svg>文本编码</a>
     <a class="nav-item" data-page="compare"><svg><use href="#i-diff"/></svg>文件对比</a>
     <a class="nav-item" data-page="scan"><svg><use href="#i-scan"/></svg>文件夹扫描</a>
     <a class="nav-item" data-page="settings"><svg><use href="#i-gear"/></svg>设置</a>
@@ -357,22 +372,32 @@
         <label class="field">
           <span>左边（原稿）</span>
           <div class="row">
-            <input id="cp-a" type="text" placeholder="Word / Excel / PDF，点右边选">
-            <button class="btn ghost" data-pick="files" data-target="cp-a" data-ext="docx,doc,xlsx,xls,csv,pdf">选择</button>
+            <input id="cp-a" type="text" placeholder="Word / Excel / PDF / 文本，点右边选">
+            <button class="btn ghost" data-pick="files" data-target="cp-a" data-ext="docx,doc,xlsx,xls,csv,pdf,txt,md,log,ini">选择</button>
           </div>
         </label>
         <label class="field">
           <span>右边（改后的）</span>
           <div class="row">
             <input id="cp-b" type="text" placeholder="跟左边得是同一种文件">
-            <button class="btn ghost" data-pick="files" data-target="cp-b" data-ext="docx,doc,xlsx,xls,csv,pdf">选择</button>
+            <button class="btn ghost" data-pick="files" data-target="cp-b" data-ext="docx,doc,xlsx,xls,csv,pdf,txt,md,log,ini">选择</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>出什么</span>
+          <div class="row">
+            <select id="cp-style">
+              <option value="mark">标注版：差异直接画在原文件上（推荐）</option>
+              <option value="report">差异清单：一张表列清每一处</option>
+              <option value="both">两份都要</option>
+            </select>
           </div>
         </label>
         <div class="row gap">
           <button class="btn primary" data-run="compare"><svg><use href="#i-play"/></svg>开始对比</button>
-          <span class="hint">不预览，直接出一份差异报告</span>
+          <span class="hint">出来的是一份同类型的文件，不是一堆说明</span>
         </div>
-        <div class="hint-line">Word 报「第几行」，Excel 报「Sheet!单元格」（如 明细!A1），PDF 报「第几页第几行」；每处都写清原来是什么、现在是什么，报告里左红右绿。报告落在左边文件旁边。</div>
+        <div class="hint-line">标注版把差异画在原文件上：红＝改后缺了（原稿有），绿＝改后多了，蓝＝整处不同（亮出原稿那个值），灰＝空格（写成「空格」两个字）。Word 写成 Word 自己的修订，能在「审阅」里直接接受或拒绝，每处还挂一条批注写着原稿是什么；Excel 逐字符上色并带批注；PDF 在原页面用彩色框圈出差异行，扫描件没有文字层框不出来，会明说。页眉页脚和页码自动跳过。</div>
       </div>
     </section>
 
@@ -392,10 +417,8 @@
         </div>
         <div class="row gap" style="margin-top:12px;align-items:center">
           <button class="btn ghost" data-run="manifest"><svg><use href="#i-file"/></svg>导出文件清单</button>
-          <label class="check"><input id="mf-hash" type="checkbox" checked>
-            带上校验值（能证明文件没被改过，慢一点）</label>
         </div>
-        <div class="hint-line">清单是一张 CSV：相对路径、大小、修改时间、（可选）SHA-256。存到扫描目录旁边，可以直接用 Excel 打开。</div>
+        <div class="hint-line">清单是一张 CSV：相对路径、大小、修改时间。存到扫描目录旁边，可以直接用 Excel 打开。</div>
       </div>
       <div class="card" id="scan-hold">
         <div class="empty"><svg><use href="#i-scan"/></svg>
@@ -470,108 +493,6 @@
       </div>
     </section>
 
-    <!-- 图片处理 -->
-    <section class="page" id="p-img">
-      <div class="seg">
-        <button class="seg-btn is-on" data-itab="conv">转格式 / 改尺寸</button>
-      </div>
-      <div class="subpage is-on" id="im-conv">
-      <div class="card">
-        <div class="row between">
-          <span class="cap">图片 <b id="im-count">0</b></span>
-          <div class="row gap">
-            <span class="kindtag" id="im-kind" hidden></span>
-            <span class="kindtag" id="im-size" hidden></span>
-            <button class="btn ghost" id="im-add">添加图片</button>
-            <button class="btn ghost" id="im-dir">添加文件夹</button>
-            <button class="btn ghost" id="im-clear">清空</button>
-          </div>
-        </div>
-        <p class="empty" id="im-empty">把图片或整个文件夹加进来，结果另存到旁边，不动原图。</p>
-        <ul class="orderlist" id="im-list"></ul>
-      </div>
-
-      <div class="card">
-        <div class="row top-row">
-          <label class="field grow"><span>转成</span>
-            <select id="im-to">
-              <option value="jpg">JPG</option>
-              <option value="png">PNG</option>
-              <option value="bmp">BMP</option>
-              <option value="gif">GIF</option>
-              <option value="tif">TIF</option>
-              <optgroup class="mg-only" label="ImageMagick 扩展（装了才显示）" disabled hidden>
-                <option value="webp">WEBP</option>
-                <option value="psd">PSD</option>
-                <option value="tga">TGA</option>
-                <option value="dds">DDS</option>
-                <option value="ico">ICO</option>
-                <option value="exr">EXR</option>
-                <option value="hdr">HDR</option>
-              </optgroup>
-            </select>
-          </label>
-          <label class="field grow"><span>最长边像素</span>
-            <input id="im-side" type="number" min="0" step="100" value="0" placeholder="0">
-          </label>
-          <label class="field grow"><span>质量 <b id="im-qv">88</b></span>
-            <input id="im-q" type="range" min="1" max="100" value="88">
-          </label>
-        </div>
-        <div class="row gap">
-          <button class="btn primary" data-run="img"><svg><use href="#i-play"/></svg>开始处理</button>
-          <span class="hint" id="im-est">转好的放在原文件夹旁边的「转为…」里，不动原图</span>
-        </div>
-      </div>
-      </div><!-- /im-conv -->
-
-    </section>
-
-    <!-- 文字识别（图片 / PDF 都认） -->
-    <section class="page" id="p-ocr">
-      <div class="subpage is-on" id="im-ocr">
-        <div class="card result">
-          <div class="card-head">
-            <b>要识别的东西 <span class="count" id="oc-count">0</span></b>
-            <div class="row gap">
-              <button class="btn ghost" id="oc-add"><svg><use href="#i-file"/></svg>添加文件</button>
-              <button class="btn ghost" id="oc-adddir"><svg><use href="#i-folder"/></svg>添加文件夹</button>
-              <button class="btn tiny" id="oc-clear">清空</button>
-            </div>
-          </div>
-          <p class="empty" id="oc-empty">图片（扫描件、截图、拍的照）和 PDF 都行，直接拖进来也可以。PDF 有文字层的直接抽字，扫描件按页认。原文件不动。</p>
-          <p class="hint" id="oc-engine" hidden></p>
-          <ul class="orderlist" id="oc-list"></ul>
-        </div>
-
-        <div class="card">
-          <div class="row top-row">
-            <label class="field grow"><span>结果存一份到哪（可留空）</span>
-              <div class="row">
-                <input id="oc-save" type="text" placeholder="留空就只在页面上看，不落地">
-                <button class="btn ghost" data-pick="folder" data-target="oc-save">选择</button>
-              </div>
-            </label>
-          </div>
-          <div class="row gap">
-            <button class="btn primary" data-run="ocr"><svg><use href="#i-play"/></svg>开始识别</button>
-            <span class="hint" id="oc-hint"></span>
-          </div>
-        </div>
-
-        <div class="card" id="oc-result-card" hidden>
-          <div class="card-head">
-            <b>识别出来的文字</b>
-            <div class="row gap">
-              <button class="btn tiny" id="oc-copy">复制</button>
-            </div>
-          </div>
-          <textarea id="oc-result" class="ocr-text" spellcheck="false" data-xw="1" placeholder="识别完字会出现在这里"></textarea>
-        </div>
-      </div>
-    </section>
-
-    <!-- 保险柜 -->
     <section class="page" id="p-vault">
       <div class="seg">
         <button class="seg-btn is-on" data-vtab="lock">锁起来</button>
@@ -582,7 +503,7 @@
         <div class="field">
           <span>要锁的文件或文件夹</span>
           <div class="row">
-            <input id="v-paths" type="text" autocomplete="off" placeholder="一个文件夹，整棵目录一起锁">
+            <textarea id="v-paths" rows="2" placeholder="一个文件夹，整棵目录一起锁；拖多个会一行一个"></textarea>
             <button class="btn ghost" data-pick="folder" data-target="v-paths">选文件夹</button>
             <button class="btn ghost" data-pick="files" data-target="v-paths">选文件</button>
           </div>
@@ -641,6 +562,8 @@
       <div class="seg">
         <button class="seg-btn is-on" data-ctab="audio">音乐 / 视频</button>
         <button class="seg-btn" data-ctab="topdf">文档转 PDF</button>
+        <button class="seg-btn" data-ctab="img">图片处理</button>
+        <button class="seg-btn" data-ctab="text">乱码转码</button>
       </div>
       <div class="subpage is-on" id="cv-audio">
       <div class="card result">
@@ -722,6 +645,135 @@
         </div>
       </div>
       </div>
+    <div class="subpage" id="cv-img">
+      <div class="card">
+        <div class="row between">
+          <span class="cap">图片 <b id="im-count">0</b></span>
+          <div class="row gap">
+            <span class="kindtag" id="im-kind" hidden></span>
+            <span class="kindtag" id="im-size" hidden></span>
+            <button class="btn ghost" id="im-add">添加图片</button>
+            <button class="btn ghost" id="im-dir">添加文件夹</button>
+            <button class="btn ghost" id="im-clear">清空</button>
+          </div>
+        </div>
+        <p class="empty" id="im-empty">把图片或整个文件夹加进来，结果另存到旁边，不动原图。</p>
+        <ul class="orderlist" id="im-list"></ul>
+      </div>
+
+      <div class="card">
+        <div class="row top-row">
+          <label class="field grow"><span>转成</span>
+            <select id="im-to">
+              <option value="jpg">JPG</option>
+              <option value="png">PNG</option>
+              <option value="bmp">BMP</option>
+              <option value="gif">GIF</option>
+              <option value="tif">TIF</option>
+              <optgroup class="mg-only" label="ImageMagick 扩展（装了才显示）" disabled hidden>
+                <option value="webp">WEBP</option>
+                <option value="psd">PSD</option>
+                <option value="tga">TGA</option>
+                <option value="dds">DDS</option>
+                <option value="ico">ICO</option>
+                <option value="exr">EXR</option>
+                <option value="hdr">HDR</option>
+              </optgroup>
+            </select>
+          </label>
+          <label class="field grow"><span>最长边像素</span>
+            <input id="im-side" type="number" min="0" step="100" value="0" placeholder="0">
+          </label>
+          <label class="field grow"><span>质量 <b id="im-qv">88</b></span>
+            <input id="im-q" type="range" min="1" max="100" value="88">
+          </label>
+        </div>
+        <div class="row gap">
+          <button class="btn primary" data-run="img"><svg><use href="#i-play"/></svg>开始处理</button>
+          <span class="hint" id="im-est">转好的放在原文件夹旁边的「转为…」里，不动原图</span>
+        </div>
+      </div>
+      </div>
+        <div class="subpage" id="cv-text">
+      <div class="card">
+        <div class="row between">
+          <span class="cap">文本文件 <b id="tx-count">0</b></span>
+          <div class="row gap">
+            <button class="btn ghost" id="tx-add">添加文件</button>
+            <button class="btn ghost" id="tx-clear">清空</button>
+          </div>
+        </div>
+        <div class="empty" id="tx-empty">
+          <svg><use href="#i-text"/></svg>
+          <b>把文本文件拖进来，先告诉你它是啥编码</b>
+          <span class="tx-ext">txt · csv · tsv · log · md · json · xml · yml · ini · conf · srt · ass · vtt · html · sql · bat · cmd · ps1 · sh · py</span>
+        </div>
+        <ul class="orderlist" id="tx-list"></ul>
+        <div class="row between" id="tx-sum-row" hidden>
+          <span class="cap" id="tx-sum"></span>
+        </div>
+        <p class="hint">放进来就看懂它是怎么了：要修的，由程序判断该转成什么，不用你选编码。原件先备份成 .bak，转坏了还能拿回来。</p>
+
+        <div class="row gap">
+          <button class="btn primary" data-run="text"><svg><use href="#i-play"/></svg>一键修好</button>
+        </div>
+      </div>
+    </div>
+
+    </section>
+
+    <!-- 文字识别 -->
+    <section class="page" id="p-ocr">
+      <div class="subpage is-on" id="im-ocr">
+        <div class="card result">
+          <div class="card-head">
+            <b>要识别的东西 <span class="count" id="oc-count">0</span></b>
+            <div class="row gap">
+              <button class="btn ghost" id="oc-add"><svg><use href="#i-file"/></svg>添加文件</button>
+              <button class="btn ghost" id="oc-adddir"><svg><use href="#i-folder"/></svg>添加文件夹</button>
+              <button class="btn tiny" id="oc-clear">清空</button>
+            </div>
+          </div>
+          <p class="empty" id="oc-empty">图片（扫描件、截图、拍的照）和 PDF 都行，直接拖进来也可以。PDF 有文字层的直接抽字，扫描件按页认。原文件不动。</p>
+          <p class="hint" id="oc-engine" hidden></p>
+          <ul class="orderlist" id="oc-list"></ul>
+        </div>
+
+        <div class="card">
+          <label class="field">
+            <span>出成什么</span>
+            <div class="row">
+              <select id="oc-mode">
+                <option value="text">一段文字（好复制、好改）</option>
+                <option value="table">一张表格（按字的位置还原行列，存成 Excel）</option>
+              </select>
+            </div>
+          </label>
+          <div class="hint-line" id="oc-mode-tip" hidden>表格是照字的位置摆的：同一横排的落一行，左边对得齐的落一列。没有框线的扫描件也能还原，但斜着扫歪了会错位。</div>
+          <div class="row top-row">
+            <label class="field grow"><span>结果存一份到哪（可留空）</span>
+              <div class="row">
+                <input id="oc-save" type="text" placeholder="留空就只在页面上看，不落地">
+                <button class="btn ghost" data-pick="folder" data-target="oc-save">选择</button>
+              </div>
+            </label>
+          </div>
+          <div class="row gap">
+            <button class="btn primary" data-run="ocr"><svg><use href="#i-play"/></svg>开始识别</button>
+            <span class="hint" id="oc-hint"></span>
+          </div>
+        </div>
+
+        <div class="card" id="oc-result-card" hidden>
+          <div class="card-head">
+            <b>识别出来的文字</b>
+            <div class="row gap">
+              <button class="btn tiny" id="oc-copy">复制</button>
+            </div>
+          </div>
+          <textarea id="oc-result" class="ocr-text" spellcheck="false" data-xw="1" placeholder="识别完字会出现在这里"></textarea>
+        </div>
+      </div>
     </section>
 
     <!-- 拆分 -->
@@ -742,14 +794,22 @@
             </div>
           </div>
           <div class="row top-row">
-            <label class="field grow"><span>只抽这些页</span>
+            <label class="field grow"><span>怎么拆</span>
+              <select id="sp-mode">
+                <option value="auto">智能：先按目录书签，没有就按页面标题</option>
+                <option value="bookmark">只按目录书签（PDF 左侧那个大纲）</option>
+                <option value="heading">只按页面开头标题（第X章、一、附件1）</option>
+                <option value="pages">老办法：按页数 / 抽指定页</option>
+              </select>
+            </label>
+            <label class="field grow" id="sp-pages-field" hidden><span>只抽这些页</span>
               <input id="sp-pages" type="text" placeholder="1-3,7,10-12">
             </label>
-            <label class="field grow"><span>每 N 页一份</span>
+            <label class="field grow" id="sp-every-field" hidden><span>每 N 页一份</span>
               <input id="sp-every" type="number" min="1" value="1">
             </label>
           </div>
-          <div class="hint-line">加密的 PDF 不用先填密码，开始拆的时候会自己弹出来问。</div>
+          <div class="hint-line" id="sp-tip">智能拆分：有目录书签就用书签（作者标的，分到哪页就是哪页）；没书签就看每页最开头有没有「第一章」「一、」「附件1」「北漠篇《水光之断》」这类标题。拆之前会把认出来的断开点列出来。想按页数均分或只抽几页，选最后那个「老办法」。</div>
           <label class="field"><span>拆到哪个文件夹</span>
             <div class="row">
               <input id="sp-out" type="text" placeholder="可留空">
@@ -767,7 +827,7 @@
           <div class="field">
             <span>要拆的 Word</span>
             <div class="row">
-              <input id="ws-file" type="text" placeholder="一个 .docx">
+              <textarea id="ws-file" rows="1" placeholder="要拆的 .docx（可以多选，各拆各的）"></textarea>
               <button class="btn ghost" data-pick="files" data-ext="docx" data-target="ws-file">选择</button>
             </div>
           </div>
@@ -786,7 +846,7 @@
               <input id="ws-marker" type="text" placeholder="拆分">
             </label>
           </div>
-          <div class="hint-line" id="ws-tip">智能识别会找：大号字标题、第一卷/第二章、附件1、页码重新从 1 开始、反复出现的同结构表格表头。</div>
+          <div class="hint-line" id="ws-tip">智能识别会找：大号字标题、第一卷/第二章、北漠篇《水光之断》这类篇名、附件1、页码重新从 1 开始、反复出现的同结构表格表头。</div>
           <label class="field"><span>拆到哪个文件夹</span>
             <div class="row">
               <input id="ws-out" type="text" placeholder="留空就放原文件旁边的「xxx_拆分」">
@@ -811,6 +871,7 @@
           <div class="row top-row">
             <label class="field grow"><span>怎么拆</span>
               <select id="xs-mode">
+                <option value="auto">智能：自动认空行分段、自动挑分组列</option>
                 <option value="col">按某一列的值：一个值一份</option>
                 <option value="rows">按每 N 行一份</option>
                 <option value="sheet">按工作表：一张表一份</option>
@@ -826,7 +887,7 @@
               <input id="xs-header" type="number" min="0" value="1">
             </label>
           </div>
-          <div class="hint-line" id="xs-tip">按列拆最常用：部门台账、按月份流水，一个值出一个文件，表头每份都带着。</div>
+          <div class="hint-line" id="xs-tip">智能拆分按这个顺序找「哪里是另一份」：① 标题行（大字号、加粗、整行合并那种）② 每份开头插的图片 ③ 重复出现的表头 ④ 每段开头同样的文字（比如都从「合同编号：」起头）⑤ 部门、类别、月份这类列的值 ⑥ 最后才看空行——空行只是排版习惯，不一定代表分页。按哪条拆的会写在运行记录里，拆完扫一眼对不对。</div>
           <label class="field"><span>拆到哪个文件夹</span>
             <div class="row">
               <input id="xs-out" type="text" placeholder="留空就放原文件旁边的「xxx_拆分」">
@@ -907,59 +968,7 @@
       </div>
     </section>
 
-    <!-- 文本编码 -->
-    <section class="page" id="p-text">
-      <div class="card">
-        <div class="row between">
-          <span class="cap">文本文件 <b id="tx-count">0</b></span>
-          <div class="row gap">
-            <button class="btn ghost" id="tx-add">添加文件</button>
-            <button class="btn ghost" id="tx-clear">清空</button>
-          </div>
-        </div>
-        <div class="empty" id="tx-empty">
-          <svg><use href="#i-text"/></svg>
-          <b>把文本文件拖进来，先告诉你它是啥编码</b>
-          <span class="tx-ext">txt · csv · tsv · log · md · json · xml · yml · ini · conf · srt · ass · vtt · html · sql · bat · cmd · ps1 · sh · py</span>
-        </div>
-        <ul class="orderlist" id="tx-list"></ul>
-        <div class="row between" id="tx-sum-row" hidden>
-          <span class="cap" id="tx-sum"></span>
-        </div>
-        <div class="row top-row">
-          <label class="field grow"><span>转成</span>
-            <select id="tx-to">
-              <optgroup label="推荐">
-                <option value="utf-8-sig">UTF-8 带 BOM（Excel 双击不乱码）</option>
-                <option value="utf-8">UTF-8 无 BOM（程序、网页）</option>
-              </optgroup>
-              <optgroup label="简体中文老格式">
-                <option value="gb18030">GB18030（GBK 的超集，字最全）</option>
-                <option value="gbk">GBK（老版 Windows 简体）</option>
-              </optgroup>
-              <optgroup label="其它">
-                <option value="big5">BIG5（港澳台繁体 · 简体字会丢）</option>
-                <option value="utf-16-le">UTF-16 LE</option>
-                <option value="utf-16-be">UTF-16 BE</option>
-                <option value="cp1252">Windows-1252（西欧）</option>
-                <option value="latin-1">Latin-1</option>
-                <option value="cp936">CP936</option>
-              </optgroup>
-            </select>
-          </label>
-          <label class="field grow"><span>换行</span>
-            <select id="tx-nl">
-              <option value="lf">LF（类 Unix）</option>
-              <option value="crlf">CRLF（Windows）</option>
-            </select>
-          </label>
-        </div>
-        <p class="hint">拖进来就把编码报给你了，不用点。下面这个按钮才动文件：按你选的编码写回去，原件先备份成 .bak。</p>
-        <div class="row gap">
-          <button class="btn primary" data-run="text"><svg><use href="#i-play"/></svg>写回文件</button>
-        </div>
-      </div>
-    </section>
+    
 
     <!-- 本机状况 -->
     <!-- 环境自检：只管这台机器能不能正常跑起来 -->
@@ -1160,8 +1169,58 @@
         <div class="doc-help">优化意见或寻求帮助：<a class="mail" href="mailto:izacre@163.com" data-mail="izacre@163.com">izacre@163.com</a></div>
         <p>双击就用，关掉窗口就结束。</p>
 
+        <h3>1.3</h3>
+        <ul>
+          <li><b>修：保险柜「压缩」之后柜子解不开，报「校验不通过」</b>。压缩时按<b>明文长度</b>去读密文，而密文是补齐过的、长度记录在另一个字段里，于是每条都少拷几个字节，压完就成坏柜子——打开看着还在，解到具体文件才报校验失败。现在按密文长度拷，压一次、连压两次都逐字节还原。已经压坏的柜子救不回来，重建一个就好；老版本建的柜子新版照常能开。</li>
+          <li><b>新：老浏览器也能正常显示</b>。Chrome 84 以前、Safari 14.1 以前的版本不支持 flex 的 gap 间距，界面会挤在一起。现在补了一层兜底：浏览器支持 gap 就完全不受影响，不支持才用外边距把间距顶上去。加上原有的旧内核 flex 布局补丁，老机器打开也是正常排版。</li>
+          <li><b>改：Word 标注不再写修订标记，直接给字上色</b>。上一版用的是 Word 修订，可 Word 一开「显示标记」，颜色就由它自己定（默认按作者着色，全按红色显示），红绿区分全被盖掉，还多出一堆「某某 删除:」的批注框。现在不算修订：<b>红字+删除线+浅红底</b>=原稿有、改后没有；<b>绿字+下划线+浅绿底</b>=改后新增；蓝字=整处不同。不用开任何视图设置，打开就能看出哪多哪少。</li>
+          <li><b>修：只是换了个位置的段落，被整段标成删除</b>。段落是按顺序两两配对的，一段内容没改、只挪到了别处，就会被硬配给对面那一段，两边一比完全不同，于是整段刷红。现在同一段文字只要两边都在，就当作没变，只有真正多出来或少掉的才标。</li>
+          <li><b>修：加密多个文件时把它们粘成了一个路径，报「找不到」</b>。保险柜那栏的路径框原本是单行输入框，而多行路径是一次写进去的，换行被单行框吞掉，`D:\...\a` 和 `D:\...\b` 粘成了 `...aD:\...b`。现在换成多行框，一行一个。</li>
+          <li><b>修：解锁完成的提示只说了一个文件名</b>。整个柜子解出来，弹窗却写「已写出：某个.dll」，看着像只解出一个文件。现在最后给一句汇总：共几个文件、合计多大、落到哪个目录。</li>
+          <li><b>修：运行记录收起的那一行停在上一条错误上，不显示最新结果</b>。现在按时间取最后一条；新出现的错误也不会被旧结果盖住。</li>
+          <li><b>修：上一版把解压超时砍到 10 分钟，几个 G 的包会被中途掐断</b>。上一版为了治「7z 一直转没反应」，把等待上限从 30 分钟缩到 10 分钟，顺带把大包的正常解压也一起判了失败——这属于修一个坏一个。现在等待时限回到 30 分钟，而「看着像卡死」改用另一种方式解决：状态栏每秒显示已用时间、运行记录一开工就写「解压中…」，再加上超时后连 7zr 一起收掉，不会再出现默默转半小时也不收手的情况。</li>
+          <li><b>修：一次拆多份时，中间一份出错会让后面几份一起停</b>。现在每份单独结算，失败的记下原因接着拆下一份，不会因为一个坏文件把整批拖住。</li>
+        </ul>
+        <h3>1.2.7</h3>
+        <ul>
+          <li><b>修：Word 对比只会出「差异清单」，选了标注版也不给</b>。上一版标注版要靠 python-docx，而包里根本没带它（也没带它依赖的 lxml），一 import 就失败，悄悄退回差异清单，界面上还看不出为什么。现在改成直接用标准库改 docx 里的 XML，不依赖任何外部库，三个平台都一样能出标注。（1.2.8 起改为直接上色，不再写修订标记。）</li>
+          <li><b>修：拆分只拆第一份</b>。一次拖两个 .docx 进去，程序只拿了第一个，第二份等于白拖；拆出来的份数看着就像「两份变三份」。现在拖几个拆几个，多份时各自落在自己的「原本文件名_拆分」文件夹里，不会互相覆盖。</li>
+          <li><b>修：两个篇名紧挨着时，会拆出一个只有标题的空壳文件</b>。「北漠篇」后面直接跟着「极地篇」、中间一个字都没有，原来会把「北漠篇」单独切成一份空文档。现在这种碎片并入上一份，不再单独成文。</li>
+          <li><b>新：拖放位置决定它是什么</b>。批量处理页里，把 Excel 丢在「也可以把 Excel 拖到这一行」上 = 当名单按表改名，丢在别处 = 当成一个待改名的普通文件。拖到那一行上方时它会亮起来，松手前就知道会发生什么。</li>
+          <li><b>新：预览行末尾加了「×」</b>。哪一条加错了单独剔掉就行，不用整批重来；剔掉的不影响磁盘上的文件，重新扫同一个文件夹也不会再冒出来。手改过的名字在剔掉一条、序号重排时会保留。</li>
+          <li><b>修：右下角「运行记录」停在上一件事，不显示这一次</b>。点完按钮到出结果之间那几秒，那行字一动不动，看着像没反应。现在一开工就换成「拆分中…」「解压中…」，做完再换成结果。</li>
+          <li><b>修：解压 7z 时界面一直「正在跑」，像卡死</b>。三个原因叠在一起：解压是同步等待，界面上没有任何进度，大包一等就是几分钟；等压缩软件的超时设成了 30 分钟，真卡住也迟迟不收手；没密码时还硬塞了一个空密码参数，7-Zip 会当成「请从键盘输入密码」而去等输入。现在空密码不再塞参数、超时缩到 10 分钟并且超时会把 7zr 一起收掉，状态栏每秒显示已用时间，看得见它在走。</li>
+          <li><b>修：保险柜「压缩」一次之后，密码和恢复码全失效、柜子再也打不开</b>。压缩时只抄了版本号、盐、轮数三样，把密钥算法（scrypt）和恢复码那两样丢了，于是 scrypt 柜子被当成老式 PBKDF2 柜子去开。现在整份柜子头原样保留。已经压坏的老柜子救不回来，重建一个就好。</li>
+          <li><b>改：保险柜每次操作都白等一遍密钥派生</b>。建柜、放东西、压缩都是「先开一次柜、再做正事」，而做正事那步又把柜子重开了一遍——scrypt 是故意做贵的（64MB 内存、几十万轮，防暴力破解），一次 1~3 秒，重复跑就是纯等。现在一次操作只派生一次，建柜 + 放文件从两遍降成一遍。</li>
+          <li><b>修：Excel 合并、填进已有模板报「表头不对」</b>。读表时把单元格坐标 A1 当成了列号，数字 1 也被算进去，A1 算成第 11 列、B1 算成第 37 列，于是表头前面全是空列、列全错位。改成只认字母，A1 回到第 1 列。</li>
+        </ul>
+        <h3>1.2.6</h3>
+        <ul>
+          <li><b>修：加密保险柜这一页不显示</b>。上一版打开是空白，选文件、设密码这些控件全不在。这一版整页回来了，锁起来、打开柜子两个子页都在。</li>
+          <li><b>修：点「扫描」直接报错</b>。上一版点下去弹一句英文 NameError，报告出不来。现在正常扫、正常出报告。</li>
+          <li><b>修：图片转文字还原的表格，字序会串</b>。「部门必须」被排成「部必须门」，原因是按词框的左边缘排队。改成按字的中线排，顺序跟原图一致。</li>
+          <li><b>修：点解压半天没反应</b>。以前为了找本机装的压缩软件，会把 A 到 Z 每个盘符挨个摸一遍；光驱没放盘、网络盘断线时，摸一个就要卡几十秒，看起来就像死住了。现在先问系统这个盘是什么类型，只碰本地硬盘。</li>
+          <li><b>修：Linux 上装了识别引擎却认不到</b>。在麒麟上用 apt 装好 Tesseract，程序以前只认包里自带的那份。现在系统里装好的也能直接用。</li>
+          <li><b>改：浏览器太旧的提示页</b>。Win7 上根本没有 Edge，原来那个「用 Edge 打开」按钮点了不会有任何反应。现在按系统给对的指引：Win7 直接告诉你要装哪个版本的 Chrome。</li>
+        </ul>
+
+        <h3>1.2.5</h3>
+        <ul>
+          <li><b>图片转文字能还原表格</b>。按每个字在图上的实际位置排出行列，出来的是表，不是一大段挤在一起的文字。</li>
+          <li><b>智能拆分优先认标题</b>。先看 PDF 书签、再看页首标题；都没有才按页数均分。不再一碰到空行就断，空行本身不算分页依据。</li>
+          <li><b>乱码转码不用自己选编码</b>。文件丢进去，自动判断它是被转错成什么码了、该换回哪种，点一下就还原，原件留 .bak。</li>
+          <li><b>格式转换菜单收拢</b>：「图片处理」并入子项，「乱码转码」单独成一页，标题栏不再一堆并列。</li>
+          <li><b>文件对比把空格也算差异</b>。少一个空格、多一个空格都算改动，标成灰色并写明「空格」两个字，肉眼看不见的地方不再漏掉。</li>
+        </ul>
+
         <h3>1.2.4</h3>
         <ul>
+          <li><b>改：文件对比出的是「标注版」，不再是清单</b>。以前给你一张表说「第几行改了」，还得自己回去找；现在直接出一份同类型文件，差异画在里面：<b>红＝改后缺了</b>（原稿有）、<b>绿＝改后多了</b>、<b>蓝＝整处不同</b>（亮出原稿那个值）、<b>灰＝空格</b>（写成「空格」两个字，不然肉眼看不见）。</li>
+          <li><b>Excel 标注精确到一个字符</b>。078 和 0785 只把多的那个 5 标绿，不会整格变色；每个改动格子挂一条批注，写着原稿是什么、改后是什么；插行删行整行标色，删掉的行补回原位置标红，不会一路错位。</li>
+          <li><b>Word 标注写成 Word 自己的修订</b>。打开就能在「审阅」里逐条接受或拒绝，作者是 ZACRE；每处改动还挂一条批注写着原稿原文。整段换掉的话按「删一段、增一段」标，不会一个字一个字标得看不出句子。</li>
+          <li><b>PDF 标注在原页面上画框</b>。有文字层的 PDF 直接按行框出色块（蓝＝改动、绿＝新增、红＝原稿有而改后没有），原排版一个字不动；页眉页脚和页码自动跳过。扫描件没有文字层，框不出来，会直接说明，不假装标了。</li>
+          <li><b>新增：文件对比支持纯文本</b>。.txt / .md / .log / .ini 也能比，GBK 老文本自动认编码，不会乱码。</li>
+
           <li><b>Win7、Server 2008 R2 能用</b>。解压不再依赖系统没有的 tar.exe，运行时换成 Python 3.8 并带上 C 运行库。</li>
           <li><b>没装 WebView2 的机器</b>改用系统浏览器打开，功能一样。</li>
           <li><b>修：服务起来了却没窗口</b>（之前「双击没反应」的原因）。</li>

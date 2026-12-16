@@ -50,3 +50,9 @@ url.txt
 boot.log
 drop.txt
 lang.txt
+
+# 三平台发布产物与构建工作目录，走 Releases 上传
+FileToolbox-*-linux-x86_64.tar.xz
+filetoolbox_*_loongarch64.deb
+.build/x86work/
+.build/debwork/

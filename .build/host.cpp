@@ -531,6 +531,8 @@ static BOOL open_modern_browser(const wchar_t *url) {
     return (INT_PTR)r > 32;
 }
 static double g_dpr = 0.0;         // 网页报上来的真实 devicePixelRatio
+static LONG g_last_over_x = -1, g_last_over_y = -1;
+static DWORD g_last_over_tick = 0;
 static bool g_dpi_aware = false;   // 进程是否真的被系统认成 DPI 感知
 
 static void apply_scale(HWND h);   // 定义在后面，构造函数里要用
@@ -552,7 +554,7 @@ static void send_flag(const wchar_t *json) {
     if (g_view) g_view->PostWebMessageAsJson(json);
 }
 
-static void send_drop(HDROP drop) {
+static void send_drop(HDROP drop, POINT pt, BOOL has_pt) {
     if (g_view) send_flag(L"{\"type\":\"drag-leave\"}");
     UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
     diag(L"Drop 命中，文件数=%u", (unsigned)n);
@@ -563,7 +565,13 @@ static void send_drop(HDROP drop) {
     wchar_t *cmd  = (wchar_t *)malloc(CAP * sizeof(wchar_t));
     if (!json || !cmd) { free(json); free(cmd); return; }
     size_t used = 0, cused = 0;
-    used += (size_t)swprintf_s(json + used, CAP - used, L"{\"type\":\"drop\",\"entries\":[");
+    if (has_pt) {
+        used += (size_t)swprintf_s(json + used, CAP - used,
+                  L"{\"type\":\"drop\",\"px\":%ld,\"py\":%ld,\"dpr\":%.3f,\"entries\":[",
+                  (long)pt.x, (long)pt.y, g_dpr > 0.0 ? g_dpr : 1.0);
+    } else {
+        used += (size_t)swprintf_s(json + used, CAP - used, L"{\"type\":\"drop\",\"entries\":[");
+    }
 
     for (UINT i = 0; i < n && used + 2048 < CAP; i++) {
         wchar_t path[MAX_PATH * 2];
@@ -600,7 +608,7 @@ static LRESULT CALLBACK drop_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_DROPFILES:
         diag(L"投递窗收到拖放");
-        send_drop((HDROP)w);
+        send_drop((HDROP)w, POINT{0, 0}, FALSE);
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -705,23 +713,37 @@ public:
         if (ok) { send_flag(L"{\"type\":\"drag-enter\"}"); diag(L"DragEnter 收到了"); }
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD *effect) override {
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL ptl, DWORD *effect) override {
         if (*effect & DROPEFFECT_COPY) *effect = DROPEFFECT_COPY;
+        // 把"当前拖到哪儿了"告诉页面：页面据此把「按表格改名」那一行点亮，
+        // 松开时才知道是想要"当名单"还是"当文件改名"。
+        POINT pt = { (LONG)ptl.x, (LONG)ptl.y };
+        if (g_hwnd) ScreenToClient(g_hwnd, &pt);
+        DWORD now = GetTickCount();
+        if (now - g_last_over_tick >= 40 && (pt.x != g_last_over_x || pt.y != g_last_over_y)) {
+            g_last_over_tick = now; g_last_over_x = pt.x; g_last_over_y = pt.y;
+            wchar_t buf[160];
+            swprintf_s(buf, L"{\"type\":\"drag-over\",\"px\":%ld,\"py\":%ld,\"dpr\":%.3f}",
+                       (long)pt.x, (long)pt.y, g_dpr > 0.0 ? g_dpr : 1.0);
+            if (g_view) send_flag(buf);
+        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DragLeave() override {
         send_flag(L"{\"type\":\"drag-leave\"}");
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Drop(IDataObject *data, DWORD, POINTL, DWORD *effect) override {
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject *data, DWORD, POINTL ptl, DWORD *effect) override {
         *effect = DROPEFFECT_NONE;
         if (!data) return S_OK;
+        POINT drop_pt = { (LONG)ptl.x, (LONG)ptl.y };
+        if (g_hwnd) ScreenToClient(g_hwnd, &drop_pt);
         FORMATETC fe = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
         STGMEDIUM st = {0};
         if (data->GetData(&fe, &st) == S_OK) {
             HDROP drop = (HDROP)GlobalLock(st.hGlobal);
             if (drop) {
-                send_drop(drop);
+                send_drop(drop, drop_pt, TRUE);
                 GlobalUnlock(st.hGlobal);
                 *effect = DROPEFFECT_COPY;
             }
@@ -1353,7 +1375,9 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // 跟 OLE 那套并行的老通道。哪个先到用哪个，两个都在就不会漏。
         HDROP drop = (HDROP)wp;
         diag(L"WM_DROPFILES 到了");
-        send_drop(drop);
+        POINT dpt = { 0, 0 };
+        BOOL got_pt = DragQueryPoint(drop, &dpt);
+        send_drop(drop, dpt, got_pt);
         DragFinish(drop);
         return 0;
     }

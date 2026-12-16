@@ -276,5 +276,12 @@
  "和后端的连接断了，关掉窗口重新双击 exe": "Lost the connection to the backend; close the window and double-click the exe again",
  "连不上": "Cannot connect",
  "本地服务没响应：": "Local service not responding: ",
- "当前压缩软件不支持勾选预览，直接点「开始解压」即可，单个文件会自动平铺到压缩包旁边": "This archiver cannot preview selected files; just click Extract all. A single file is placed next to the archive automatically."
+ "当前压缩软件不支持勾选预览，直接点「开始解压」即可，单个文件会自动平铺到压缩包旁边": "This archiver cannot preview selected files; just click Extract all. A single file is placed next to the archive automatically.",
+ "智能：先按目录书签，没有就按页面标题": "Smart: outline bookmarks first, then page headings",
+ "只按目录书签（PDF 左侧那个大纲）": "Outline bookmarks only (the panel on the left)",
+ "只按页面开头标题（第X章、一、附件1）": "Page headings only (Chapter X, 一、, Attachment 1)",
+ "老办法：按页数 / 抽指定页": "Manual: split by page count / extract pages",
+ "智能拆分：有目录书签就用书签（作者标的，分到哪页就是哪页）；没书签就看每页最开头有没有「第一章」「一、」「附件1」这类标题。拆之前会把认出来的断开点列出来。想按页数均分或只抽几页，选最后那个「老办法」。": "Smart splitting: uses the PDF outline when it has one (page breaks land exactly where the author put them); otherwise it looks at the first lines of each page for headings like Chapter 1, 一、, Attachment 1. The break points found are listed before anything is written. To split by page count or pick single pages, choose the last option.",
+ "智能：自动认空行分段、自动挑分组列": "Smart: split on blank rows, or auto-pick a grouping column",
+ "智能拆分：先用空行分段（表格里留空行的地方就是段界），没有空行就自动挑一列（部门、类别、月份这类），挑完会告诉你按哪一列拆的。表头每份都带着。": "Smart splitting: blank rows in the sheet mark where sections end; if there are none, it picks a grouping column automatically (department, category, month and the like) and tells you which one it used. The header row is repeated in every file."
 }

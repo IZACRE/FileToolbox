@@ -143,12 +143,22 @@ def stage_files():
     # 纯 Python 库：表格(openpyxl/et_xmlfile)、拼音(pypinyin)
     libs0 = STAGE / "pylibs"
     libs0.mkdir(exist_ok=True)
-    for name in ("openpyxl", "et_xmlfile", "pypinyin"):
+    for name in ("openpyxl", "et_xmlfile"):
         src = ROOT / "pylibs" / name
         if not src.is_dir():
             raise SystemExit(f"缺少 pylibs/{name}")
         shutil.copytree(src, libs0 / name,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # 自带的解压小工具：7zr 解 7z，UnRAR 解 rar，从此不要求系统装 7-Zip / WinRAR
+    tool_src = BUILD / "x86work" / "tools"
+    tool_dst = STAGE / "tool"
+    tool_dst.mkdir(exist_ok=True)
+    for name in ("7zr.exe", "UnRAR.exe"):
+        src = tool_src / name
+        if not src.is_file():
+            raise SystemExit(f"缺少自带解压工具 {src}")
+        shutil.copy2(src, tool_dst / name)
+    log("自带解压工具：7zr.exe + UnRAR.exe")
     (STAGE / "使用说明.txt").write_text(NOTE, "utf-8")
 
     # 界面内核：窗口靠它渲染，启动时从缓存目录加载
@@ -156,10 +166,16 @@ def stage_files():
 
     app_dst = STAGE / "app"
     app_dst.mkdir()
-    for name in ("server.py", "index.html", "style.css", "app.js", "i18n.js",
-                 "langbtn.js", "polyfills.js", "audio.py", "video.py", "icon.png",
-                 "style.compat.css"):
-        shutil.copy2(ROOT / "app" / name, app_dst / name)
+    # 整个 app 目录搬过去，不再手写文件名清单。
+    # 写死清单的教训：新增的 style.flat.css 就被漏了，打出来的包静默少文件。
+    _app_src = ROOT / "app"
+    for _p in sorted(_app_src.iterdir()):
+        _n = _p.name
+        if _n in ("instance.lock", "url.txt", "lang.txt", "en", "tool",
+                  "ffmpeg", "ffprobe", "fflib", "__pycache__"):
+            continue          # 运行时产物与外部引擎单独处理
+        if _p.is_file():
+            shutil.copy2(_p, app_dst / _n)
     # 英文界面是打包时生成好的静态页，不是运行时翻的
     # 英文页同样是现代写法，打包前降到 ES5，老内核才能跑
     transpile_es5(ROOT / "app" / "en" / "app.js")
@@ -167,6 +183,9 @@ def stage_files():
     en_src = ROOT / "app" / "en"
     if en_src.is_dir():
         shutil.copytree(en_src, app_dst / "en", dirs_exist_ok=True)
+
+    # 文字识别：Windows 只用系统自带的那一套（Win10/11 的 OCR 组件）。
+    # 不随包带第三方引擎：Win7 上没有系统组件，这一项就不提供，界面里写明原因。
 
     # PDF 引擎：用仓库里锁定的 pypdf（3.17，兼容 Python 3.8），不要用本机装的新版
     src_pdf = ROOT / "pylibs" / "pypdf"
@@ -183,6 +202,10 @@ def stage_files():
     if te.is_file():
         shutil.copy2(te, libs / "typing_extensions.py")
     log(f"PDF 引擎已放入 pylibs/pypdf（{len(list(dst.rglob('*.py')))} 个文件）")
+
+    # 注：外壳(host.exe)由 zig 编译，导入表依赖 api-ms-win-crt-*（UCRT）。
+    # 这些 DLL 放进包内无效——外壳启动时还没解压，找不到它们。
+    # Win7 需系统装过 KB2999226（Win10/11 自带），这一条写进说明文档。
 
     # 拼音：建柜时把恢复码记进「恢复码备份.md」，文件名要转拼音
     pinyin_src = ROOT / "pylibs" / "pypinyin"
@@ -256,6 +279,7 @@ def build_launcher() -> Path:
            "-o", str(exe), str(LAUNCHER_SRC),
            str(mz / "miniz.c"), str(mz / "miniz_tinfl.c"), str(mz / "miniz_tdef.c"),
            str(res),
+           "-lc++",
            "-lole32", "-loleaut32", "-luuid", "-luser32", "-ladvapi32",
            "-lshell32", "-lshlwapi", "-lgdi32"]
     r = subprocess.run(cmd, capture_output=True, text=True)

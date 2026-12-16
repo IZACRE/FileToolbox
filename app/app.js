@@ -111,7 +111,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _api() {
     _api = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee62(path, body) {
-      var opt, r, _loop2, attempt, j, cand, _t25;
+      var opt, r, _loop2, attempt, j, cand, _t27;
       return _regenerator().w(function (_context63) {
         while (1) switch (_context63.p = _context63.n) {
           case 0:
@@ -129,7 +129,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             // 本地服务偶尔会被系统调度卡一下，重试两次再判定"真断了"，
             // 别一次抖动就报 Failed to fetch 把人吓一跳。
             _loop2 = /*#__PURE__*/_regenerator().m(function _loop2(attempt) {
-              var _t24;
+              var _t26;
               return _regenerator().w(function (_context62) {
                 while (1) switch (_context62.p = _context62.n) {
                   case 0:
@@ -141,7 +141,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
                     return _context62.a(2, 1);
                   case 2:
                     _context62.p = 2;
-                    _t24 = _context62.v;
+                    _t26 = _context62.v;
                     if (!(attempt >= 2)) {
                       _context62.n = 3;
                       break;
@@ -180,7 +180,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 6:
             _context63.p = 6;
-            _t25 = _context63.v;
+            _t27 = _context63.v;
             throw new Error("\u63A5\u53E3 ".concat(path, " \u6CA1\u8FD4\u56DE\u6B63\u5E38\u6570\u636E\uFF08HTTP ").concat(r.status, "\uFF09"));
           case 7:
             if (j.ok) {
@@ -239,23 +239,35 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     };
     var pick = '',
       bad = false,
-      endLine = '';
+      pickIdx = -1,
+      endLine = '',
+      endIdx = -1;
     for (var i = lines.length - 1; i >= 0; i--) {
       var body = strip(lines[i].textContent);
       if (!body) continue;
       if (!pick) {
         pick = body;
         bad = isBadLog(lines[i]);
+        pickIdx = i;
       } // 兜底：一条结果都没有时才显示最近的过程
       // "—— 测速 结束，用了 4.7 秒" 这种也算结果，别再被当成过程藏掉
-      if (!endLine && /结束，用了/.test(body)) endLine = "".concat(body).concat(isBadLog(lines[i]) ? '' : '');
+      if (endIdx < 0 && /结束，用了/.test(body)) {
+        endLine = body;
+        endIdx = i;
+      }
       if (!PROC_RE.test(body)) {
         pick = body;
         bad = isBadLog(lines[i]);
+        pickIdx = i;
         break;
       }
     }
-    if (endLine && (PROC_RE.test(pick) || /结束，用了/.test(pick))) pick = endLine;
+    // 谁的时间更靠后就用谁：后面的"结束，用了 N 秒"要盖掉更早那条错误，
+    // 反过来，新出现的错误也不能被旧的结果行盖住。
+    if (endIdx >= 0 && endIdx > pickIdx) {
+      pick = endLine;
+      bad = false;
+    }
     el.textContent = pick;
     el.classList.toggle('bad', bad);
     el.title = lines.length ? lines[lines.length - 1].textContent : '';
@@ -265,7 +277,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   function dockSay(text, bad) {
     var el = $('#dock-last');
     if (!el || !text) return;
-    el.textContent = String(text).trim();
+    el.textContent = String(trText(text)).trim();
     el.classList.toggle('bad', !!bad);
   }
   function isBadLog(node) {
@@ -273,9 +285,20 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (/l-err/.test(node.className || '')) return true;
     return ERR_RE.test(node.textContent || '');
   }
+
+  // 英文界面下把后端来的整句过一遍词典，认得的翻掉，认不得的原样留着
+  function trText(text) {
+    try {
+      if (window.FTLang && window.FTLang.get && window.FTLang.get() === 'en' && typeof text === 'string') {
+        return window.FTLang.T(text);
+      }
+    } catch (e) {}
+    return text;
+  }
   function log(text) {
     var kind = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : '';
     if (!logEl) return;
+    text = trText(text);
     if (logEl.dataset.empty !== '0') {
       logEl.textContent = '';
       logEl.dataset.empty = '0';
@@ -308,6 +331,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   /* 超过 2 秒才亮进度条：一闪而过的活不用给它加戏 */
   var progTimer = null;
+  var runTick = null;
   function showProg(on) {
     var p = $('#prog');
     if (!p) return;
@@ -427,7 +451,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _run() {
     _run = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee63(label, fn, opt) {
-      var raw, silent, t0, msg, sec, one, text, good, bad, head, wr, rd, first, d, box, op, lines, errLine, miss, _head, rest, detail, showDetail, title, _t26;
+      var raw, silent, t0, msg, sec, one, text, good, bad, head, wr, rd, first, d, box, op, lines, errLine, miss, _head, rest, detail, showDetail, title, _t28;
       return _regenerator().w(function (_context64) {
         while (1) switch (_context64.p = _context64.n) {
           case 0:
@@ -435,15 +459,26 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             silent = !!(opt && opt.silent); // 结果已经摆在页面上了（搜索），别再弹一遍
             // 不再自动展开：折叠态只更新右侧那一行摘要，用户自己点箭头才展开
             setState('正在跑', 'busy');
+            // 一开工就把右下角那行换成本次动作，别让它挂着上一次的结果——
+            // 用户瞄一眼会以为"这次压根没跑"，尤其后面还要排队等好几秒的时候。
+            dockSay("".concat(label, "\u4E2D\u2026"), false);
             t0 = performance.now();
             lastOut = '';
             showProg(true);
+            // 秒表：解压大包 / 算大文件时会安静好几分钟，界面一动不动最容易被当成卡死。
+            // 每过一秒把已用时间写进状态栏，让人看得见它还在走。
+            clearInterval(runTick);
+            runTick = setInterval(function () {
+              var sec = Math.round((performance.now() - t0) / 1000);
+              if (sec >= 1) setState("\u6B63\u5728\u8DD1 ".concat(sec, "s"), 'busy');
+            }, 1000);
             _context64.p = 1;
             _context64.n = 2;
             return fn();
           case 2:
             msg = _context64.v;
             sec = ((performance.now() - t0) / 1000).toFixed(1);
+            clearInterval(runTick);
             showProg(false);
             setState('完成', 'ok');
             if (msg && !silent) log(msg);
@@ -498,7 +533,11 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
               miss = errLine || lines.find(function (x) {
                 return /没转|不在了|失败|没成功|跳过/.test(x);
               });
-              _head = miss ? '没转成 · ' + miss.replace(/^\s*\[?(没转|跳过|失败)\]?\s*/, '') : lines.find(function (x) {
+              _head = miss ? '没转成 · ' + miss.replace(/^\s*\[?(没转|跳过|失败)\]?\s*/, '')
+              // 后端明确标了 [完成] 的那句才是结论；不然会抓到"已写出：某个文件"这种过程行
+              : lines.find(function (x) {
+                return /^\[完成\]/.test(x);
+              }) || lines.find(function (x) {
                 return /完成|建好|改好|转好|已|取出|打好/.test(x);
               }) || lines[0] || '已完成';
               _head = _head.trimStart();
@@ -534,12 +573,13 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             return _context64.a(2, true);
           case 4:
             _context64.p = 4;
-            _t26 = _context64.v;
+            _t28 = _context64.v;
+            clearInterval(runTick);
             showProg(false);
             setState('出错了', 'bad');
-            log("".concat(label, "\uFF1A").concat(_t26.message), 'l-err');
-            dockSay("".concat(label, "\uFF1A").concat(_t26.message), true);
-            finishBox("".concat(label, " \u6CA1\u505A\u6210"), _t26.message || '出错了', '');
+            log("".concat(label, "\uFF1A").concat(_t28.message), 'l-err');
+            dockSay("".concat(label, "\uFF1A").concat(_t28.message), true);
+            finishBox("".concat(label, " \u6CA1\u505A\u6210"), _t28.message || '出错了', '');
             return _context64.a(2, false);
         }
       }, _callee63, null, [[1, 4]]);
@@ -558,7 +598,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _refreshImgSize() {
     _refreshImgSize = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee64() {
-      var tag, j, _t27;
+      var tag, j, _t29;
       return _regenerator().w(function (_context65) {
         while (1) switch (_context65.p = _context65.n) {
           case 0:
@@ -591,7 +631,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 3:
             _context65.p = 3;
-            _t27 = _context65.v;
+            _t29 = _context65.v;
           case 4:
             paintEst();
           case 5:
@@ -959,15 +999,13 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     vault: ['加密保险柜', '把东西锁成一个文件，输密码或者恢复码都能开。'],
     rename: ['批量改名', '选好规则，改之前先给你看一遍。'],
     arc: ['压缩解压', '打包和解压，zip / 7z / rar 都行。'],
-    img: ['图片处理', '转格式、缩尺寸、压体积，批量来。'],
     ocr: ['文字识别', '图片和 PDF 都能认成文字，认出来直接改、直接复制。'],
-    convert: ['格式转换', '音乐换格式：flac、wav、mp3、ogg 互相转。'],
+    convert: ['格式转换', '音乐、视频换格式，文档转 PDF，图片转格式、改尺寸。'],
     mkdir: ['批量建文件夹', '一行一个，序号可以自动展开。'],
-    compare: ['文件对比', '两份 Word / Excel / PDF，差在哪儿，一行一行告诉你。'],
+    compare: ['文件对比', '两份 Word / Excel / PDF / 文本，差在哪儿，一行一行告诉你。'],
     scan: ['文件夹扫描', '看清一个文件夹到底被什么占着。'],
     split: ['拆分', '一个 PDF 拆成多个，按页、按份数都行。'],
     fill: ['表格互填', 'Word 表格和 Excel 按表头对应互相填。'],
-    text: ['文本编码', '看看文件是什么编码，要不要转成不乱码的。'],
     settings: ['设置', '外观、插件、导出位置，都在这儿。']
   };
 
@@ -977,22 +1015,18 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     vault: 'i-vault',
     arc: 'i-unzip',
     convert: 'i-audio',
-    img: 'i-img',
     split: 'i-split',
     fill: 'i-table',
-    text: 'i-text',
     scan: 'i-scan',
     settings: 'i-gear'
   };
   var RECENT_DESC = {
     batch: '合并 / 改名 / 建文件夹',
-    convert: '音视频、文档转 PDF',
+    convert: '音视频、文档、图片',
     arc: 'zip / 7z / rar',
-    img: '转格式 / 缩尺寸 / 压体积',
     vault: '锁成一个文件',
     split: '拆 PDF / Word / Excel',
     fill: 'Word 和 Excel 互填',
-    text: '查编码、转编码',
     scan: '看谁占着空间',
     settings: '外观和导出位置'
   };
@@ -1005,8 +1039,11 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   } catch (e) {
     recent = [];
   }
-  if (!recent.length) recent = ['batch', 'convert', 'arc']; // 头一次打开给这三样
-
+  if (!recent.length) recent = ['batch', 'convert', 'arc'];
+  // 图片处理、文本编码都并进格式转换了，旧记录里留着也别再显示
+  recent = recent.filter(function (x) {
+    return x !== 'img' && x !== 'text';
+  });
   function paintRecent() {
     var box = $('#nav-recent');
     if (!box) return;
@@ -1122,13 +1159,16 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       switchSub('#p-arc', 'unzip', 'sp-unzip');
     }
     if (page === 'convert') {
-      switchSub('#p-convert', 'audio', 'cv-audio');
+      switchSub('#p-convert', g_ctab, 'cv-' + (g_ctab === 'topdf' ? 'pdf' : g_ctab));
       stFillOut();
     }
     if (page === 'split') stFillOut();
     if (page === 'split') {
       switchSub('#p-split', 'pdf', 's-pdf');
     }
+
+    // 走到这页才去问识别引擎在不在，顺带把"为什么没有这一页"说清楚
+    if (page === 'ocr' && typeof ocEngine === 'function') setTimeout(ocEngine, 30);
     var sc = $('.scroll');
     if (sc) sc.scrollTop = 0;
     // 刚显示出来的滑块才有真实宽度，翻页后补画一次填充
@@ -1165,9 +1205,16 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       switchSub('#p-split', b.dataset.stab, 's-' + b.dataset.stab);
     });
   });
+  var g_ctab = 'audio'; // 格式转换里停在哪一格，切走再回来还在原处
+  try {
+    // 链接里带了 ?ctab=text 就直接落那一格
+    var _c = new URLSearchParams(location.search).get('ctab');
+    if (['audio', 'topdf', 'img', 'text'].includes(_c)) g_ctab = _c;
+  } catch (e) {/* 老浏览器不支持就算 */}
   $$('[data-ctab]').forEach(function (b) {
     return b.addEventListener('click', function () {
-      switchSub('#p-convert', b.dataset.ctab, b.dataset.ctab === 'topdf' ? 'cv-pdf' : 'cv-audio');
+      g_ctab = b.dataset.ctab;
+      switchSub('#p-convert', b.dataset.ctab, 'cv-' + (b.dataset.ctab === 'topdf' ? 'pdf' : b.dataset.ctab));
     });
   });
   $$('[data-atab]').forEach(function (b) {
@@ -1182,6 +1229,14 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       return go(a.dataset.page);
     });
   });
+
+  // 地址里带 ?page=split 就直接进那个功能，方便做快捷方式和截图
+  try {
+    var qp = new URLSearchParams(location.search).get('page');
+    if (qp && document.getElementById('p-' + qp)) setTimeout(function () {
+      return go(qp);
+    }, 0);
+  } catch (e) {}
 
   /* 说明里的邮箱：点了就起系统自带的邮件程序，收件人和标题都填好 */
   $$('.doc-help a.mail').forEach(function (a) {
@@ -1424,7 +1479,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _dirGo() {
     _dirGo = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee69(p) {
-      var body, j, _t28;
+      var body, j, _t30;
       return _regenerator().w(function (_context70) {
         while (1) switch (_context70.p = _context70.n) {
           case 0:
@@ -1493,9 +1548,9 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 2:
             _context70.p = 2;
-            _t28 = _context70.v;
-            dirNote.textContent = _t28.message;
-            log('浏览目录：' + _t28.message, 'l-err');
+            _t30 = _context70.v;
+            dirNote.textContent = _t30.message;
+            log('浏览目录：' + _t30.message, 'l-err');
           case 3:
             return _context70.a(2);
         }
@@ -1742,7 +1797,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _placesGet() {
     _placesGet = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee70() {
-      var _t29, _t30;
+      var _t31, _t32;
       return _regenerator().w(function (_context71) {
         while (1) switch (_context71.p = _context71.n) {
           case 0:
@@ -1756,19 +1811,19 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             _context71.n = 2;
             return api('/api/places');
           case 2:
-            _t29 = _context71.v.places;
-            if (_t29) {
+            _t31 = _context71.v.places;
+            if (_t31) {
               _context71.n = 3;
               break;
             }
-            _t29 = [];
+            _t31 = [];
           case 3:
-            PLACES = _t29;
+            PLACES = _t31;
             _context71.n = 5;
             break;
           case 4:
             _context71.p = 4;
-            _t30 = _context71.v;
+            _t32 = _context71.v;
             PLACES = [];
           case 5:
             return _context71.a(2, PLACES);
@@ -1894,7 +1949,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _stPlugins() {
     _stPlugins = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee72() {
-      var box, j, items, canMg, mgGroup, imSel, live, miss, row, sum, det, sm, _t31;
+      var box, j, items, canMg, mgGroup, imSel, live, miss, row, sum, det, sm, _t33;
       return _regenerator().w(function (_context73) {
         while (1) switch (_context73.p = _context73.n) {
           case 0:
@@ -1992,8 +2047,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 5:
             _context73.p = 5;
-            _t31 = _context73.v;
-            box.textContent = '检测不了：' + _t31.message;
+            _t33 = _context73.v;
+            box.textContent = '检测不了：' + _t33.message;
           case 6:
             return _context73.a(2);
         }
@@ -2032,7 +2087,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _dsDrives() {
     _dsDrives = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee73() {
-      var box, list, busy, _t32, _t33;
+      var box, list, busy, _t34, _t35;
       return _regenerator().w(function (_context74) {
         while (1) switch (_context74.p = _context74.n) {
           case 0:
@@ -2050,19 +2105,19 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
               path: ''
             });
           case 3:
-            _t32 = _context74.v.drives;
-            if (_t32) {
+            _t34 = _context74.v.drives;
+            if (_t34) {
               _context74.n = 4;
               break;
             }
-            _t32 = [];
+            _t34 = [];
           case 4:
-            list = _t32;
+            list = _t34;
             _context74.n = 6;
             break;
           case 5:
             _context74.p = 5;
-            _t33 = _context74.v;
+            _t35 = _context74.v;
           case 6:
             box.innerHTML = '';
             busy = false;
@@ -2346,7 +2401,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   /* ---------- 文件对比 ---------- */
 
   on('[data-run="compare"]', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee8() {
-    var a, b;
+    var a, b, style;
     return _regenerator().w(function (_context8) {
       while (1) switch (_context8.n) {
         case 0:
@@ -2358,6 +2413,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           }
           return _context8.a(2, log('左右两个文件都填上才能比', 'l-err'));
         case 1:
+          style = $('#cp-style') && $('#cp-style').value || 'mark';
           _context8.n = 2;
           return run('对比', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee7() {
             var j;
@@ -2367,10 +2423,23 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
                   _context7.n = 1;
                   return api('/api/compare', {
                     a: a,
-                    b: b
+                    b: b,
+                    style: style
                   });
                 case 1:
                   j = _context7.v;
+                  if (!j.fallback) {
+                    _context7.n = 2;
+                    break;
+                  }
+                  return _context7.a(2, "\u6807\u6CE8\u7248\u505A\u4E0D\u4E86\uFF1A".concat(j.fallback, "\n\u5DF2\u6539\u51FA\u5DEE\u5F02\u6E05\u5355").concat(j.report ? '：' + j.report : ''));
+                case 2:
+                  if (!j.marked) {
+                    _context7.n = 3;
+                    break;
+                  }
+                  return _context7.a(2, "\u6807\u6CE8\u7248\uFF1A".concat(j.marked));
+                case 3:
                   return _context7.a(2, j.report ? "\u62A5\u544A\u5DF2\u751F\u6210\uFF1A".concat(j.report) : '对比完成');
               }
             }, _callee7);
@@ -2619,6 +2688,10 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   var previewTimer = 0;
   var rnRows = []; // 每行：{path, old, new, edit, size, thumb, conflict, checked}
   var rnManual = []; // 拖过顺序：按拖完的先后记住绝对路径
+  // 用户点 × 从这批里剔掉的路径。文件夹是整目录扫出来的，光删屏幕上的行
+  // 没用，下次重扫又回来，所以得记住"这些不要"，重扫时按它过滤。
+  var rnDropped = new Set(); // 预览里点 × 剔掉的条目，执行时不再算进去
+  var rnTarget = ''; // 这份预览是按哪个文件夹扫出来的；同一个目标重填一遍不该让剔掉的复活
   var rnNote = ''; // 按名单改时，有多少对上了、多少没对上
 
   // 三种来路：手写的模板（序号能放到中间，像 第{n}卷）> 名字框 + 序号 > 原名 + 序号
@@ -2807,7 +2880,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _refreshPreview() {
     _refreshPreview = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee74() {
-      var body, j, _t34;
+      var body, j, _t36;
       return _regenerator().w(function (_context75) {
         while (1) switch (_context75.p = _context75.n) {
           case 0:
@@ -2865,17 +2938,18 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             return api(byList() ? '/api/rename/bylist' : '/api/rename/preview', body);
           case 4:
             j = _context75.v;
+            rnTarget = byList() ? '' : body.folder || '';
             rnNote = j.note || '';
             renderPreview(j);
             _context75.n = 6;
             break;
           case 5:
             _context75.p = 5;
-            _t34 = _context75.v;
+            _t36 = _context75.v;
             rnRows = [];
             if (rnList) rnList.innerHTML = '';
             if (rnWarn) {
-              rnWarn.textContent = /不在了/.test(_t34.message) ? '这几项已经不在了（可能刚改完名或被移走），重新拖一次就行' : _t34.message;
+              rnWarn.textContent = /不在了/.test(_t36.message) ? '这几项已经不在了（可能刚改完名或被移走），重新拖一次就行' : _t36.message;
               rnWarn.style.color = 'var(--danger)';
             }
             if (rnGo) rnGo.disabled = true;
@@ -2983,8 +3057,37 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     var m = document.createElement('span');
     m.className = 'meta';
     m.textContent = size(r.size);
-    li.append(grip, ck, o, a, inp, m);
-    li.title = '按住左边的 ⋮⋮ 拖动换顺序';
+    var del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'row-del';
+    del.textContent = '×';
+    del.title = '把这一条从这批里去掉（不会删磁盘上的文件）';
+    del.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      rnDropped.add(r.path);
+      // 手动拖进来的文件：清单里那一行也得去掉，不然重新拉一次又冒出来
+      var ta = $('#rn-files');
+      if (ta && ta.value.trim()) {
+        var keep = ta.value.split('\n').map(function (x) {
+          return x.trim();
+        }).filter(function (x) {
+          return x && x !== r.path;
+        });
+        ta.value = keep.join('\n');
+        try {
+          ta.dispatchEvent(new Event('change', {
+            bubbles: true
+          }));
+        } catch (err) {}
+      }
+      var k = rnRows.indexOf(r);
+      if (k >= 0) rnRows.splice(k, 1);
+      drawRows();
+      invalidate(); // 让后端也按新的批次重算一遍名字
+    });
+    li.append(grip, ck, o, a, inp, m, del);
+    li.title = '按住左边的 ⋮⋮ 拖动换顺序；右边的 × 是把这条去掉';
     return li;
   }
   function setEmptyTip(s) {
@@ -2994,16 +3097,24 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (p) p.textContent = s;else el.textContent = s;
   }
   function renderPreview(j) {
-    var rows = j.rows || [];
+    var rows = (j.rows || []).filter(function (r) {
+      return !rnDropped.has(r.path);
+    });
+    // 同一个文件之前被手改过名字的，重新拉取时沿用改后的，别一把冲回自动生成的。
+    // 删掉一行会让后面的序号重排，这时最需要保住这些手改的名字。
+    var prev = new Map(rnRows.map(function (r) {
+      return [r.path, r];
+    }));
     rnRows = rows.map(function (r) {
+      var was = prev.get(r.path);
       return {
         path: r.path,
         old: r.old,
         new: r.new,
-        edit: r.new,
+        edit: was && was.edit ? was.edit : r.new,
         size: r.size,
         thumb: r.thumb,
-        checked: true,
+        checked: was ? was.checked !== false : true,
         bad: false
       };
     });
@@ -3020,7 +3131,12 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       }
     }
     if (rnAll) rnAll.checked = true;
+    drawRows();
+  }
 
+  // 只画列表，不去后端要数据 —— 删掉一行、拖动换序之后直接用它重画，
+  // 这样别人手改的名字不会被一次重新拉取冲掉。
+  function drawRows() {
     // 一屏能放几行就放几行：前几条 + 一条省略 + 最后一条，不用往下翻也能看见收尾那个
     var ul = rnList;
     if (ul) ul.innerHTML = ''; // 没东西也要抹干净，不然上一批的行会留在下面
@@ -3084,6 +3200,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         rnDirs = [];
         rnDirHint();
       }
+      // 换了目标，上一批剔掉的名单就不适用了；但同一个文件夹重填一遍不算换
+      if (rnFolder.value.trim() !== rnTarget) rnDropped.clear();
       // 换了文件夹，上一次拖进来的文件名单就作废了 —— 不清的话预览还挂着旧文件
       var self = $('#rn-self');
       if (!self || !self.checked) {
@@ -3264,7 +3382,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _readCells() {
     _readCells = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee75() {
-      var my, file, from, to, cnt, j, _t35;
+      var my, file, from, to, cnt, j, _t37;
       return _regenerator().w(function (_context76) {
         while (1) switch (_context76.p = _context76.n) {
           case 0:
@@ -3322,7 +3440,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 6:
             _context76.p = 6;
-            _t35 = _context76.v;
+            _t37 = _context76.v;
             if (!(my !== cellSeq)) {
               _context76.n = 7;
               break;
@@ -3331,7 +3449,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           case 7:
             rnListNames = [];
             paintNames();
-            if (cnt) cnt.textContent = _t35.message;
+            if (cnt) cnt.textContent = _t37.message;
             invalidate();
           case 8:
             return _context76.a(2);
@@ -3369,6 +3487,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   });
   on('#rn-xls-clear', 'click', function () {
     rnListNames = [];
+    rnDropped.clear();
     if (rnXls) rnXls.value = '';
     ['#rn-cell-from', '#rn-cell-to'].forEach(function (sel) {
       var el = $(sel);
@@ -3535,7 +3654,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   mkModeUi();
   mkPreview();
   on('[data-run="manifest"]', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee14() {
-    var p, hash;
+    var p;
     return _regenerator().w(function (_context14) {
       while (1) switch (_context14.n) {
         case 0:
@@ -3546,7 +3665,6 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           }
           return _context14.a(2, log('先选一个文件夹', 'l-err'));
         case 1:
-          hash = !$('#mf-hash') || $('#mf-hash').checked;
           _context14.n = 2;
           return run('导出清单', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee13() {
             var j;
@@ -3556,7 +3674,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
                   _context13.n = 1;
                   return api('/api/manifest', {
                     path: p,
-                    hash: hash
+                    hash: false
                   });
                 case 1:
                   j = _context13.v;
@@ -3675,7 +3793,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _loadXlsNames() {
     _loadXlsNames = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee76(file) {
-      var j, _t36;
+      var j, _t38;
       return _regenerator().w(function (_context77) {
         while (1) switch (_context77.p = _context77.n) {
           case 0:
@@ -3706,8 +3824,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 4:
             _context77.p = 4;
-            _t36 = _context77.v;
-            log('表格读不了：' + _t36.message, 'l-err');
+            _t38 = _context77.v;
+            log('表格读不了：' + _t38.message, 'l-err');
           case 5:
             return _context77.a(2);
         }
@@ -4336,8 +4454,15 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       }
     }, _callee28, null, [[1, 3]]);
   })));
+  // 选"表格"才说表格那套话，选文字时别拿表格的规则来烦人
+  on('#oc-mode', 'change', function () {
+    var tip = $('#oc-mode-tip');
+    if (!tip) return;
+    var isTable = ($('#oc-mode') || {}).value === 'table';
+    tip.hidden = !isTable;
+  });
   on('[data-run="ocr"]', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee30() {
-    var save, card, ta;
+    var save, mode, card, ta;
     return _regenerator().w(function (_context30) {
       while (1) switch (_context30.n) {
         case 0:
@@ -4348,6 +4473,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           return _context30.a(2, log('先把要识别的图片加进来', 'l-err'));
         case 1:
           save = $('#oc-save') && $('#oc-save').value.trim() || '';
+          mode = $('#oc-mode') && $('#oc-mode').value || 'text';
           card = $('#oc-result-card');
           ta = $('#oc-result');
           _context30.n = 2;
@@ -4359,18 +4485,29 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
                   _context29.n = 1;
                   return api('/api/ocr', {
                     paths: ocPaths,
-                    save: save
+                    save: save,
+                    mode: mode
                   });
                 case 1:
                   j = _context29.v;
-                  if (ta) ta.value = j.text || '';
-                  if (card) card.hidden = !(j.text || '').trim();
-                  if ((j.text || '').trim()) {
+                  if (!(mode === 'table')) {
                     _context29.n = 2;
                     break;
                   }
-                  return _context29.a(2, '没认出文字（图太糊或者不是文字图？）');
+                  // 出表格时结果是 xlsx，页面上没东西可贴，只把话说清楚
+                  if (ta) ta.value = '';
+                  if (card) card.hidden = true;
+                  if (j.saved) log("\u8868\u683C\u5B58\u5230 ".concat(j.saved), 'l-ok');
+                  return _context29.a(2, j.log);
                 case 2:
+                  if (ta) ta.value = j.text || '';
+                  if (card) card.hidden = !(j.text || '').trim();
+                  if ((j.text || '').trim()) {
+                    _context29.n = 3;
+                    break;
+                  }
+                  return _context29.a(2, '没认出文字（图太糊或者不是文字图？）');
+                case 3:
                   return _context29.a(2, j.log);
               }
             }, _callee29);
@@ -4382,18 +4519,13 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       }
     }, _callee30);
   })));
-  $$('[data-itab]').forEach(function (b) {
-    return b.addEventListener('click', function () {
-      switchSub('#p-img', b.dataset.itab, 'im-' + b.dataset.itab);
-    });
-  });
   // 这页顶上写清"现在用的是哪家的识别"，出问题先看这行
   function ocEngine() {
     return _ocEngine.apply(this, arguments);
   }
   function _ocEngine() {
     _ocEngine = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee80() {
-      var el, j, o, navItem, _t37;
+      var el, j, o, runBtn, _t39;
       return _regenerator().w(function (_context81) {
         while (1) switch (_context81.p = _context81.n) {
           case 0:
@@ -4409,31 +4541,33 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             return api('/api/caps');
           case 2:
             j = _context81.v;
-            o = j && j.ocr || {}; // 这台机器本来就没有可用的识别引擎：整个入口都不摆出来，
-            // 免得给用户一个认不准的功能还以为是我们的锅。
-            navItem = document.querySelector('[data-page="ocr"]');
+            o = j && j.ocr || {};
+            runBtn = document.querySelector('[data-run="ocr"]');
             if (o.supported) {
               _context81.n = 3;
               break;
             }
-            if (navItem) navItem.hidden = true;
-            if (g_page === 'ocr') go('img');
-            el.hidden = true;
-            // 藏起来也要说清为什么，否则用户只会觉得“少了一页”
-            if (!window.__ocr_why_logged) {
-              window.__ocr_why_logged = 1;
-              log(o.why || o.note || '这个系统没有可用的文字识别组件，所以没有「图片转文字」这一页', 'l-err');
+            // 不支持就把原因写在页面上，菜单照留。
+            // 以前是把整页藏掉，结果用户以为功能被删了，比不能用还糟。
+            el.textContent = trText(o.why || '这台系统不支持文字识别');
+            el.hidden = false;
+            if (runBtn) {
+              runBtn.disabled = true;
+              runBtn.title = trText('这台系统不支持文字识别');
             }
             return _context81.a(2);
           case 3:
-            if (navItem) navItem.hidden = false;
-            el.textContent = "\u8FD9\u53F0\u673A\u5668\u7528\u7684\u662F ".concat(o.name).concat(o.note ? ' · ' + o.note : '');
+            el.textContent = trText('这台机器用的是') + ' ' + o.name + (o.note ? ' · ' + trText(o.note) : '');
             el.hidden = false;
+            if (runBtn) {
+              runBtn.disabled = false;
+              runBtn.title = '';
+            }
             _context81.n = 5;
             break;
           case 4:
             _context81.p = 4;
-            _t37 = _context81.v;
+            _t39 = _context81.v;
             el.hidden = true;
           case 5:
             return _context81.a(2);
@@ -4447,7 +4581,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   /* ---------- 拆分 ---------- */
 
   on('[data-run="split"]', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee32() {
-    var f, one, pages, every, out;
+    var f, one, mode, pages, every, out;
     return _regenerator().w(function (_context32) {
       while (1) switch (_context32.n) {
         case 0:
@@ -4459,6 +4593,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           return _context32.a(2, log('先选一个 PDF', 'l-err'));
         case 1:
           one = f.split('\n')[0].trim();
+          mode = ($('#sp-mode') || {}).value || 'auto';
           pages = $('#sp-pages') && $('#sp-pages').value.trim() || '';
           every = parseInt($('#sp-every') && $('#sp-every').value || '1', 10) || 1;
           out = $('#sp-out') && $('#sp-out').value.trim() || '';
@@ -4478,6 +4613,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
                   _context31.n = 2;
                   return api('/api/pdfsplit', {
                     file: one,
+                    mode: mode,
                     pages: pages,
                     every: every,
                     out: out,
@@ -4525,6 +4661,10 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   /* Word / Excel 拆分：模式不同，右侧要填的东西跟着换 */
   function splitModeShow() {
+    var sm = ($('#sp-mode') || {}).value || 'auto';
+    if ($('#sp-pages-field')) $('#sp-pages-field').hidden = sm !== 'pages';
+    if ($('#sp-every-field')) $('#sp-every-field').hidden = sm !== 'pages';
+    if ($('#sp-tip')) $('#sp-tip').hidden = sm === 'pages';
     var wm = ($('#ws-mode') || {}).value || 'auto';
     if ($('#ws-pages-field')) $('#ws-pages-field').hidden = wm !== 'pages';
     if ($('#ws-mark-field')) $('#ws-mark-field').hidden = wm !== 'marker';
@@ -4535,18 +4675,21 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if ($('#xs-col-field')) $('#xs-col-field').hidden = xm !== 'col';
     if ($('#xs-every-field')) $('#xs-every-field').hidden = xm !== 'rows';
     if ($('#xs-header-field')) $('#xs-header-field').hidden = xm === 'sheet';
-    if ($('#xs-tip')) $('#xs-tip').hidden = xm !== 'col';
+    if ($('#xs-tip')) $('#xs-tip').hidden = xm === 'col' || xm === 'rows' || xm === 'sheet';
   }
+  on('#sp-mode', 'change', splitModeShow);
   on('#ws-mode', 'change', splitModeShow);
   on('#xs-mode', 'change', splitModeShow);
   splitModeShow();
   on('[data-run="wordsplit"]', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee34() {
-    var f, mode, pages, marker, out;
+    var all, mode, pages, marker, out, one;
     return _regenerator().w(function (_context34) {
       while (1) switch (_context34.n) {
         case 0:
-          f = (($('#ws-file') || {}).value || '').trim().split('\n')[0].trim();
-          if (f) {
+          all = (($('#ws-file') || {}).value || '').trim().split('\n').map(function (x) {
+            return x.trim();
+          }).filter(Boolean);
+          if (all.length) {
             _context34.n = 1;
             break;
           }
@@ -4562,25 +4705,68 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           return _context34.a(2, log('按标记拆要填那行字，比如 拆分', 'l-err'));
         case 2:
           out = (($('#ws-out') || {}).value || '').trim();
+          one = all.length === 1;
           _context34.n = 3;
           return run('拆分 Word', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee33() {
-            var j;
+            var logs, _iterator4, _step4, f, dir, stem, tag, j, _t10, _t11;
             return _regenerator().w(function (_context33) {
-              while (1) switch (_context33.n) {
+              while (1) switch (_context33.p = _context33.n) {
                 case 0:
-                  _context33.n = 1;
+                  logs = [];
+                  _iterator4 = _createForOfIteratorHelper(all);
+                  _context33.p = 1;
+                  _iterator4.s();
+                case 2:
+                  if ((_step4 = _iterator4.n()).done) {
+                    _context33.n = 7;
+                    break;
+                  }
+                  f = _step4.value;
+                  // 多份一起拆时各自建一个子文件夹。不然两份都叫「xxx_01.docx」时，
+                  // 后拆的会把先拆的顶掉，看着就像「两份只拆出三份」。
+                  dir = out;
+                  if (dir && !one) {
+                    stem = (f.split(/[\\/]/).pop() || 'split').replace(/\.docx$/i, '');
+                    dir = dir.replace(/[\\/]+$/, '') + '/' + stem + '_拆分';
+                  }
+                  tag = all.length > 1 ? '【' + f.split(/[\\/]/).pop() + '】\n' : '';
+                  _context33.p = 3;
+                  _context33.n = 4;
                   return api('/api/wordsplit', {
                     file: f,
                     mode: mode,
                     pages: pages,
                     marker: marker,
-                    out: out
+                    out: dir
                   });
-                case 1:
+                case 4:
                   j = _context33.v;
-                  return _context33.a(2, j.log);
+                  logs.push(tag + j.log);
+                  _context33.n = 6;
+                  break;
+                case 5:
+                  _context33.p = 5;
+                  _t10 = _context33.v;
+                  // 一份失败不该把后面几份一起带停：记下原因，接着拆下一个
+                  logs.push(tag + '[错误] 这一份没拆成：' + (_t10.message || _t10));
+                case 6:
+                  _context33.n = 2;
+                  break;
+                case 7:
+                  _context33.n = 9;
+                  break;
+                case 8:
+                  _context33.p = 8;
+                  _t11 = _context33.v;
+                  _iterator4.e(_t11);
+                case 9:
+                  _context33.p = 9;
+                  _iterator4.f();
+                  return _context33.f(9);
+                case 10:
+                  return _context33.a(2, logs.join('\n'));
               }
-            }, _callee33);
+            }, _callee33, null, [[3, 5], [1, 8, 9, 10]]);
           })));
         case 3:
           return _context34.a(2);
@@ -4661,7 +4847,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     });
   }
   on('#tp-add', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee37() {
-    var j, _t10;
+    var j, _t12;
     return _regenerator().w(function (_context37) {
       while (1) switch (_context37.p = _context37.n) {
         case 0:
@@ -4681,8 +4867,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 2:
           _context37.p = 2;
-          _t10 = _context37.v;
-          log(_t10.message, 'l-err');
+          _t12 = _context37.v;
+          log(_t12.message, 'l-err');
         case 3:
           return _context37.a(2);
       }
@@ -4995,7 +5181,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _cmpLoad() {
     _cmpLoad = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee81() {
-      var f, into, rev, lb, j, t, lt, rt, manual, _t38;
+      var f, into, rev, lb, j, t, lt, rt, manual, _t40;
       return _regenerator().w(function (_context82) {
         while (1) switch (_context82.p = _context82.n) {
           case 0:
@@ -5069,7 +5255,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 4:
             _context82.p = 4;
-            _t38 = _context82.v;
+            _t40 = _context82.v;
             cmpBox.hidden = true;
           case 5:
             return _context82.a(2);
@@ -5120,7 +5306,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     cmpRender();
   });
   on('#fl-cmp-copy', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee42() {
-    var text, t, _t11;
+    var text, t, _t13;
     return _regenerator().w(function (_context42) {
       while (1) switch (_context42.p = _context42.n) {
         case 0:
@@ -5146,7 +5332,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 3:
           _context42.p = 3;
-          _t11 = _context42.v;
+          _t13 = _context42.v;
           // 老内核可能不给剪贴板权限，退一步用临时框选住
           t = document.createElement('textarea');
           t.value = text;
@@ -5209,10 +5395,25 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       b.title = '里面有大量二进制字节，转码会把它弄坏';
       return b;
     }
-    var already = info.enc === 'utf-8-sig' || info.enc === 'utf-8';
-    b.className = 'encbadge' + (already ? ' ok' : ' warn');
-    b.textContent = encCn(info.enc);
-    b.title = (info.why || '') + (info.preview ? '\n例：' + info.preview : '');
+    // 编码名词对用户没意义，直接说结论：要修，还是不用管
+    var v = info.verdict || 'fix';
+    if (v === 'ok') {
+      b.className = 'encbadge ok';
+      b.textContent = '不用动';
+    } else if (v === 'rescue') {
+      b.className = 'encbadge ok';
+      b.textContent = '能救回来';
+    } else if (v === 'broken') {
+      b.className = 'encbadge bad';
+      b.textContent = '救不回来';
+    } else if (v === 'binary') {
+      b.className = 'encbadge bad';
+      b.textContent = '不是文本';
+    } else {
+      b.className = 'encbadge warn';
+      b.textContent = '要修';
+    }
+    b.title = [info.say, info.why ? '依据：' + info.why : '', info.preview ? '例：' + info.preview : ''].filter(Boolean).join('\n');
     return b;
   }
   function txSum() {
@@ -5236,10 +5437,27 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       cnt[x.enc] = (cnt[x.enc] || 0) + 1;
       if (x.enc !== 'utf-8' && x.enc !== 'utf-8-sig') need.push(x.name);
     });
-    var parts = Object.keys(cnt).map(function (k) {
-      return "".concat(encCn(k), " \xD7").concat(cnt[k]);
-    }).join('、');
-    el.textContent = need.length ? "".concat(txPaths.length, " \u4E2A\u6587\u4EF6\uFF1A").concat(parts, "\u3000\u2014\u3000").concat(need.length, " \u4E2A\u4E0D\u662F UTF-8\uFF0C\u70B9\u300C\u5199\u56DE\u6587\u4EF6\u300D\u5C31\u6309\u4E0B\u9762\u9009\u7684\u7F16\u7801\u8F6C") : "".concat(txPaths.length, " \u4E2A\u6587\u4EF6\uFF1A").concat(parts, "\u3000\u2014\u3000\u90FD\u5DF2\u7ECF\u662F UTF-8\uFF0C\u4E0D\u5199\u56DE\u4E5F\u884C");
+    var fix = done.filter(function (x) {
+      return x.ok && !x.binary && x.verdict === 'fix';
+    }).length;
+    var broken = done.filter(function (x) {
+      return x.ok && !x.binary && x.verdict === 'broken';
+    }).length;
+    // 每段都写成独立的完整字面量，英文版才能整句换掉（词典按整个字符串查表）
+    var nfix = done.filter(function (x) {
+      return x.ok && !x.binary && x.verdict === 'fix';
+    }).length;
+    var nres = done.filter(function (x) {
+      return x.ok && !x.binary && x.verdict === 'rescue';
+    }).length;
+    var nbad = done.filter(function (x) {
+      return x.ok && !x.binary && x.verdict === 'broken';
+    }).length;
+    var bits = [];
+    if (nfix) bits.push(nfix + ' 个是别的编码，转一下就不乱码');
+    if (nres) bits.push(nres + ' 个被存成了乱码字，能按行反推修好');
+    if (nbad) bits.push(nbad + ' 个当初就把字顶掉了，救不回来');
+    el.textContent = bits.length ? txPaths.length + ' 个文件里 ' + bits.join('；') + '（原件先备份成 .bak）' : txPaths.length + ' 个文件都不用动：它们本来就是好的，' + '看着乱是打开它的软件认错了编码';
   }
   function renderTx() {
     var ul = $('#tx-list');
@@ -5282,7 +5500,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _txProbe() {
     _txProbe = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee82() {
-      var todo, j, _t39;
+      var todo, j, _t41;
       return _regenerator().w(function (_context83) {
         while (1) switch (_context83.p = _context83.n) {
           case 0:
@@ -5316,11 +5534,11 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 4:
             _context83.p = 4;
-            _t39 = _context83.v;
+            _t41 = _context83.v;
             todo.forEach(function (p) {
               return txInfo.delete(p);
             });
-            log('看不清编码：' + _t39.message, 'l-err');
+            log('看不清编码：' + _t41.message, 'l-err');
           case 5:
             renderTx();
           case 6:
@@ -5331,7 +5549,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     return _txProbe.apply(this, arguments);
   }
   on('#tx-add', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee43() {
-    var j, _t12;
+    var j, _t14;
     return _regenerator().w(function (_context43) {
       while (1) switch (_context43.p = _context43.n) {
         case 0:
@@ -5353,8 +5571,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 3:
           _context43.p = 3;
-          _t12 = _context43.v;
-          log(_t12.message, 'l-err');
+          _t14 = _context43.v;
+          log(_t14.message, 'l-err');
         case 4:
           return _context43.a(2);
       }
@@ -5386,8 +5604,9 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
                   return api('/api/enc', {
                     paths: txPaths,
                     convert: true,
-                    to: $('#tx-to') && $('#tx-to').value || 'utf-8-sig',
-                    newline: $('#tx-nl') && $('#tx-nl').value || 'lf'
+                    to: 'auto',
+                    // 转成什么由程序判断，不问用户
+                    newline: 'keep' // 原来 CRLF 的还 CRLF，不擅自改
                   });
                 case 1:
                   return _context44.a(2, _context44.v.log);
@@ -5570,7 +5789,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _pollConsole() {
     _pollConsole = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee83() {
-      var j, _t40;
+      var j, _t42;
       return _regenerator().w(function (_context84) {
         while (1) switch (_context84.p = _context84.n) {
           case 0:
@@ -5590,7 +5809,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 2:
             _context84.p = 2;
-            _t40 = _context84.v;
+            _t42 = _context84.v;
           case 3:
             return _context84.a(2);
         }
@@ -5602,7 +5821,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   pollConsole();
   on('#con-cmd', 'keydown', /*#__PURE__*/function () {
     var _ref54 = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee50(e) {
-      var v, _t13;
+      var v, _t15;
       return _regenerator().w(function (_context50) {
         while (1) switch (_context50.p = _context50.n) {
           case 0:
@@ -5630,8 +5849,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 5:
             _context50.p = 5;
-            _t13 = _context50.v;
-            log(_t13.message, 'l-err');
+            _t15 = _context50.v;
+            log(_t15.message, 'l-err');
           case 6:
             return _context50.a(2);
         }
@@ -5642,7 +5861,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     };
   }());
   on('#con-clear', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee51() {
-    var box, _t14;
+    var box, _t16;
     return _regenerator().w(function (_context51) {
       while (1) switch (_context51.p = _context51.n) {
         case 0:
@@ -5657,8 +5876,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 2:
           _context51.p = 2;
-          _t14 = _context51.v;
-          log(_t14.message, 'l-err');
+          _t16 = _context51.v;
+          log(_t16.message, 'l-err');
         case 3:
           return _context51.a(2);
       }
@@ -5754,8 +5973,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     })) {
       var k = kinds[0];
       if (k === 'doc') return 'merge';
-      if (k === 'text') return 'text';
-      if (k === 'img') return 'img';
+      if (k === 'text') return 'convert';
+      if (k === 'img') return 'convert';
       if (k === 'arc') return 'unzip';
       if (k === 'aud' || k === 'vid') return 'convert';
       return '';
@@ -5766,10 +5985,10 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     })) return 'merge';
     if (kinds.every(function (k) {
       return k === 'text';
-    })) return 'text';
+    })) return 'convert';
     if (kinds.every(function (k) {
       return k === 'img';
-    })) return 'img';
+    })) return 'convert';
     if (kinds.every(function (k) {
       return k === 'doc' || k === 'text';
     })) return 'merge';
@@ -5801,7 +6020,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _openVaultFlow() {
     _openVaultFlow = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee84(box) {
-      var name, wrong, i, pw, rec, j, _t41;
+      var name, wrong, i, pw, rec, j, _t43;
       return _regenerator().w(function (_context85) {
         while (1) switch (_context85.p = _context85.n) {
           case 0:
@@ -5851,15 +6070,15 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             return _context85.a(2, j.log);
           case 7:
             _context85.p = 7;
-            _t41 = _context85.v;
-            if (!/密码|口令|password|校验|MAC/i.test(_t41.message || '')) {
+            _t43 = _context85.v;
+            if (!/密码|口令|password|校验|MAC/i.test(_t43.message || '')) {
               _context85.n = 8;
               break;
             }
             wrong = true;
             return _context85.a(3, 9);
           case 8:
-            throw _t41;
+            throw _t43;
           case 9:
             i++;
             _context85.n = 2;
@@ -5905,8 +6124,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       name: 'Word 表格或 Excel'
     },
     compare: {
-      re: /\.(docx?|xlsx?|xlsm|csv|pdf)$/i,
-      name: 'Word / Excel / PDF'
+      re: /\.(docx?|xlsx?|xlsm|csv|pdf|txt|md|log|ini)$/i,
+      name: 'Word / Excel / PDF / 文本'
     }
   };
   function fillDrop(page, entries) {
@@ -5993,7 +6212,17 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         return /\.(xlsx|xls|csv)$/i.test(q);
       });
       var hasFolder = !!($('#rn-folder') && $('#rn-folder').value.trim());
-      if (sheet && !dirs.length && hasFolder) {
+      // 松手的位置决定它是什么：丢在「按表格改名」那一行 = 名单，
+      // 丢在别处 = 一个待改名的普通文件。老外壳不给坐标，就按老规矩
+      // （上面已经有文件夹时默认当名单）兜底。
+      var at = dropPoint(item);
+      var onSheetRow = at ? inBox($('#rn-xls'), at, 6) : false;
+      if ($('#rn-xls')) $('#rn-xls').classList.remove('drop-here');
+      if (at && onSheetRow && !sheet) {
+        log('这一行只收表格（.xlsx / .xls / .csv）——其它文件丢到别处才是改名', 'l-err');
+        return;
+      }
+      if (sheet && !dirs.length && (onSheetRow || (at ? false : hasFolder))) {
         if (rnXls) rnXls.value = sheet;
         readCells();
         var rest = files.filter(function (p) {
@@ -6018,7 +6247,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         invalidate();
         return;
       }
-      if (sheet && !dirs.length && !hasFolder && byList()) {
+      if (sheet && !dirs.length && !hasFolder && !onSheetRow && byList()) {
         // 文件夹清空了，这张表就不该还当名单挂着，不然拖进来改的是表自己却按名单改
         rnListNames = [];
         if (rnXls) rnXls.value = '';
@@ -6080,18 +6309,39 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         if (dirs.length > 1) log("\u62D6\u8FDB\u6765 ".concat(dirs.length, " \u4E2A\u6587\u4EF6\u5939\uFF0C\u5E8F\u53F7\u4ECE\u7B2C\u4E00\u4E2A\u6587\u4EF6\u5939\u63A5\u7740\u5F80\u4E0B\u6392"), 'l-ok');
       }
     } else if (page === 'convert') {
-      paths.forEach(function (p) {
-        if (!cvPaths.includes(p)) cvPaths.push(p);
+      // 音乐 / 视频、图片、纯文本现在都在这一页，按拖进来的东西自己挑标签
+      var kindsAll = paths.map(function (p) {
+        return kindOf(p);
       });
-      renderCv();
+      if (kindsAll.every(function (k) {
+        return k === 'img';
+      })) {
+        g_ctab = 'img';
+        switchSub('#p-convert', 'img', 'cv-img');
+        paths.forEach(function (p) {
+          if (!imPaths.includes(p)) imPaths.push(p);
+        });
+        renderImg();
+      } else if (kindsAll.every(function (k) {
+        return k === 'text';
+      })) {
+        g_ctab = 'text';
+        switchSub('#p-convert', 'text', 'cv-text');
+        paths.forEach(function (p) {
+          if (!txPaths.includes(p)) txPaths.push(p);
+        });
+        txProbe();
+      } else {
+        g_ctab = 'audio';
+        switchSub('#p-convert', 'audio', 'cv-audio');
+        paths.forEach(function (p) {
+          if (!cvPaths.includes(p)) cvPaths.push(p);
+        });
+        renderCv();
+      }
     } else if (page === 'ocr') {
       ocAdd(paths);
       log("\u52A0\u8FDB\u6765 ".concat(paths.length, " \u4E2A\uFF0C\u70B9\u300C\u5F00\u59CB\u8BC6\u522B\u300D\u5C31\u884C"), 'l-ok');
-    } else if (page === 'img') {
-      paths.forEach(function (p) {
-        if (!imPaths.includes(p)) imPaths.push(p);
-      });
-      renderImg();
     } else if (page === 'merge') {
       var skipped = 0;
       paths.forEach(function (p) {
@@ -6136,16 +6386,6 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     } else if (page === 'scan') {
       resetScan(); // 换了目标文件夹，旧结果别赖着
       if ($('#scan-path')) $('#scan-path').value = entries[0].path;
-    } else if (page === 'text') {
-      var only = (entries || []).filter(function (e) {
-        return !e.isdir;
-      }).map(function (e) {
-        return e.path;
-      });
-      (only.length ? only : paths).forEach(function (p) {
-        if (!txPaths.includes(p)) txPaths.push(p);
-      });
-      txProbe();
     } else if (page === 'topdf') {
       paths.forEach(function (p) {
         if (!tpPaths.includes(p)) tpPaths.push(p);
@@ -6154,20 +6394,24 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     } else if (page === 'split') {
       var one = paths[0] || '';
       var low = one.toLowerCase();
-      if (low.endsWith('.docx')) {
-        if ($('#ws-file')) $('#ws-file').value = one;
+      var docs = paths.filter(function (q) {
+        return /\.docx$/i.test(q);
+      });
+      if (docs.length) {
+        // 拖进来几个就拆几个，以前只认第一个，第二份等于白拖。
+        if ($('#ws-file')) $('#ws-file').value = docs.join('\n');
         var t = $('[data-stab="word"]');
         if (t) t.click();
-        log('拖进来 1 个 Word，切到「Word」页', 'l-ok');
+        log("\u62D6\u8FDB\u6765 ".concat(docs.length, " \u4E2A Word\uFF0C\u5207\u5230\u300CWord\u300D\u9875"), 'l-ok');
       } else if (/\.xlsx?$|\.xlsm$/.test(low)) {
         if ($('#xs-file')) $('#xs-file').value = one;
-        var _t15 = $('[data-stab="excel"]');
-        if (_t15) _t15.click();
+        var _t17 = $('[data-stab="excel"]');
+        if (_t17) _t17.click();
         log('拖进来 1 个 Excel，切到「Excel」页', 'l-ok');
       } else if ($('#sp-file')) {
         $('#sp-file').value = one;
-        var _t16 = $('[data-stab="pdf"]');
-        if (_t16) _t16.click();
+        var _t18 = $('[data-stab="pdf"]');
+        if (_t18) _t18.click();
       }
     } else if (page === 'fill') {
       // 源文件空着就放源文件，已经有源文件就往模板里放
@@ -6196,6 +6440,35 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   var _lastDropSig = '',
     _lastDropAt = 0;
+  // 把外壳报上来的落点换算成页面坐标。外壳给的是客户区物理像素 + 当时的缩放比，
+  // 网页这边要的是 CSS 像素，直接除一下就是。
+  function dropPoint(item) {
+    if (!item || typeof item.px !== 'number' || typeof item.py !== 'number') return null;
+    var dpr = item.dpr || window.devicePixelRatio || 1;
+    return {
+      x: item.px / dpr,
+      y: item.py / dpr
+    };
+  }
+
+  // 点在不在这个控件上（四周放宽几像素，贴着边松手也算）
+  function inBox(el, pt, pad) {
+    if (!el || !pt) return false;
+    var r = el.getBoundingClientRect();
+    var m = pad == null ? 6 : pad;
+    return pt.x >= r.left - m && pt.x <= r.right + m && pt.y >= r.top - m && pt.y <= r.bottom + m;
+  }
+
+  // 拖到「按表格改名」那一行上方时点亮它，让人知道松手会发生什么
+  function markSheetRow(pt) {
+    var box = $('#rn-xls');
+    if (!box) return;
+    var on = inBox(box, pt, 4);
+    box.classList.toggle('drop-here', on);
+    if (on && !box.__dropTip) {
+      box.__dropTip = 1;
+    }
+  }
   function handleDrop(item) {
     var entries = item.entries || (item.paths || []).map(function (p) {
       return {
@@ -6232,7 +6505,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       var onTab = document.querySelector('#p-convert .seg-btn.is-on');
       if (onTab && onTab.dataset.ctab === 'topdf') here = 'topdf';
     }
-    var CUR_OK = ['merge', 'vault', 'unzip', 'rename', 'convert', 'topdf', 'img', 'ocr', 'text', 'split', 'fill', 'mkdir', 'scan', 'compare'];
+    var CUR_OK = ['merge', 'vault', 'unzip', 'rename', 'convert', 'topdf', 'ocr', 'split', 'fill', 'mkdir', 'scan', 'compare'];
     var page = forcedPage(entries) || (CUR_OK.indexOf(here) >= 0 ? here : pageForDrop(entries));
     if (!page) {
       var bad = entries.slice(0, 3).map(function (e) {
@@ -6284,7 +6557,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _pollDrop() {
     _pollDrop = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee85() {
-      var j, _t42;
+      var j, _t44;
       return _regenerator().w(function (_context86) {
         while (1) switch (_context86.p = _context86.n) {
           case 0:
@@ -6303,7 +6576,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 2:
             _context86.p = 2;
-            _t42 = _context86.v;
+            _t44 = _context86.v;
           case 3:
             return _context86.a(2);
         }
@@ -6332,8 +6605,14 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         showVeil(true);
         return;
       }
+      if (d.type === 'drag-over') {
+        markSheetRow(dropPoint(d));
+        return;
+      }
       if (d.type === 'drag-leave') {
         showVeil(false);
+        var b = $('#rn-xls');
+        if (b) b.classList.remove('drop-here');
         return;
       }
       if (d.type === 'drop' && d.entries && d.entries.length) {
@@ -6515,7 +6794,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _cvProbe() {
     _cvProbe = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee86() {
-      var vids, sig, my, j, _t43;
+      var vids, sig, my, j, _t45;
       return _regenerator().w(function (_context87) {
         while (1) switch (_context87.p = _context87.n) {
           case 0:
@@ -6566,7 +6845,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 5:
             _context87.p = 5;
-            _t43 = _context87.v;
+            _t45 = _context87.v;
             cvInfo = {
               count: 0,
               bytes: 0,
@@ -6647,7 +6926,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     return renderCv();
   });
   on('#cv-add', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee52() {
-    var j, _t17;
+    var j, _t19;
     return _regenerator().w(function (_context52) {
       while (1) switch (_context52.p = _context52.n) {
         case 0:
@@ -6667,8 +6946,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 2:
           _context52.p = 2;
-          _t17 = _context52.v;
-          log(_t17.message, 'l-err');
+          _t19 = _context52.v;
+          log(_t19.message, 'l-err');
         case 3:
           return _context52.a(2);
       }
@@ -6679,7 +6958,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     renderCv();
   });
   on('#cv-go', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee53() {
-    var to, out, quality, j, _t18;
+    var to, out, quality, j, _t20;
     return _regenerator().w(function (_context53) {
       while (1) switch (_context53.p = _context53.n) {
         case 0:
@@ -6715,8 +6994,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 4:
           _context53.p = 4;
-          _t18 = _context53.v;
-          log(_t18.message, 'l-err');
+          _t20 = _context53.v;
+          log(_t20.message, 'l-err');
         case 5:
           _context53.p = 5;
           btnBusy('#cv-go', false, '开始转');
@@ -6744,7 +7023,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   /* 音频格式按这台机器的内核来摆：写不出来的直接摘掉，免得点了才报错 */
   _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee54() {
-    var j, can, vcan, sel, _t19;
+    var j, can, vcan, sel, _t21;
     return _regenerator().w(function (_context54) {
       while (1) switch (_context54.p = _context54.n) {
         case 0:
@@ -6771,7 +7050,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 3:
           _context54.p = 3;
-          _t19 = _context54.v;
+          _t21 = _context54.v;
         case 4:
           return _context54.a(2);
       }
@@ -6799,7 +7078,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     }
     function _loadZipCaps() {
       _loadZipCaps = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee56(refresh) {
-        var j, pack, lack, say, _t20;
+        var j, pack, lack, say, _t22;
         return _regenerator().w(function (_context56) {
           while (1) switch (_context56.p = _context56.n) {
             case 0:
@@ -6842,7 +7121,22 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
               break;
             case 2:
               _context56.p = 2;
-              _t20 = _context56.v;
+              _t22 = _context56.v;
+              // 探测失败时绝不能把 rar / 7z 全放开：放开了用户一点就是一句报错。
+              // 这时只留 zip，它是内置的，不依赖任何外部软件。
+              btns.forEach(function (b) {
+                if (b.dataset.fmt === 'zip') return;
+                b.disabled = true;
+                b.title = '没探测到对应的压缩软件，这次只提供 zip';
+                if (b.classList.contains('is-on')) {
+                  b.classList.remove('is-on');
+                  var z = btns.find(function (o) {
+                    return o.dataset.fmt === 'zip';
+                  });
+                  if (z) z.classList.add('is-on');
+                }
+              });
+              if (hint) hint.textContent = '没探测到这台机器装了什么压缩软件，这次只提供 zip（内置，不依赖任何软件）。';
             case 3:
               return _context56.a(2);
           }
@@ -7000,7 +7294,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   function _openPeek() {
     _openPeek = _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee87(f) {
-      var nm, pw, listed, i, j, ans, noPreviewNote, m, _t44;
+      var nm, pw, listed, i, j, ans, noPreviewNote, m, _t46;
       return _regenerator().w(function (_context88) {
         while (1) switch (_context88.p = _context88.n) {
           case 0:
@@ -7036,8 +7330,8 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
             break;
           case 5:
             _context88.p = 5;
-            _t44 = _context88.v;
-            log('列不出来：' + _t44.message + '（那就直接点「开始解压」整包解）', 'l-err');
+            _t46 = _context88.v;
+            log('列不出来：' + _t46.message + '（那就直接点「开始解压」整包解）', 'l-err');
             return _context88.a(2);
           case 6:
             if (!j.need_password) {
@@ -7207,7 +7501,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (e.target && e.target.id === 'done-mask') closeFinish();
   });
   on('#done-open', 'click', /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee59() {
-    var m, _t21;
+    var m, _t23;
     return _regenerator().w(function (_context59) {
       while (1) switch (_context59.p = _context59.n) {
         case 0:
@@ -7228,14 +7522,14 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 3:
           _context59.p = 3;
-          _t21 = _context59.v;
+          _t23 = _context59.v;
           // 别静默：就地显示原因，不然看起来就是"点了没反应"
           m = $('#done-msg');
           if (m) {
-            m.textContent = '打不开：' + _t21.message + '（' + donePath + '）';
+            m.textContent = '打不开：' + _t23.message + '（' + donePath + '）';
             m.style.color = 'var(--danger)';
           }
-          log('打不开：' + _t21.message, 'l-err');
+          log('打不开：' + _t23.message, 'l-err');
         case 4:
           return _context59.a(2);
       }
@@ -7263,7 +7557,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   var beatFailed = 0;
   api('/api/ping', {}).catch(function () {}); // 立刻打一次，刷新后才不会被当成窗口关闭
   setInterval(/*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee60() {
-    var _t22;
+    var _t24;
     return _regenerator().w(function (_context60) {
       while (1) switch (_context60.p = _context60.n) {
         case 0:
@@ -7276,7 +7570,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 2:
           _context60.p = 2;
-          _t22 = _context60.v;
+          _t24 = _context60.v;
           beatFailed++;
           if (beatFailed === 2) log('和后端的连接断了，关掉窗口重新双击 exe', 'l-err');
         case 3:
@@ -7293,7 +7587,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   /* ---------- 起手 ---------- */
 
   _asyncToGenerator(/*#__PURE__*/_regenerator().m(function _callee61() {
-    var info, _t23;
+    var info, _t25;
     return _regenerator().w(function (_context61) {
       while (1) switch (_context61.p = _context61.n) {
         case 0:
@@ -7318,9 +7612,9 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
           break;
         case 3:
           _context61.p = 3;
-          _t23 = _context61.v;
+          _t25 = _context61.v;
           setState('连不上', 'bad');
-          log('本地服务没响应：' + _t23.message, 'l-err');
+          log('本地服务没响应：' + _t25.message, 'l-err');
         case 4:
           return _context61.a(2);
       }

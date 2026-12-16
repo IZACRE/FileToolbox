@@ -15,9 +15,12 @@ Grab the build for your system from the [Releases](../../releases) page.
 | File | Platform | How to run |
 |---|---|---|
 | `FileToolbox.exe` | Windows 7 SP1 / 8.1 / 10 / 11 (x64) | Double-click. A window opens, drag files straight into it. |
-| `FileToolbox-1.2.4-linux-x86_64.run` | Linux x86_64 (glibc 2.17+) | `chmod +x` then run it. It unpacks to `~/.cache/FileToolbox/1.2.4`. |
+| `FileToolbox-1.2.5-linux-x86_64.tar.xz` | Linux x86_64 (glibc 2.17+) | Unpack, then run `start.sh`. |
+| `filetoolbox_1.2.5_loongarch64.deb` | 麒麟 / LoongArch64 | `sudo dpkg -i filetoolbox_1.2.5_loongarch64.deb` |
 
-Everything needed is inside the file: Python runtime (Windows 3.8 / Linux 3.12), ffmpeg, Pillow, UCRT for older Windows — no installs, no network.
+Everything needed is inside the file: Python runtime (Windows 3.8 / Linux 3.12), ffmpeg, Pillow, 7-Zip — no installs, no network.
+
+On Windows 7 / 8, the Universal C Runtime (KB2999226) must already be installed — it ships with any machine that has run Windows Update since 2015. Windows 10 / 11 include it.
 
 Nothing is written outside your user profile, and nothing is registered system-wide. Delete the file and every trace is gone.
 
