@@ -446,34 +446,79 @@ static void fall_back_to_browser(void) {
     open_modern_browser(browser_url());
 }
 
+// 问注册表 App Paths：Chrome / Edge 装在用户目录、装在 D 盘，这里都留了记录。
+// 只按 "C:\Program Files" 硬找会漏掉一大半机器，漏了就只能退回普通浏览器标签页。
+static BOOL exe_from_app_paths(const wchar_t *exe_name, wchar_t *out, DWORD cch) {
+    static const HKEY roots[] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    wchar_t key[512];
+    _snwprintf_s(key, _countof(key), _TRUNCATE,
+                 L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\%s", exe_name);
+    for (int i = 0; i < 2; i++) {
+        HKEY h = NULL;
+        if (RegOpenKeyExW(roots[i], key, 0, KEY_READ | KEY_WOW64_64KEY, &h) != ERROR_SUCCESS)
+            continue;
+        DWORD type = 0, n = cch * sizeof(wchar_t);
+        LONG r = RegQueryValueExW(h, NULL, NULL, &type, (LPBYTE)out, &n);
+        RegCloseKey(h);
+        if (r != ERROR_SUCCESS || type != REG_SZ) continue;
+        // 有的机器把引号一起写进去了
+        wchar_t *p = out;
+        if (*p == L'"') {
+            p++;
+            size_t L = wcslen(p);
+            if (L && p[L - 1] == L'"') p[L - 1] = 0;
+            memmove(out, p, (wcslen(p) + 1) * sizeof(wchar_t));
+        }
+        if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return TRUE;
+    }
+    return FALSE;
+}
+
+// 往候选表里塞一条：环境变量先展开，文件不在就算没这条。
+static void push_cand(wchar_t *paths, int *n, int cap, const wchar_t *tpl) {
+    if (*n >= cap) return;
+    wchar_t buf[MAX_PATH * 2];
+    if (!ExpandEnvironmentStringsW(tpl, buf, _countof(buf))) return;
+    if (GetFileAttributesW(buf) == INVALID_FILE_ATTRIBUTES) return;
+    wchar_t *slot = paths + (size_t)(*n) * (MAX_PATH * 2);
+    wcscpy_s(slot, MAX_PATH * 2, buf);
+    (*n)++;
+}
+
 // 用 Edge / Chrome 打开网址。
 // 系统默认浏览器可能是 360、搜狗这类旧内核的东西，界面在那边会散架、按钮也点不动，
-// 所以这里先按固定路径找一遍 Edge 和 Chrome，找到就用它；都没有才退回默认浏览器。
+// 所以先把 Chrome / Edge 的真实位置问出来，用它的 --app 模式开一个无地址栏的窗口。
 static BOOL open_modern_browser(const wchar_t *url) {
-    static const wchar_t *kCand[] = {
-        L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-        L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-        L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-        L"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-        nullptr
-    };
-    int i;
-    for (i = 0; kCand[i]; i++) {
-        if (GetFileAttributesW(kCand[i]) == INVALID_FILE_ATTRIBUTES) continue;
+    static wchar_t paths[8][MAX_PATH * 2];
+    int n = 0;
+    // ① 注册表最准：用户级安装（%LOCALAPPDATA%）和换盘安装都记在这里
+    if (n < 8 && exe_from_app_paths(L"chrome.exe", paths[n], MAX_PATH * 2)) n++;
+    if (n < 8 && exe_from_app_paths(L"msedge.exe", paths[n], MAX_PATH * 2)) n++;
+    // ② 常见路径兜底，包括用户目录下那份
+    push_cand(&paths[0][0], &n, 8, L"%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe");
+    push_cand(&paths[0][0], &n, 8, L"%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe");
+    push_cand(&paths[0][0], &n, 8, L"%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe");
+    push_cand(&paths[0][0], &n, 8, L"%LOCALAPPDATA%\\Microsoft\\Edge\\Application\\msedge.exe");
+    push_cand(&paths[0][0], &n, 8, L"%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe");
+    push_cand(&paths[0][0], &n, 8, L"%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe");
+
+    for (int i = 0; i < n; i++) {
+        const wchar_t *kCand = paths[i];
+        if (GetFileAttributesW(kCand) == INVALID_FILE_ATTRIBUTES) continue;
         // 命令行要可写，worker 线程里做一份副本
-        size_t n = wcslen(kCand[i]) + wcslen(url) * 2 + 128;
-        wchar_t *cmd = (wchar_t *)malloc(n * sizeof(wchar_t));
+        size_t need = wcslen(kCand) + wcslen(url) * 2 + 128;
+        wchar_t *cmd = (wchar_t *)malloc(need * sizeof(wchar_t));
         if (!cmd) continue;
         // --app 去掉地址栏和标签页，看着就是程序自己的窗口；尺寸按工具窗口来
-        swprintf(cmd, n, L"\"%s\" --app=\"%s\" --window-size=1200,820 --window-position=120,60",
-                 kCand[i], url);
+        swprintf(cmd, need, L"\"%s\" --app=\"%s\" --window-size=1200,820 --window-position=120,60",
+                 kCand, url);
         STARTUPINFOW si2;
         PROCESS_INFORMATION pi2;
         ZeroMemory(&si2, sizeof(si2));
         si2.cb = sizeof(si2);
         ZeroMemory(&pi2, sizeof(pi2));
         BOOL ok = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si2, &pi2);
-        diag(L"CreateProcess(%s) = %d", kCand[i], (int)ok);
+        diag(L"CreateProcess(%s) = %d", kCand, (int)ok);
         free(cmd);
         if (ok) {
             CloseHandle(pi2.hThread);

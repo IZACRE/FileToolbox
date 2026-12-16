@@ -256,7 +256,7 @@ def build_launcher() -> Path:
            "-o", str(exe), str(LAUNCHER_SRC),
            str(mz / "miniz.c"), str(mz / "miniz_tinfl.c"), str(mz / "miniz_tdef.c"),
            str(res),
-           "-lole32", "-loleaut32", "-luuid", "-luser32",
+           "-lole32", "-loleaut32", "-luuid", "-luser32", "-ladvapi32",
            "-lshell32", "-lshlwapi", "-lgdi32"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
