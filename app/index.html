@@ -5,7 +5,86 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FileToolbox</title>
 <link rel="icon" href="icon.png"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%2312a594%27/%3E%3Ctext x=%2716%27 y=%2722%27 font-size=%2717%27 fill=%27white%27 text-anchor=%27middle%27 font-family=%27sans-serif%27%3E%E6%96%87%3C/text%3E%3C/svg%3E">
+<script>
+/* 旧内核兜底：这段只用 ES5 写法，保证老浏览器也能执行。
+   下面探到的几个语法老内核都解析不了，只要有一条挂掉，就说明这浏览器开不了界面。 */
+(function () {
+  var probes = ["var a={b:1};return a?.b", "var a=null;return a??1",
+                "var f=(x)=>x;return f(1)", "var s=`t${1}`;return s",
+                "return (async function(){})()"], ok = true, i;
+  for (i = 0; i < probes.length; i++) {
+    try { new Function(probes[i]); } catch (e) { ok = false; break; }
+  }
+  if (ok) { try { if (!window.Promise || !window.fetch) ok = false; } catch (e) { ok = false; } }
+  if (ok) return;
+  var src = location.href;
+  var box = document.createElement("div");
+  box.setAttribute("style", "position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;" +
+    "background:#f6f8fa;color:#1a1f24;font:16px/1.9 'Microsoft YaHei',SimSun,sans-serif;padding:40px;");
+  box.innerHTML = '<div style="max-width:680px;margin:0 auto">' +
+    '<div style="font-size:22px;font-weight:700;margin-bottom:6px">这个浏览器太旧，界面开不出来</div>' +
+    '<div style="color:#5b6570;margin-bottom:22px">功能本身没问题，是浏览器的内核版本太低（需要 Edge / Chrome 80 以上）。换个浏览器打开同一个地址就好。</div>' +
+    '<div style="background:#fff;border:1px solid #dfe4ea;border-radius:10px;padding:16px;margin-bottom:18px">' +
+    '<div style="font-size:13px;color:#5b6570;margin-bottom:8px">把下面这个地址复制出来，粘到 Edge 或 Chrome 的地址栏：</div>' +
+    '<div id="ftb-url" style="font:15px/1.6 Consolas,monospace;word-break:break-all;user-select:all">' + src + '</div>' +
+    '</div>' +
+    '<div><a href="microsoft-edge:' + src + '" style="display:inline-block;background:#12a594;color:#fff;' +
+    'text-decoration:none;padding:10px 20px;border-radius:8px;font-weight:600">用 Edge 打开</a></div>' +
+    '<div style="margin-top:20px;font-size:13px;color:#8b949e">窗口先别关，它是后台服务；关掉服务就停了。</div>' +
+    '</div>';
+  var mount = function () { try { document.body.appendChild(box); } catch (e) {} };
+  if (document.body) mount(); else document.addEventListener("DOMContentLoaded", mount);
+})();
+</script>
+<script>
+/* 出错别装死：直接双击 index.html（file://）或者脚本报错时，页面顶上挂一条红条说清楚。
+   只用 ES5，老内核也跑得动。 */
+(function () {
+  function bar(title, msg) {
+    try {
+      if (document.getElementById("ftb-err")) return;
+      var d = document.createElement("div");
+      d.id = "ftb-err";
+      d.setAttribute("style", "position:fixed;left:0;top:0;right:0;z-index:2147483646;background:#b3261e;" +
+        "color:#fff;font:14px/1.7 'Microsoft YaHei',SimSun,sans-serif;padding:10px 44px 10px 16px;");
+      d.innerHTML = '<b>' + title + '</b> <span style="opacity:.9">' + msg + '</span>' +
+        '<a href="javascript:void 0" id="ftb-err-x" style="position:absolute;right:12px;top:8px;color:#fff;' +
+        'text-decoration:none;font-size:18px;line-height:1">×</a>';
+      document.body ? document.body.appendChild(d)
+                    : document.addEventListener("DOMContentLoaded", function () { document.body.appendChild(d); });
+      var x = document.getElementById("ftb-err-x");
+      if (x) x.onclick = function () { if (d.parentNode) d.parentNode.removeChild(d); };
+    } catch (e) {}
+  }
+  if (location.protocol === "file:") {
+    bar("这样打开用不了。", "这是直接双击网页文件打开的，后台服务没启动，按钮点了不会有反应。" +
+        "请关掉这一页，双击 FileToolbox 主程序，让它自己把界面打开。");
+    return;
+  }
+  window.onerror = function (m, src, line, col) {
+    bar("界面出错了：" + m, "位置 " + String(src).split("/").pop() + " 第 " + line + " 行。把这条红字截图发我。");
+    return false;
+  };
+  window.addEventListener("unhandledrejection", function (ev) {
+    var r = ev && ev.reason, msg = (r && r.message) ? r.message : String(r);
+    bar("界面出错了：" + msg, "把这条红字截图发我。");
+  });
+})();
+</script>
 <link rel="stylesheet" href="style.css">
+<script>
+/* 老内核没有 grid：补一套 flex 布局，别让页面散成一片 */
+(function () {
+  var ok = false;
+  try { ok = !!(window.CSS && CSS.supports && CSS.supports("display", "grid")); } catch (e) { ok = false; }
+  if (ok) return;
+  try { document.documentElement.className += " compat"; } catch (e) {}
+  var l = document.createElement("link");
+  l.rel = "stylesheet"; l.href = "style.compat.css";
+  document.head.appendChild(l);
+})();
+</script>
+
 </head>
 <body ondragover="return false" ondragenter="return false" ondragleave="return false">
 
@@ -1168,6 +1247,7 @@
     </div>
   </div>
 
+<script src="polyfills.js"></script>
 <script src="app.js"></script>
 <script src="langbtn.js"></script>
 </body>

@@ -1,0 +1,59 @@
+/* 老内核布局补丁：只在没有 grid 的浏览器里加载（Chrome 57 以前、IE11 之类）。
+   主样式表照常加载，这里只把撑不起来的几处用 flex 顶上去。 */
+
+body { display: flex; display: -ms-flexbox; align-items: stretch; }
+
+aside.rail {
+  flex: 0 0 216px; -ms-flex: 0 0 216px;
+  height: 100vh; overflow-y: auto; overflow-x: hidden;
+}
+
+main.stage, .stage {
+  flex: 1 1 auto; -ms-flex: 1 1 auto;
+  display: flex; display: -ms-flexbox; flex-direction: column;
+  min-width: 0; min-height: 0; height: 100vh;
+}
+
+/* 图标居中：place-items 的替代 */
+.logo, .thumb.ph, .orderlist .rm, .nav-item svg, .iconbtn svg {
+  display: flex; display: -ms-flexbox;
+  align-items: center; -ms-flex-align: center;
+  justify-content: center; -ms-flex-pack: center;
+}
+
+/* 扫描统计：grid 自适应列 -> 等分换行 */
+.stats { display: block; }
+.stats::after { content: ""; display: block; clear: both; }
+.stats > * {
+  float: left; width: 22%; margin: 0 1.5% 10px 0; box-sizing: border-box;
+}
+
+/* 对照双列 */
+.cmp-cols { display: block; }
+.cmp-cols > * { width: 48%; float: left; margin-right: 4%; box-sizing: border-box; }
+.cmp-cols > *:last-child { margin-right: 0; }
+.cmp-cols::after { content: ""; display: block; clear: both; }
+
+/* 改名预览的一行五段 */
+.preview li { display: flex; display: -ms-flexbox; align-items: center; }
+.preview li > * { margin-right: 12px; }
+.preview li > *:last-child { margin-right: 0; }
+.preview li .old, .preview li .arrow { flex: 1 1 auto; -ms-flex: 1 1 auto; min-width: 0; }
+
+/* flex 间距的兜底：老内核不认 gap，用外边距补 */
+.row > * { margin-right: 8px; }
+.row > *:last-child { margin-right: 0; }
+.nav-item + .nav-item { margin-top: 2px; }
+.nav-label { margin-top: 11px; }
+.card-head > * + * { margin-left: 8px; }
+.seg-btn + .seg-btn { margin-left: 4px; }
+
+/* inset 简写不认 */
+.drop-veil, .veil, .shade, .mask { top: 0; right: 0; bottom: 0; left: 0; }
+
+/* min() / clamp() 不认，给个能用的固定值 */
+.drawer { width: 86vw; }
+.dir-box { width: 88vw; max-height: 80vh; }
+.done-box { width: 84vw; }
+.uz-pop-box { width: 90vw; max-height: 76vh; }
+.preview { max-height: 420px; }

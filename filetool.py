@@ -8136,6 +8136,34 @@ def _png_write(path: Path, w: int, h: int, bpp: int, pix: bytes) -> None:
                      chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b""))
 
 
+_GDK_STATE = None
+
+
+def _gdk_ok() -> bool:
+    """国产系统上的第三条路：系统自带的 gdk-pixbuf。
+
+    GTK 桌面（麒麟/UOS/deepin）必然装着它，能读 jpg/png/gif/tiff/webp，
+    也不用往里装任何东西。和 CPU 架构无关，龙芯一样能用。
+    """
+    global _GDK_STATE
+    if _GDK_STATE is None:
+        try:
+            base = Path(__file__).resolve().parent
+            d = base / "app"
+            if d.is_dir() and str(d) not in sys.path:
+                sys.path.insert(0, str(d))
+            import img_gdk  # type: ignore
+            _GDK_STATE = bool(img_gdk.available())
+        except Exception:
+            _GDK_STATE = False
+    return _GDK_STATE
+
+
+def _gdk_convert(src: Path, dst: Path, side: int = 0, quality: int = 88) -> None:
+    import img_gdk  # type: ignore
+    img_gdk.convert(src, dst, side=side, quality=quality)
+
+
 def _pure_convert(src: Path, dst: Path) -> None:
     se, de = src.suffix.lower(), dst.suffix.lower()
     if se == ".png" and de == ".bmp":
@@ -8397,15 +8425,22 @@ def cmd_imgconv(args) -> None:
         print(" 再压一次只会更大，所以什么都没做 —— 想变小就把质量调到 85 左右，或填个最长边。")
         return
     backend = "ImageMagick" if mg else ("Windows 内置" if IS_WIN else "内置 Python")
-    print(f" 共 {len(imgs)} 张 → {to.upper()}，后端：{backend}，图直接出在各自旁边（不套文件夹）")
+    outdir = str(getattr(args, "out", None) or "").strip()
+    where_txt = f"统一放到 {outdir}" if outdir else "图直接出在各自旁边（不套文件夹）"
+    print(f" 共 {len(imgs)} 张 → {to.upper()}，后端：{backend}，{where_txt}")
     if to in ("png", "bmp", "gif", "psd", "tga", "ppm", "ico", "exr", "hdr"):
         print(f" {to.upper()} 是无损/限色格式，质量 {quality} 对它不起作用，体积不会跟着变")
     else:
         print(f" 质量 {quality}" + (f"，最长边 {side}px" if side else ""))
 
     def _dst_for(src: Path) -> Path:
-        # 同名就加序号（jpg 压 jpg 这种），绝不覆盖原图
-        d = src.with_suffix(ext)
+        # 指定了导出目录就统一进去；没指定就还放原图旁边
+        if outdir:
+            Path(outdir).mkdir(parents=True, exist_ok=True)
+            d = Path(outdir) / (src.stem + ext)
+        else:
+            d = src.with_suffix(ext)
+        # 同名就加序号，绝不覆盖原文件
         return unique_path(d) if d.exists() else d
 
     if IS_WIN and not mg:
@@ -8432,6 +8467,8 @@ def cmd_imgconv(args) -> None:
                         raise RuntimeError((msg or "没生成文件").splitlines()[-1][:120])
                 elif _has_module("PIL"):
                     _pil_convert(src, dst, side, quality)
+                elif _gdk_ok():
+                    _gdk_convert(src, dst, side, quality)
                 else:
                     _pure_convert(src, dst)
                 done += 1
@@ -8457,6 +8494,7 @@ def cmd_imgzip(args) -> None:
     done = fail = 0
     before = after = 0
     pil_ok = (not mg) and _has_module("PIL")
+    gdk_ok = (not mg) and (not pil_ok) and _gdk_ok()
     for i, src in enumerate(imgs, start=1):
         _d = src.with_suffix(".jpg")
         dst = unique_path(_d) if _d.exists() else _d
@@ -8464,6 +8502,11 @@ def cmd_imgzip(args) -> None:
         if pil_ok:
             try:
                 _pil_convert(src, dst, side, quality)
+            except Exception as exc:
+                okk, msg = False, f"{type(exc).__name__}: {exc}"
+        elif gdk_ok:
+            try:
+                _gdk_convert(src, dst, side, quality)
             except Exception as exc:
                 okk, msg = False, f"{type(exc).__name__}: {exc}"
         else:
@@ -13508,6 +13551,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--to", default=None, help="jpg/png/bmp/gif/tif")
     p_conv.add_argument("--side", type=int, default=0, help="长边像素，0=不缩放")
     p_conv.add_argument("--quality", type=int, default=88)
+    p_conv.add_argument("--out", default="", help="导出到这个文件夹；空=放原图旁边")
     p_conv.set_defaults(func=cmd_imgconv)
 
     p_img = sub.add_parser("imgzip", help="图片批量压缩（需要 ImageMagick）")

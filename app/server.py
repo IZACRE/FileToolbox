@@ -256,7 +256,9 @@ def api_extract(body):
     force = bool(body.get("force"))     # 用户点了「包没密码，直接试」
 
     kw = dict(paths=raw, out=out, password=pw or None,
-              name=None, keep_archive=bool(body.get("keep")),
+              # 默认保留原压缩包：解压这种动作绝不能默认把用户的原件删掉，
+              # 只有前端明确传 keep=false（用户取消了那个勾）才删。
+              name=None, keep_archive=bool(body.get("keep", True)),
               no_prompt=True, force=force)
     try:
         log = call(F.cmd_decrypt, **kw)
@@ -1889,7 +1891,8 @@ def api_img(body):
             seen = set()
         try:
             logs.append(_clean_log(call(F.cmd_imgconv, dir=raw, to=to,
-                                        side=side, quality=quality)))
+                                        side=side, quality=quality,
+                                        out=str(want) if want else "")))
         except Exception as exc:
             logs.append(f"[失败] {p.name}：{exc}")
             continue

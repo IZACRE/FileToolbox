@@ -391,6 +391,7 @@ typedef HRESULT (STDAPICALLTYPE *PFN_CREATE_ENV)(
 static PFN_CREATE_ENV g_create_env = nullptr;
 
 static wchar_t g_root[MAX_PATH * 2] = {0};
+static HANDLE g_py_proc = nullptr;   // 浏览器模式下由投递窗负责收尾
 static bool    g_ui_en = false;   // 界面语言：跟网页那边一致，读 lang.txt
 static DWORD   g_t0 = 0;          // 进程启动时刻，diag 每行打相对毫秒
 
@@ -426,6 +427,64 @@ static HINSTANCE g_inst_bm = nullptr;    // 浏览器模式下的实例句柄（
 static volatile LONG g_ctrl_started = 0;  // 控制器只允许创建一次
 static HWND g_hwnd = nullptr;
 static const wchar_t *g_url = nullptr;
+// 浏览器窗口里打开时给地址带个标记，页面顶部会挂一行说明；不带标记就是内嵌窗口。
+static const wchar_t *browser_url(void) {
+    static wchar_t buf[1200];
+    if (!g_url) return L"";
+    wcsncpy(buf, g_url, 1100);
+    buf[1100] = 0;
+    wcscat(buf, L"&w=browser");
+    return buf;
+}
+static void run_drop_window_thread(HINSTANCE inst);
+static BOOL open_modern_browser(const wchar_t *url);
+// 没 WebView2 或者核心没建起来：静默换浏览器，不留空窗口、不弹提示。
+static void fall_back_to_browser(void) {
+    g_browser_mode = TRUE;
+    if (g_hwnd) ShowWindow(g_hwnd, SW_HIDE);
+    if (g_inst_bm) run_drop_window_thread(g_inst_bm);
+    open_modern_browser(browser_url());
+}
+
+// 用 Edge / Chrome 打开网址。
+// 系统默认浏览器可能是 360、搜狗这类旧内核的东西，界面在那边会散架、按钮也点不动，
+// 所以这里先按固定路径找一遍 Edge 和 Chrome，找到就用它；都没有才退回默认浏览器。
+static BOOL open_modern_browser(const wchar_t *url) {
+    static const wchar_t *kCand[] = {
+        L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        L"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+        nullptr
+    };
+    int i;
+    for (i = 0; kCand[i]; i++) {
+        if (GetFileAttributesW(kCand[i]) == INVALID_FILE_ATTRIBUTES) continue;
+        // 命令行要可写，worker 线程里做一份副本
+        size_t n = wcslen(kCand[i]) + wcslen(url) * 2 + 128;
+        wchar_t *cmd = (wchar_t *)malloc(n * sizeof(wchar_t));
+        if (!cmd) continue;
+        // --app 去掉地址栏和标签页，看着就是程序自己的窗口；尺寸按工具窗口来
+        swprintf(cmd, n, L"\"%s\" --app=\"%s\" --window-size=1200,820 --window-position=120,60",
+                 kCand[i], url);
+        STARTUPINFOW si2;
+        PROCESS_INFORMATION pi2;
+        ZeroMemory(&si2, sizeof(si2));
+        si2.cb = sizeof(si2);
+        ZeroMemory(&pi2, sizeof(pi2));
+        BOOL ok = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si2, &pi2);
+        diag(L"CreateProcess(%s) = %d", kCand[i], (int)ok);
+        free(cmd);
+        if (ok) {
+            CloseHandle(pi2.hThread);
+            CloseHandle(pi2.hProcess);
+            return TRUE;
+        }
+    }
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+    diag(L"ShellExecute(默认浏览器) 返回 %p", (void *)r);
+    return (INT_PTR)r > 32;
+}
 static double g_dpr = 0.0;         // 网页报上来的真实 devicePixelRatio
 static bool g_dpi_aware = false;   // 进程是否真的被系统认成 DPI 感知
 
@@ -486,6 +545,92 @@ static void send_drop(HDROP drop) {
     }
     free(json);
     free(cmd);
+}
+
+// ---------- 浏览器模式下的小投递窗 ----------
+// 没有 WebView2 时界面在浏览器里，浏览器拿不到拖进来的真路径。
+// 这里留一个原生小窗专门接拖放：Explorer 把路径交给它，写进 drop.txt，
+// 后台读到后推给浏览器里的页面，效果和在原生窗口里拖一样。
+static LRESULT CALLBACK drop_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_DROPFILES:
+        diag(L"投递窗收到拖放");
+        send_drop((HDROP)w);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(246, 247, 249));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(16, 24, 32));
+        HFONT f1 = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+                               0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei");
+        HFONT f2 = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                               0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei");
+        HGDIOBJ old = SelectObject(dc, f1);
+        TextOutW(dc, 24, 34, L"把文件拖到这里", 16);
+        SelectObject(dc, f2);
+        SetTextColor(dc, RGB(110, 122, 134));
+        TextOutW(dc, 24, 66, L"拖进来和拖到界面里效果一样", 26);
+        TextOutW(dc, 24, 90, L"关掉这个窗口就退出程序", 22);
+        SelectObject(dc, old);
+        DeleteObject(f1);
+        DeleteObject(f2);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_CLOSE:
+        if (g_py_proc) { TerminateProcess(g_py_proc, 0); CloseHandle(g_py_proc); g_py_proc = nullptr; }
+        DestroyWindow(h);
+        ExitProcess(0);   // 小窗关掉就是退出：别把隐藏的主窗和 Python 留在后台
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void run_drop_window(HINSTANCE inst);
+
+static DWORD WINAPI drop_window_thread(void *p) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    run_drop_window((HINSTANCE)p);
+    return 0;
+}
+static void run_drop_window_thread(HINSTANCE inst) {
+    CloseHandle(CreateThread(nullptr, 0, drop_window_thread, (void *)inst, 0, nullptr));
+}
+
+static void run_drop_window(HINSTANCE inst) {
+    WNDCLASSEXW wc = {0};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = drop_proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"FTDropWin";
+    RegisterClassExW(&wc);
+    int w = 360, hgt = 170;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_APPWINDOW, L"FTDropWin", L"FileToolbox 投递口",
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                             sw - w - 40, sh - hgt - 80, w, hgt, nullptr, nullptr, inst, nullptr);
+    if (!h) return;
+    DragAcceptFiles(h, TRUE);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    UpdateWindow(h);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
 }
 
 // ---------- 拖放目标：Windows 把真路径交到这里 ----------
@@ -631,18 +776,11 @@ public:
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller *ctrl) override {
         diag(L"CtrlDone 控制器回调 hr=0x%08X ctrl=%p", (unsigned)hr, (void *)ctrl);
         if (FAILED(hr) || !ctrl) {
-            // 环境在、控制器建不出来（老版本 WebView2 / Win7 常见）：直接用浏览器顶上
-            diag(L"控制器创建失败 hr=0x%08X，改用系统浏览器", (unsigned)hr);
+            // 环境在、控制器建不出来（老版本 WebView2 / Win7 常见）：安静换成浏览器
+            diag(L"控制器创建失败 hr=0x%08X，改用浏览器", (unsigned)hr);
             g_env_ready = 1;
-            if (g_url) {
-                HINSTANCE r = ShellExecuteW(nullptr, L"open", g_url, nullptr, nullptr, SW_SHOWNORMAL);
-                diag(L"ShellExecute(兜底) 返回 %p", (void *)r);
-                MessageBoxW(nullptr, L"这台电脑的 WebView2 版本太老，界面已改用系统浏览器打开。\n\n"
-                                     L"功能不受影响。", L"FileToolbox", MB_ICONINFORMATION | MB_OK);
-            } else {
-                fail(L"界面内核没起来（WebView2）。\n\nWin11 自带，按理说不用装；\n"
-                     L"实在不行去微软下个「WebView2 Runtime」装一下。");
-            }
+            if (g_url) fall_back_to_browser();
+            else fail(L"界面没起来。请把这台机器的截图发我。");
             return S_OK;
         }
         g_ctrl = ctrl;
@@ -683,7 +821,8 @@ public:
 HRESULT STDMETHODCALLTYPE EnvDone::Invoke(HRESULT hr, ICoreWebView2Environment *env) {
     diag(L"EnvDone 环境回调 hr=0x%08X env=%p", (unsigned)hr, (void *)env);
     if (FAILED(hr) || !env) {
-        fail(L"WebView2 环境创建失败。\n\n这台机器可能没装 WebView2 运行时。");
+        diag(L"环境创建失败 hr=0x%08X，改走浏览器", (unsigned)hr);
+        if (g_url) fall_back_to_browser();
         return S_OK;
     }
     g_env = env;
@@ -1359,6 +1498,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     if (!CreateProcessW(NULL, run, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                         NULL, root, &si, &pi))
         fail(L"界面服务启动失败。\n\nPython：%s", py);
+    g_py_proc = pi.hProcess;
     diag(L"Python 进程已拉起，等待地址（同时初始化 WebView2）");
 
     // 与 Python 冷启动并行：先把 WebView2 环境拉起来（异步，回调在 wait_url
@@ -1409,17 +1549,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     if (g_browser_mode) {
         // 这台机器没有可用的 WebView2（Win7 很常见）：用系统默认浏览器打开界面，
         // 界面和服务都在本地跑，功能一个不少，只是没有原生窗口和拖拽。
-        HINSTANCE r = ShellExecuteW(nullptr, L"open", g_url, nullptr, nullptr, SW_SHOWNORMAL);
-        diag(L"ShellExecute 打开浏览器返回 %p", (void *)r);
-        if ((INT_PTR)r <= 32) {
+        // 先立起投递小窗，再开浏览器：拖文件到小窗等于拖进界面
+        run_drop_window_thread(inst);
+        if (!open_modern_browser(browser_url())) {
             MessageBoxW(nullptr, L"没有可用的界面内核，也没能打开默认浏览器。\n\n"
                                  L"请手动在浏览器里打开下面的地址：\n"
                                  L"(地址在本程序同目录的 url.txt 里)",
                         L"FileToolbox", MB_ICONWARNING);
         }
-        MessageBoxW(nullptr, L"这台电脑没有 WebView2 界面内核，已改用系统浏览器打开。\n\n"
-                             L"关掉浏览器并关闭本窗口即可退出程序。",
-                    L"FileToolbox", MB_ICONINFORMATION | MB_OK);
         WaitForSingleObject(pi.hProcess, INFINITE);
         return 0;
     }

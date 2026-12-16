@@ -2,6 +2,9 @@
    只换看得见的字，不动任何逻辑。未收录的条目原样保留中文。 */
 (function () {
   var D = {
+  "：浏览器读不到磁盘路径。点「添加文件」，或者拖到「FileToolbox 投递口」小窗": ": the browser cannot read disk paths. Use Add files, or drop them on the FileToolbox drop window",
+  "这里不支持把东西拖进来，用按钮选，或者拖到「FileToolbox 投递口」小窗": "Dragging in is not supported here. Use the buttons, or drop files on the FileToolbox drop window",
+  "当前在浏览器窗口里运行，功能与内嵌窗口一致；要拖文件，拖到「FileToolbox 投递口」小窗即可。": "Running in a browser window. Everything works the same as the built-in window. To drag files in, drop them on the small FileToolbox drop window.",
   "这个系统没有可用的文字识别组件，所以没有「图片转文字」这一页": "No OCR component on this system, so the Image-to-text page is not shown",
   "用在:": "Used in: ",
   "用在：": "Used in: ",

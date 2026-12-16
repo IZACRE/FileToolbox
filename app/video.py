@@ -23,7 +23,8 @@ TARGETS = VIDEO_TARGETS + ["mp3", "m4a", "flac", "wav", "ogg", "aiff"]
 
 
 def exe_path():
-    """ffmpeg.exe 在 app 目录、上一级，或者命令行里能直接找到。"""
+    """优先用程序自带的那个：Windows 是 app/ffmpeg.exe，
+    麒麟/龙芯是 app/ffmpeg（一个 setuid 都没有的小脚本，负责把库指到 fflib）。"""
     names = ("ffmpeg.exe", "ffmpeg") if sys.platform == "win32" else ("ffmpeg", "ffmpeg.exe")
     for r in (_HERE, _HERE.parent):
         for n in names:
@@ -180,6 +181,8 @@ def convert_one(src, to, outdir=None, quality=75):
     if not exe:
         raise RuntimeError("缺少视频内核 ffmpeg.exe（重新解压程序就有）")
     src = Path(src)
+    if outdir:
+        Path(outdir).mkdir(parents=True, exist_ok=True)   # 目标文件夹可能还没建
     dst = Path(outdir) / (src.stem + "." + to) if outdir else src.with_name(src.stem + "." + to)
     if dst.resolve() == src.resolve():
         dst = src.with_name(src.stem + "_转." + to)

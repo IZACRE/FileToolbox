@@ -95,6 +95,36 @@ def make_en():
     print(r.stdout.rstrip())
 
 
+
+def transpile_es5(path):
+    """把现代 JS 降到 ES5（IE11 目标）。找不到 babel 就原样保留并提示。"""
+    import subprocess
+    babel = BUILD.parent.parent / ".build-tmp" / "bt2" / "node_modules" / ".bin" / "babel"
+    if not Path(path).exists():
+        return
+    if not Path(babel).exists():
+        log(f"  ! 没找到 babel，{Path(path).name} 保持现代写法")
+        return
+    cfg = BUILD.parent.parent / ".build-tmp" / "bt2" / "babel.config.json"
+    subprocess.run([str(babel), str(path), "-o", str(path),
+                    "--config-file", str(cfg)], check=True,
+                   stdout=subprocess.DEVNULL)
+    log(f"  {Path(path).name} 已降到 ES5")
+
+def build_cn_app_js():
+    """中文界面脚本从 app.src.js 现生成，别用仓库里那份旧的 —— 改源码忘记同步是常事。"""
+    import subprocess
+    babel = BUILD.parent.parent / ".build-tmp" / "bt2" / "node_modules" / ".bin" / "babel"
+    cfg = BUILD.parent.parent / ".build-tmp" / "bt2" / "babel.config.json"
+    src = ROOT / "app" / "app.src.js"
+    dst = ROOT / "app" / "app.js"
+    if not babel.exists():
+        raise SystemExit("缺少 babel，无法生成 ES5 界面脚本")
+    subprocess.run([str(babel), str(src), "-o", str(dst), "--config-file", str(cfg)],
+                   check=True, stdout=subprocess.DEVNULL)
+    log(f"  app.js 由 app.src.js 现生成（{dst.stat().st_size//1024} KB）")
+
+
 def stage_files():
     """组装运行目录：runtime / pylibs / filetool.py / app/"""
     if STAGE.exists():
@@ -127,9 +157,13 @@ def stage_files():
     app_dst = STAGE / "app"
     app_dst.mkdir()
     for name in ("server.py", "index.html", "style.css", "app.js", "i18n.js",
-                 "langbtn.js", "audio.py", "video.py", "icon.png"):
+                 "langbtn.js", "polyfills.js", "audio.py", "video.py", "icon.png",
+                 "style.compat.css"):
         shutil.copy2(ROOT / "app" / name, app_dst / name)
     # 英文界面是打包时生成好的静态页，不是运行时翻的
+    # 英文页同样是现代写法，打包前降到 ES5，老内核才能跑
+    transpile_es5(ROOT / "app" / "en" / "app.js")
+
     en_src = ROOT / "app" / "en"
     if en_src.is_dir():
         shutil.copytree(en_src, app_dst / "en", dirs_exist_ok=True)
@@ -265,6 +299,7 @@ def main():
     print(f"构建界面版  v{ver}")
     find_zig()
     make_en()
+    build_cn_app_js()
     stage_files()
     payload, size = make_payload()
     exe = build_launcher()

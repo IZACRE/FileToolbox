@@ -166,7 +166,11 @@ def main() -> None:
     html = html.replace("@@DOCBODY@@", doc_seg)
     (OUT / "index.html").write_text(html, encoding="utf-8")
 
-    js_en = translate_js((APP / "app.js").read_text(encoding="utf-8"), tr)
+    # 翻译读现代写法原文（app.src.js），app.js 是给老内核的降级产物，结构已变，不适合按行翻译
+    src_js = APP / "app.src.js"
+    if not src_js.exists():
+        src_js = APP / "app.js"
+    js_en = translate_js(src_js.read_text(encoding="utf-8"), tr)
     js_en = js_en.replace(
         "b.textContent = p.name;",
         "b.textContent = ({'\\u684c\\u9762': 'Desktop', '\\u6587\\u6863': 'Documents', "

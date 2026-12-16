@@ -36,10 +36,13 @@ html, body {
 body {
   display: grid;
   grid-template-columns: 224px 1fr;
+  grid-template-rows: 100%;      /* 强制单行铺满，别让多余元素挤出一行 */
   background: var(--bg);
   color: var(--ink);
-  font: 14px/1.55 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
-        "Microsoft YaHei", system-ui, sans-serif;
+  font: 14px/1.55 "Segoe UI Variable Text", "Segoe UI", "PingFang SC",
+        "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI",
+        "Microsoft YaHei", "WenQuanYi Micro Hei", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
 }
@@ -79,10 +82,20 @@ body {
 .brand-txt b { color: #eef2f5; font-size: 13.5px; font-weight: 600; letter-spacing: .2px; }
 .brand-txt span { color: #63727f; font-size: 11px; }
 
-.nav { flex: 1; overflow-y: auto; }
+.nav {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: #2b3947 transparent;
+}
+.nav::-webkit-scrollbar { width: 8px; }
+.nav::-webkit-scrollbar-track { background: transparent; }
+.nav::-webkit-scrollbar-thumb { background: #2b3947; border-radius: 4px; }
+.nav::-webkit-scrollbar-thumb:hover { background: #384857; }
 
 .nav-label {
-  margin: 14px 8px 6px;
+  margin: 11px 8px 5px;
   font-size: 10.5px;
   letter-spacing: .14em;
   color: #4f5c69;
@@ -94,7 +107,7 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 36px;
+  height: 34px;
   padding: 0 10px;
   margin-bottom: 2px;
   border-radius: 9px;
@@ -131,8 +144,10 @@ body {
 .stage {
   display: grid;
   grid-template-rows: auto 1fr auto;
+  height: 100%;             /* 跟着 body 走，底部记录条才会真的贴底 */
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .top {
