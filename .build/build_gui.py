@@ -21,7 +21,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / ".build"
 STAGE = BUILD / "stage_gui"
-OUT_EXE = ROOT / "FileToolbox.exe"
+# 默认打 3.12 内核（Win8.1+）。要打 Win7 用的包，用环境变量换运行时和产物名：
+#   FTB_RUNTIME=.build/runtime38 FTB_OUT=FileToolbox-1.3-win7-x64.exe FTB_WIN7=1
+RT_DIR = Path(os.environ["FTB_RUNTIME"]) if os.environ.get("FTB_RUNTIME") else BUILD / "runtime"
+OUT_EXE = ROOT / (os.environ.get("FTB_OUT") or "FileToolbox.exe")
 LAUNCHER_SRC = BUILD / "host.cpp"
 WV2 = BUILD / "wv2"
 MAGIC = 0x3142544659585A4C            # 必须和 launcher.c 里的 PAYLOAD_MAGIC 对上
@@ -77,6 +80,13 @@ def sync_version():
 
 
 def find_zig():
+    # FTB_ZIG 可指定别的 zig：0.11 及更早的 mingw 走 msvcrt，外壳不再依赖 UCRT，
+    # 这样 Win7 不用装 KB2999226 也能双击起来（0.12+ 的 mingw 已改成 UCRT）。
+    if os.environ.get("FTB_ZIG"):
+        p = Path(os.environ["FTB_ZIG"])
+        if p.exists():
+            return p
+        raise SystemExit(f"FTB_ZIG 指向的 zig 不存在：{p}")
     if ZIG.exists():
         return ZIG
     import shutil as sh
@@ -131,16 +141,28 @@ def stage_files():
         shutil.rmtree(STAGE)
     STAGE.mkdir(parents=True)
 
-    # 运行时：Windows 嵌入版 Python，直接取 .build/runtime，不再依赖外层 zip
-    rt_src = BUILD / "runtime"
+    # 运行时：Windows 嵌入版 Python，直接取 .build/runtime（或用 FTB_RUNTIME 指到别的版本）
+    rt_src = RT_DIR
     if not (rt_src / "python.exe").exists():
-        raise SystemExit("缺少 .build/runtime/python.exe（Windows 嵌入运行时）")
+        raise SystemExit(f"缺少 {rt_src}/python.exe（Windows 嵌入运行时）")
     shutil.copytree(rt_src, STAGE / "runtime")
+    # Win7 包把 UCRT 一起带上：python38.dll 依赖 api-ms-win-crt-*，Win7 系统盘里没有。
+    # 放进 runtime/（和 python.exe 同目录）就是微软说的 app-local 私有部署，
+    # 不用装 KB2999226，Win10/11 也不会被这层干扰（同名系统 DLL 优先用本目录的）。
+    ucrt_src = BUILD / "cand" / "ucrt"
+    if os.environ.get("FTB_WIN7") and ucrt_src.is_dir():
+        n = 0
+        for d in sorted(ucrt_src.glob("*.dll")):
+            shutil.copy2(d, STAGE / "runtime" / d.name)
+            n += 1
+        if n < 40:
+            raise SystemExit(f"UCRT 只找到 {n} 个 DLL，不够，别打残缺包")
+        log(f"UCRT 已随包：{n} 个 DLL（Win7 免装 KB2999226）")
     log(f"运行时已解出：{len(list(STAGE.rglob('*')))} 个条目")
 
     shutil.copy2(ROOT / "filetool.py", STAGE / "filetool.py")
 
-    # 纯 Python 库：表格(openpyxl/et_xmlfile)、拼音(pypinyin)
+    # 纯 Python 库：表格(openpyxl/et_xmlfile)
     libs0 = STAGE / "pylibs"
     libs0.mkdir(exist_ok=True)
     for name in ("openpyxl", "et_xmlfile"):
@@ -159,7 +181,12 @@ def stage_files():
             raise SystemExit(f"缺少自带解压工具 {src}")
         shutil.copy2(src, tool_dst / name)
     log("自带解压工具：7zr.exe + UnRAR.exe")
-    (STAGE / "使用说明.txt").write_text(NOTE, "utf-8")
+    note = NOTE.replace("文件工具箱 5.0.0", f"文件工具箱 {_py_version()}")
+    if os.environ.get("FTB_WIN7"):
+        note += ("\nWindows 7：这个包从 Win7 SP1 一直用到 Win11，什么都不用装。\n"
+                 "  UCRT（通用 C 运行库）已经放进包里了，不用装 KB2999226，\n"
+                 "  也不用装任何 Visual C++ 运行库。Win7 只要求 SP1 且是 64 位。\n")
+    (STAGE / "使用说明.txt").write_text(note, "utf-8")
 
     # 界面内核：窗口靠它渲染，启动时从缓存目录加载
     shutil.copy2(WV2 / "WebView2Loader.dll", STAGE / "WebView2Loader.dll")
@@ -203,21 +230,13 @@ def stage_files():
         shutil.copy2(te, libs / "typing_extensions.py")
     log(f"PDF 引擎已放入 pylibs/pypdf（{len(list(dst.rglob('*.py')))} 个文件）")
 
-    # 注：外壳(host.exe)由 zig 编译，导入表依赖 api-ms-win-crt-*（UCRT）。
-    # 这些 DLL 放进包内无效——外壳启动时还没解压，找不到它们。
-    # Win7 需系统装过 KB2999226（Win10/11 自带），这一条写进说明文档。
+    # 注：外壳(host.exe)由 zig 编译。0.12+ 的 mingw 链 UCRT（api-ms-win-crt-*），
+    # 而外壳在解压前就要被系统加载，包里的 DLL 那时还取不到 → Win7 会起不来。
+    # 所以打全平台包时用 FTB_ZIG 指到 zig 0.11：它链的是 msvcrt.dll，Win7 自带。
+    # 运行时那层的 UCRT 已经在上面随 runtime/ 一起部署了（app-local）。
 
-    # 拼音：建柜时把恢复码记进「恢复码备份.md」，文件名要转拼音
-    pinyin_src = ROOT / "pylibs" / "pypinyin"
-    if pinyin_src.is_dir():
-        dst = libs / "pypinyin"
-        if dst.exists():
-            shutil.rmtree(dst)
-        shutil.copytree(pinyin_src, dst,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        log("拼音库已放入 pylibs/pypinyin")
-    else:
-        log("没找到 pylibs/pypinyin，恢复码备份里的拼音列会空着")
+    # 注：以前这里还塞过 pypinyin（恢复码备份表里有一列拼音），
+    # 那一列早去掉了，filetool.py 也不 import 它，删掉省 1MB 和无用告警。
 
     # 音频内核：libsndfile 1.2，自带 MP3 编码器，2.3MB 顶掉整个 ffmpeg
     sf = BUILD / "libsndfile_x64.dll"
