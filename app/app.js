@@ -6128,7 +6128,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       name: 'Word / Excel / PDF / 文本'
     }
   };
-  function fillDrop(page, entries) {
+  function fillDrop(page, entries, item) {
     var paths = entries.map(function (e) {
       return e.path;
     }).filter(isRealPath);
@@ -6535,7 +6535,7 @@ var IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     } else if (page !== g_page) {
       go(page);
     }
-    fillDrop(page, entries);
+    fillDrop(page, entries, item);
     var KIND_CN = {
       doc: '文档',
       text: '文本',

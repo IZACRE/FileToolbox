@@ -3837,7 +3837,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     compare: { re: /\.(docx?|xlsx?|xlsm|csv|pdf|txt|md|log|ini)$/i, name: 'Word / Excel / PDF / 文本' },
   };
 
-  function fillDrop(page, entries) {
+  function fillDrop(page, entries, item) {
     let paths = entries.map(e => e.path).filter(isRealPath);
     if (!paths.length) {
       log('拖进来的不是文件，没认出来（试试从资源管理器里拖文件）', 'l-err');
@@ -4136,7 +4136,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     } else if (page !== g_page) {
       go(page);
     }
-    fillDrop(page, entries);
+    fillDrop(page, entries, item);
     const KIND_CN = { doc: '文档', text: '文本', img: '图片', arc: '压缩包', aud: '音乐', vid: '视频', vault: '柜子' };
     const seen = entries.slice(0, 4).map(e => {
       const nm = e.path.split(/[\\/]/).pop();
