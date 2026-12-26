@@ -3180,16 +3180,28 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   // 表格行按行定锚，真正动手（读写文字）只落在出错的那一格上，
   // 往行容器写 innerText 会把整行每格的结构抹平
+  let pvCellIdx = {};      // 问题键 -> 这一格在本行里的第几个：认过一次就一直认它
   function pvTargetEl(anchorEl, item) {
     if (!anchorEl || !anchorEl.classList || !anchorEl.classList.contains('pv-tr')) return anchorEl;
     const want = item && item.text ? String(item.text).trim() : '';
     const kids = Array.prototype.slice.call(anchorEl.children);
+    // 这一格只要被认出来过一次，就把位置钉住。
+    // 靠"文字反查"是不行的：这格的字一改，原文字就没了，之后撤销、还原
+    // 都会以为"这格不在了"而放弃 —— 这就是回退回不到原来那格的原因
+    const kk = (item && item.anchor) ? pvKey(item.anchor, item) : '';
+    if (kk && pvCellIdx[kk] != null && pvCellIdx[kk] < kids.length) return kids[pvCellIdx[kk]];
     if (want) {
       // 先认一字不差的格；都找不到才退回「包含」。否则序号 2 会撞上日期 20260712
       const exact = kids.find(c => (c.innerText || '').replace(/\u00a0/g, ' ').trim() === want);
-      if (exact) return exact;
+      if (exact) { if (kk) pvCellIdx[kk] = kids.indexOf(exact); return exact; }
       const hit = kids.find(c => (c.innerText || '').replace(/\u00a0/g, ' ').includes(want));
-      if (hit) return hit;
+      if (hit) { if (kk) pvCellIdx[kk] = kids.indexOf(hit); return hit; }
+      // 按列号认一次（合并格、渲染差异时会用到）
+      const ci = item && item.loc && typeof item.loc.col === 'number' ? item.loc.col : -1;
+      if (ci >= 0 && ci < kids.length) { if (kk) pvCellIdx[kk] = ci; return kids[ci]; }
+      // 全对不上就交回 null：调用方不许写。以前这里回 kids[0]，
+      // 于是"这一格找不到"就静默改写行首的序号格，越改越乱
+      return null;
     }
     return kids[0] || anchorEl;
   }
@@ -3250,12 +3262,14 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     // 表格行：整行不铺底，只有真正出错的那一格标黄
     {
       const itS = (pvState && idx !== undefined) ? pvState.issues[idx] : null;
-      pvTargetEl(el, itS).classList.add('pv-hit');
+      const tS = pvTargetEl(el, itS);
+      if (tS) tS.classList.add('pv-hit'); else el.classList.add('pv-hit-row');
     }
     // 上面只预览，改字在下边那个框里；表格里落到出错的那一格，行容器不动
     const itNow = (pvState && idx !== undefined) ? pvState.issues[idx] : null;
-    const edEl = pvTargetEl(el, itNow);
-    pvEditEl = edEl;
+    const edEl = pvTargetEl(el, itNow) || el;
+    // 对不上具体某一格时只能给整行：这时候不许落字，免得把整行写成一段
+    pvEditEl = (itNow && itNow.loc && itNow.loc.table && edEl === el) ? null : edEl;
     // 表格按行定锚，再把范围收窄到出错的那一格，不然一整行都是黄的看不出哪格
     if (edEl !== el) edEl.classList.add('pv-cell');
     el.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -3290,9 +3304,27 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   function pvEditOk() {
     const box = $('#pv-editbox');
     if (!pvState || pvCur < 0 || !box) return;
+    {
+      // 表格里这一格没在预览里对上（合并格/文字被前面的改动带走）：不许落字，
+      // 否则会整行或整格写到别人头上 —— 之前"改完冒出两个日期、还错行"就是这么来的
+      const itc = pvState.issues[pvCur];
+      if (itc && itc.loc && itc.loc.table && !pvEditEl) {
+        return log('这一格在右栏没对上，先在右栏点它、再改；这次没写', 'l-err');
+      }
+    }
     const clean = t => String(t || '').replace(/\u00a0/g, ' ').replace(/\r/g, '').trim();
     const now = clean(box.innerText);
     const old = clean(pvBase);
+    // 序号列只该是 1、2、3 这样的短数字。把日期、长编号填进序号列，
+    // 整表就会串成两格日期、后面全错行 —— 这一条必须当场挡住
+    {
+      const itc0 = pvState.issues[pvCur];
+      if (itc0 && /序号|Numbering/i.test(itc0.kind || '') && now) {
+        if (!/^\d{1,4}[.、)）]?$/.test(now)) {
+          return log(trtpl('这一列是序号，只填 1、2、3 这种短数字；「{0}」看着像日期或长编号，日期请写在日期列', now), 'l-err');
+        }
+      }
+    }
     // 快照必须在这一条被改动之前拍：先拍再写 pvCustom / dec，
     // 否则记下的是"改后"的状态，撤销就成了原地不动
     pvStepPush(pvCur);
@@ -3524,7 +3556,9 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         return tds[k];
       }
     }
-    return at;
+    // 原文对不上任何一格：宁可这行不写，也不能退回「列号那个格子」盲写，
+    // 否则会把别的列（日期、姓名）覆盖成序号 —— 就是之前"序号格冒出日期"的来路
+    return null;
   }
 
   function pvUndoStep() {
@@ -3757,7 +3791,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     pvState = { issues: pv.issues, file: pv.file || '',
                 checks: Array.isArray(checks) ? checks.slice() : null,
                 dec: pv.issues.map(() => '') };
-    pvCur = -1; pvCurEl = null; pvBase = ''; pvCustom = {}; pvBaseMap = {}; pvPut = {};
+    pvCur = -1; pvCurEl = null; pvBase = ''; pvCustom = {}; pvBaseMap = {}; pvPut = {}; pvCellIdx = {};
     pvApplied = {}; pvDraft = {};
     // 预览此刻还是原始样子：先把每条问题所在格的原文记下来。
     // 不先记的话，一键重排或改过之后再点回这一条，会把改后的字当成"原文"，
@@ -3769,7 +3803,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         if (!el) return;
         const k = pvKey(it.anchor, it);
         if (!(k in pvBaseMap)) {
-          pvBaseMap[k] = (pvTargetEl(el, it).innerText || '').replace(/\u00a0/g, ' ');
+          const cel = pvTargetEl(el, it) || el;
+          pvBaseMap[k] = (cel.innerText || '').replace(/\u00a0/g, ' ');
         }
       });
     }
@@ -3814,6 +3849,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const el = pvDocEl.querySelector('[id="' + it.anchor + '"]');
     if (!el) return;
     const cell = pvTargetEl(el, it);
+    if (!c.whole && !cell) return;   // 这一格在预览里没对上：宁可不画，也不能写到别的格上
     const box = c.whole ? el : cell;
     box.innerText = c.new;
     box.classList.add('pv-changed');
@@ -3827,6 +3863,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const el = pvDocEl.querySelector('[id="' + it.anchor + '"]');
     if (!el) return;
     const cell = pvTargetEl(el, it);
+    if (!cell) return;
     cell.classList.remove('pv-changed');
     cell.innerText = pvBaseMap[pvKey(it.anchor, it)] || cell.innerText;
   }

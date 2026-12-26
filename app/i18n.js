@@ -11,6 +11,8 @@
   "第 {0} 张表的序号本来就顺，没有要改的": "Table {0} is already numbered in order, nothing to change.",
   "已在右栏把第 {0} 张表的 {1} 行序号顺好（另有 {2} 行没在预览里对上）；点「完成」才写进文件": "Renumbered {1} rows of table {0} in the preview ({2} rows could not be matched); click Done to write it into the file.",
   "已在右栏把第 {0} 张表的 {1} 行序号顺好；点「完成」才写进文件": "Renumbered {1} rows of table {0} in the preview; click Done to write it into the file.",
+  "这一格在右栏没对上，先在右栏点它、再改；这次没写": "This cell could not be matched in the preview; click it in the preview pane and edit again. Nothing was written.",
+  "这一列是序号，只填 1、2、3 这种短数字；「{0}」看着像日期或长编号，日期请写在日期列": "This column is the item number, so it only takes short numbers such as 1, 2, 3. The value \"{0}\" looks like a date or a long code; put dates in the date column.",
   "先点中那条断号的条目，再点面板顶上的「一键重排序号」：只顺右栏正在预览的那一张表，表里那一列序号立刻在预览里变成 1、2、3…。这时文件一个字都没动，点「完成」才连同别的改动一起写进「（已校对）」副本；不想要就点「还原」，预览回到原来的号。列表里这张表的序号问题会同时记成已处理，不用再逐条点。": "Click the row with the broken number first, then click Renumber at the top of the panel: only the table shown in the right pane is renumbered, and its numbering column immediately becomes 1, 2, 3... in the preview. The file itself is untouched until you click Done, which writes everything into the (proofread) copy; click Restore to put the preview back. Numbering issues in that table are also marked as handled, so you do not have to click them one by one.",
   "装订检测": "Binding check",
   "要检测的文件或文件夹": "Files or folders to check",

@@ -330,5 +330,6 @@
  "修复：改名撞名判不准、中途失败文件卡在临时名上": "Fixed: Rename collisions missed, and files left under temporary names when a rename broke midway",
  "超长路径自动处理，目录再深也能改名、转换、解压": "Long paths handled automatically, so renaming, converting and extracting work in deep folders",
  "运行结束不留临时文件，被强杀的下次启动自动清干净": "No temporary files left behind; anything orphaned by a hard kill is swept on the next start",
- "改名撞名判不准、中途失败文件卡在临时名上": "Rename collisions missed, and files left under temporary names when a rename broke midway"
+ "改名撞名判不准、中途失败文件卡在临时名上": "Rename collisions missed, and files left under temporary names when a rename broke midway",
+ "序号列的数字被当日期再判一遍，两条建议抢同一格": "Numbers in the numbering column were also checked as dates, so two suggestions fought over one cell"
 }

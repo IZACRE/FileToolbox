@@ -19700,7 +19700,9 @@ def _seq_code(text: str, leading: bool = False) -> "tuple[str, int] | None":
     if m:
         n = _cn_num(m.group(1))
         return ("cn", n) if n is not None else None
-    m = re.match(r"^\s*(\d+)[.、)]", text)
+    # 序号是短号：1. / 12)、/ 3 这种，最多三位。
+    # 不限位数的话 2026.7.12 这种日期会被拆成序号 2026，整行跟着串格
+    m = re.match(r"^\s*(\d{1,3})[.、)]", text)
     if m:
         return ("ar", int(m.group(1)))
     # 纯数字单元格（如 Excel 独立序号列）：仅在首位格接受，避免把数量/金额当序号
@@ -19780,10 +19782,16 @@ def _proofread_units(units: list[tuple],
                         seqs[sc[0]].append((cell_loc(coord), sc[1], c, boundary, sloc))
 
         # 局部规则逐格跑，问题挂到具体单元格
-        for coord, c in norm:
+        seq_like_row = len(norm) > 1          # 多格行＝表格行，首格的纯数字是序号不是日期
+        for ci, (coord, c) in enumerate(norm):
             loc = cell_loc(coord)
             locv = ({"sheet": meta["sheet"], "cell": coord}
                     if (coord and meta and "sheet" in meta) else (meta or None))
+            # 序号格里写的是编号，不是日期：2020713 这种既会被序号规则认成"该顺成 2"，
+            # 又会被日期规则当成"7 位日期"再给一条建议，两条指向同一格，
+            # 谁先应用就把这格改成对方的建议值 —— 表现出来就是序号格冒出个日期、和日期列并排成两格。
+            # 所以首格已经是序号形态时，不再按日期判。
+            is_seq_cell = seq_like_row and ci == 0 and bool(_seq_code(c, leading=True))
             if "punct" in checks:
                 for k, t, sug, lvl in _rule_punct(c):
                     add(loc, k, t, sug, lvl, c, locv)
@@ -19793,7 +19801,7 @@ def _proofread_units(units: list[tuple],
             if "case" in checks:
                 for k, t, sug, lvl in _rule_case(c):
                     add(loc, k, t, sug, lvl, c, locv)
-            if "date" in checks:
+            if "date" in checks and not is_seq_cell:
                 for k, t, sug, lvl in _rule_date(c):
                     add(loc, k, t, sug, lvl, c, locv)
             if "neg" in checks:

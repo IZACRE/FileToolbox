@@ -14,13 +14,14 @@ Grab the build for your system from the [Releases](../../releases) page.
 
 | File | Platform | How to run |
 |---|---|---|
-| `FileToolbox.exe` | Windows 7 SP1 / 8.1 / 10 / 11 (x64) | Double-click. A window opens, drag files straight into it. |
-| `FileToolbox-1.2.5-linux-x86_64.tar.xz` | Linux x86_64 (glibc 2.17+) | Unpack, then run `start.sh`. |
-| `filetoolbox_1.2.5_loongarch64.deb` | 麒麟 / LoongArch64 | `sudo dpkg -i filetoolbox_1.2.5_loongarch64.deb` |
+| `FileToolbox-win-x64.zip` | Windows 8.1 / 10 / 11 (x64) | Unpack, then double-click `FileToolbox.exe`. |
+| `FileToolbox-2.3-win7-x64.zip` | Windows 7 SP1 (x64) | Unpack, then double-click `FileToolbox.exe`. |
+| `FileToolbox-2.3-linux-x86_64.run` | Linux x86_64 (glibc 2.17+) | `chmod +x`, then run it. |
+| `filetoolbox_2.3_loongarch64.deb` | 麒麟 / LoongArch64 | `sudo dpkg -i filetoolbox_2.3_loongarch64.deb` |
 
-Everything needed is inside the file: Python runtime (Windows 3.8 / Linux 3.12), ffmpeg, Pillow, 7-Zip — no installs, no network.
+Everything needed is inside the package: Python runtime, ffmpeg, Pillow, 7-Zip, PDF and Office parsing libraries — no installs, no network.
 
-On Windows 7 / 8, the Universal C Runtime (KB2999226) must already be installed — it ships with any machine that has run Windows Update since 2015. Windows 10 / 11 include it.
+No runtime library to add on Windows: the package carries the UCRT itself, so Windows 7 SP1 needs no KB2999226 either.
 
 Nothing is written outside your user profile, and nothing is registered system-wide. Delete the file and every trace is gone.
 
@@ -32,7 +33,9 @@ Nothing is written outside your user profile, and nothing is registered system-w
 - **Archive / extract** — zip built in; 7z via 7-Zip or Bandizip's `bz.exe`; rar extraction only (creation is WinRAR-only, everywhere).
 - **Encrypted vault** — a folder locked into a single `.fvault` with AES-256. Lose the password and it is gone; there is no recovery backdoor.
 - **Folder scan + CSV manifest** — relative paths, sizes, timestamps, optional SHA-256, so you can prove a handover is byte-for-byte intact.
-- **Document compare** — two Word / Excel / PDF files in, one diff report out. Word reports line numbers, Excel reports `Sheet!Cell`, PDF reports page and line; old value red, new value green.
+- **Proofread / compare** — one file in and it looks for wrong characters, broken numbering, stray spaces and unit mismatches; two files in and it shows what changed. Results open in a dialog, you fix them one by one, and a copy marked (proofread) is written only when you press Done. Undo, redo and reset included; renumbering only touches the table in view.
+- **Binding check** — three gutter sizes, four binding sides, strict or lenient verdicts, optional Excel export.
+- **Page grouping** — title, header and layout evidence cross-checked to rename a shuffled scan batch; folders accepted.
 - **Image to text** — uses the OCR component already present in Windows 10/11. No third-party engine, no download, no upload. Hidden on Linux and on trimmed Windows builds where the component is missing.
 - **Text encoding fix** — detects the encoding of dropped files and rewrites them in place.
 - **Split / merge PDF, images to PDF, audio and video conversion** — all local, via bundled binaries.
@@ -52,8 +55,10 @@ pylibs/            bundled dependencies (pypdf, pypinyin, openpyxl, et_xmlfile)
   host.cpp         Windows shell: WebView2 host, custom close dialog, tray icon
   host.rc          icon and version resource
   launcher.c       bootstrap: unpack payload, start server, open window
-  build_gui.py     builds the Windows exe (cross-compiled with zig)
+  build_gui.py     builds the Windows package
   build_linux.py   builds the Linux .run
+  build_deb.py     builds the LoongArch64 .deb
+  make_en.py       generates the English UI and gates the build
   runtime/         portable Python 3.8 (Windows) / 3.12 (Linux), bundled — no system Python needed
   wv2/             WebView2 headers and import library
 ```
@@ -63,23 +68,31 @@ pylibs/            bundled dependencies (pypdf, pypinyin, openpyxl, et_xmlfile)
 The version string lives in exactly one place — `filetool.py`:
 
 ```python
-VERSION = "1.2"
+VERSION = "2.3"
 ```
 
 The build scripts read it and write it into the exe's file properties, the UI header and the Linux package name. Do not edit the version anywhere else.
 
-Windows exe (cross-compiled on Linux, requires `zig`):
+Windows package (cross-compiled on Linux):
 
 ```bash
-cd .build
-rm -f host.res
-python3 build_gui.py
+python3 .build/build_gui.py        # FileToolbox-win-x64.zip
+
+FTB_RUNTIME=$PWD/.build/runtime38 FTB_OUT=FileToolbox-2.3-win7-x64.exe \
+  FTB_FOLDER=FileToolbox-2.3-win7-x64 FTB_WIN7=1 \
+  python3 .build/build_gui.py      # 3.8 core for Windows 7
 ```
 
 Linux single-file bundle:
 
 ```bash
-python3 .build/build_linux.py
+python3 .build/build_linux.py      # FileToolbox-<version>-linux-x86_64.run
+```
+
+LoongArch64 / Kylin .deb:
+
+```bash
+python3 .build/build_deb.py        # filetoolbox_<version>_loongarch64.deb
 ```
 
 ## Limitations worth knowing
@@ -87,6 +100,7 @@ python3 .build/build_linux.py
 - **Creating rar archives is WinRAR-only.** No third-party tool can do it, Bandizip included. File associations have nothing to do with archive capability.
 - OCR is a Windows-only page; the engine ships with the OS.
 - The vault has no password recovery. That is the point, but it is also the risk.
+- Paths longer than 260 characters are handled with the extended-length prefix on Windows; UNC shares work the same way but remain bound by the server's own limits.
 - Release binaries are not code-signed, so Windows SmartScreen may show a warning on first run.
 
 ## License
