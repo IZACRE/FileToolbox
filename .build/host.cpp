@@ -9,6 +9,7 @@
 // 文件布局：  [PE 头 + 本程序] [payload.tar.gz] [uint64 长度] [uint64 标记]
 
 #include <windows.h>
+#include <gdiplus.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -93,6 +94,22 @@ static void mkdirs(const wchar_t *path) {
         }
     }
     CreateDirectoryW(tmp, NULL);
+}
+
+// 探一个目录是否真的可写（建目录再落一个临时文件，失败就算不可写）。
+static BOOL dir_writable(const wchar_t *dir) {
+    if (GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES) {
+        mkdirs(dir);
+        if (GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES) return FALSE;
+    }
+    wchar_t t[MAX_PATH * 2];
+    _snwprintf_s(t, _countof(t), _TRUNCATE, L"%s\\.ftb_wtest", dir);
+    HANDLE h = CreateFileW(t, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    CloseHandle(h);
+    DeleteFileW(t);
+    return TRUE;
 }
 
 // 把自身尾部那段 payload 复制成一个临时文件
@@ -383,6 +400,7 @@ static BOOL run_and_wait(const wchar_t *cmd) {
 
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include "WebView2.h"
 
 typedef HRESULT (STDAPICALLTYPE *PFN_CREATE_ENV)(
@@ -438,6 +456,31 @@ static const wchar_t *browser_url(void) {
 }
 static void run_drop_window_thread(HINSTANCE inst);
 static BOOL open_modern_browser(const wchar_t *url);
+
+// 首次启动在桌面自建快捷方式；已存在就不重建。失败只记日志，不挡主流程。
+static void ensure_desktop_shortcut(const wchar_t *exe_path) {
+    wchar_t desk[MAX_PATH * 2] = {0};
+    if (SHGetFolderPathW(NULL, CSIDL_DESKTOP, NULL, 0, desk) != S_OK) return;
+    wchar_t lnk[MAX_PATH * 2];
+    _snwprintf_s(lnk, _countof(lnk), _TRUNCATE, L"%s\\文件工具箱.lnk", desk);
+    if (GetFileAttributesW(lnk) != INVALID_FILE_ATTRIBUTES) return;
+
+    IShellLinkW *sl = NULL;
+    IPersistFile *pf = NULL;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                  IID_IShellLinkW, (void **)&sl);
+    if (FAILED(hr) || !sl) { diag(L"快捷方式: CoCreateInstance 失败 0x%08X", (unsigned)hr); return; }
+    sl->SetPath(exe_path);
+    sl->SetIconLocation(exe_path, 0);
+    sl->SetDescription(L"文件工具箱 FileToolbox");
+    hr = sl->QueryInterface(IID_IPersistFile, (void **)&pf);
+    if (FAILED(hr) || !pf) { sl->Release(); diag(L"快捷方式: QueryInterface 失败"); return; }
+    hr = pf->Save(lnk, TRUE);
+    pf->Release();
+    sl->Release();
+    diag(L"快捷方式已创建: %s (0x%08X)", lnk, (unsigned)hr);
+}
+
 // 没 WebView2 或者核心没建起来：静默换浏览器，不留空窗口、不弹提示。
 static void fall_back_to_browser(void) {
     g_browser_mode = TRUE;
@@ -537,6 +580,7 @@ static bool g_dpi_aware = false;   // 进程是否真的被系统认成 DPI 感�
 
 static void apply_scale(HWND h);   // 定义在后面，构造函数里要用
 static void sync_bounds(HWND h);
+static void round_window(HWND h);
 
 // ---------- 把拖进来的路径发给网页 ----------
 static void js_escape(const wchar_t *in, wchar_t *out, size_t cap) {
@@ -795,6 +839,51 @@ public:
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Environment *env) override;
 };
 
+// 网页推回来的指令：ready / quit / tray
+static bool g_page_ready = false;
+static bool g_force_close = false;
+#define WM_HOST_CMD (WM_APP + 31)
+
+class MsgHandler : public ICoreWebView2WebMessageReceivedEventHandler {
+    LONG ref_ = 1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = static_cast<ICoreWebView2WebMessageReceivedEventHandler *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG c = InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return (ULONG)c;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *,
+                                     ICoreWebView2WebMessageReceivedEventArgs *args) override {
+        if (!args) return S_OK;
+        LPWSTR s = nullptr;
+        if (FAILED(args->TryGetWebMessageAsString(&s)) || !s) return S_OK;
+        if (wcscmp(s, L"ready") == 0) g_page_ready = true;
+        else if (wcscmp(s, L"quit") == 0) PostMessageW(g_hwnd, WM_HOST_CMD, 1, 0);
+        else if (wcscmp(s, L"tray") == 0) PostMessageW(g_hwnd, WM_HOST_CMD, 2, 0);
+        else if (wcscmp(s, L"bubble:1") == 0) PostMessageW(g_hwnd, WM_HOST_CMD, 3, 0);
+        else if (wcscmp(s, L"bubble:0") == 0) PostMessageW(g_hwnd, WM_HOST_CMD, 4, 0);
+        else if (wcscmp(s, L"drag") == 0) PostMessageW(g_hwnd, WM_HOST_CMD, 5, 0);
+        else if (wcscmp(s, L"max") == 0) PostMessageW(g_hwnd, WM_HOST_CMD, 6, 0);
+        else if (wcsncmp(s, L"rz:", 3) == 0) {
+            // 网页四边留了抓取区，按下就交给系统去缩放（和拖边框一个手感）
+            static const wchar_t *K[] = { L"l", L"r", L"t", L"b", L"tl", L"tr", L"bl", L"br" };
+            static const UINT H[] = { HTLEFT, HTRIGHT, HTTOP, HTBOTTOM,
+                                      HTTOPLEFT, HTTOPRIGHT, HTBOTTOMLEFT, HTBOTTOMRIGHT };
+            for (int i = 0; i < 8; i++)
+                if (wcscmp(s + 3, K[i]) == 0) { PostMessageW(g_hwnd, WM_HOST_CMD, H[i], 0); break; }
+        }
+        CoTaskMemFree(s);
+        return S_OK;
+    }
+};
+
 // 网页把 devicePixelRatio 报回来，用它校正边界
 class ScriptDone : public ICoreWebView2ExecuteScriptCompletedHandler {
     LONG ref_ = 1;
@@ -859,6 +948,17 @@ public:
         apply_scale(g_hwnd);
         // 不显式置可见，网页里的输入框点了不出光标、键盘打不进去
         g_ctrl->put_IsVisible(TRUE);
+        // 底色刷成不透明白：不然滚动条那条轨道是透明的，会透出桌面/宿主，
+        // 看着就是右边一条半透明的亮带。
+        {
+            ICoreWebView2Controller2 *c2 = nullptr;
+            if (SUCCEEDED(g_ctrl->QueryInterface(IID_ICoreWebView2Controller2, (void **)&c2)) && c2) {
+                COREWEBVIEW2_COLOR bg;
+                bg.A = 255; bg.R = 255; bg.G = 255; bg.B = 255;
+                c2->put_DefaultBackgroundColor(bg);
+                c2->Release();
+            }
+        }
 
         // 关键一步：默认 WebView2 自己会吃掉拖放，网页又拿不到路径，
         // 结果就是"拖进去啥也没有"。关掉它，拖放才会落到我们窗口上。
@@ -877,6 +977,7 @@ public:
             diag(L"allow-external-drop: qi=0x%08X 失败，控件不支持，走备用方案", (unsigned)hq);
         }
 
+        if (g_view) g_view->add_WebMessageReceived(new MsgHandler(), nullptr);
         if (g_view && g_url) g_view->Navigate(g_url);
         // 控制器一就绪就先挂一次，不等 1.8 秒定时器
         register_drop_children(g_hwnd);
@@ -950,8 +1051,9 @@ static void sync_bounds(HWND h) {
     // 并且它自己知道系统是 125%，会内部换算成 CSS。
     // 所以这里必须原样传客户区物理值，一个除法都不能做 ——
     // 之前每除一次 1.25，界面就缩一圈，右边缘空出一条。
-    RECT d = {0, 0, rc.right - rc.left, rc.bottom - rc.top};
+    RECT d = {0, 0, rc.right - rc.left + 1, rc.bottom - rc.top + 1};
     g_ctrl->put_Bounds(d);
+    round_window(h);        // 画面子窗刚变过尺寸，圆角得跟着重裁
 
     // 只报数不给值，用来确认到底是不是 1:1
     static int once = 0;
@@ -1002,7 +1104,10 @@ static void tray_del() {
     g_tray_on = false;
 }
 
+static void bubble_show(bool on);   // 定义在后面
+
 static void tray_back(HWND h) {
+    bubble_show(false);             // 窗口回来了，气泡就收起来
     tray_del();
     ShowWindow(h, SW_RESTORE);
     ShowWindow(h, SW_SHOW);
@@ -1049,17 +1154,21 @@ static void ui_lang_load() {
 }
 
 static HWND  g_q_dlg = nullptr;
-static int   g_q_pick = 0;        // 1 退出  2 缩小到右下角
+static int   g_q_pick = 0;        // 1 退出  2 缩小到托盘
 static int   g_q_hover = 0;       // 1 退出  2 缩小  3 右上角的叉
 static UINT  g_q_dpi = 96;
-static HFONT g_q_f_title = nullptr, g_q_f_body = nullptr, g_q_f_btn = nullptr;
-static RECT  g_q_rc_icon{}, g_q_rc_close{}, g_q_rc_quit{}, g_q_rc_min{};
+static HFONT g_q_f_btn = nullptr;
+static HFONT g_q_f_title = nullptr;
+static HFONT g_q_f_body = nullptr;
+static RECT  g_q_rc_close{}, g_q_rc_quit{}, g_q_rc_min{}, g_q_rc_card{};
 static int   g_q_w = 0, g_q_h = 0;
 
 #define Q_COL_TITLE   RGB(0x1B, 0x21, 0x26)
 #define Q_COL_BODY    RGB(0x6B, 0x72, 0x80)
 #define Q_COL_PRIMARY RGB(0x0E, 0x6E, 0x62)
 #define Q_COL_PRI_HOT RGB(0x0B, 0x5B, 0x51)
+#define Q_COL_DANGER   RGB(0xD9, 0x45, 0x5F)
+#define Q_COL_DANGER_H RGB(0xB6, 0x38, 0x50)
 #define Q_COL_LINE    RGB(0xDC, 0xDF, 0xE4)
 #define Q_COL_SOFT    RGB(0xF2, 0xF4, 0xF6)
 #define Q_COL_TEXT2   RGB(0x37, 0x41, 0x51)
@@ -1110,40 +1219,22 @@ static void q_paint(HWND h) {
     HBITMAP bmp = CreateCompatibleBitmap(dc0, g_q_w, g_q_h);
     HGDIOBJ obm = SelectObject(dc, bmp);
     UINT dpi = g_q_dpi;
-    int rad = qS(10, dpi);
+    int wrad = qS(14, dpi);
 
+    // 整窗就是那张卡片：不再套一层灰底再垫一张白卡
     RECT full = {0, 0, g_q_w, g_q_h};
-    HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255));
-    FillRect(dc, &full, bg);
-    DeleteObject(bg);
+    q_fill(dc, full, RGB(255, 255, 255), wrad);
+    RECT edge = {0, 0, g_q_w - 1, g_q_h - 1};
+    q_stroke(dc, edge, Q_COL_LINE, wrad);
 
-    // 程序图标
-    int iw = g_q_rc_icon.right - g_q_rc_icon.left;
-    int ih = g_q_rc_icon.bottom - g_q_rc_icon.top;
-    HICON ic = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
-                                 iw, ih, LR_DEFAULTCOLOR);
-    if (ic) {
-        DrawIconEx(dc, g_q_rc_icon.left, g_q_rc_icon.top, ic, iw, ih, 0, NULL, DI_NORMAL);
-        DestroyIcon(ic);
+    // 就一句话
+    {
+        RECT tr = {qS(44, dpi), qS(30, dpi), g_q_w - qS(44, dpi), qS(30, dpi) + qS(26, dpi)};
+        q_text(dc, g_ui_en ? L"Are you sure you want to quit?" : L"确定要退出吗？", tr,
+               Q_COL_TITLE, g_q_f_body, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     }
 
-    // 标题
-    RECT rt = {g_q_rc_icon.right + qS(12, dpi), g_q_rc_icon.top - qS(2, dpi),
-               g_q_rc_close.left - qS(8, dpi), g_q_rc_icon.bottom + qS(2, dpi)};
-    q_text(dc, g_ui_en ? L"Close FileToolbox?" : L"要关掉 FileToolbox 吗？",
-           rt, Q_COL_TITLE, g_q_f_title,
-           DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-    // 一句说明，不啰嗦
-    RECT rb = {g_q_rc_icon.left, g_q_rc_icon.bottom + qS(18, dpi),
-               g_q_w - qS(26, dpi), g_q_rc_min.top - qS(12, dpi)};
-    q_text(dc, g_ui_en
-               ? L"Quit closes it completely. To keep it running in the background, "
-                 L"minimise it to the tray."
-               : L"退出就是整个关掉；想留着用，就收进右下角托盘。",
-           rb, Q_COL_BODY, g_q_f_body, DT_LEFT | DT_WORDBREAK);
-
-    // 右上角的叉
+    // 右上角叉（点了=不做选择）
     if (g_q_hover == 3) q_fill(dc, g_q_rc_close, Q_COL_SOFT, qS(8, dpi));
     {
         int cx = (g_q_rc_close.left + g_q_rc_close.right) / 2;
@@ -1162,17 +1253,17 @@ static void q_paint(HWND h) {
         DeleteObject(pen);
     }
 
-    // 退出（次要按钮，白底描边）
-    q_fill(dc, g_q_rc_quit, (g_q_hover == 1) ? Q_COL_SOFT : RGB(255, 255, 255), rad);
-    q_stroke(dc, g_q_rc_quit, (g_q_hover == 1) ? RGB(0xC9, 0xCE, 0xD6) : Q_COL_LINE, rad);
-    q_text(dc, g_ui_en ? L"Quit" : L"退出", g_q_rc_quit, Q_COL_TEXT2, g_q_f_btn,
-           DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    // 左下：缩小到托盘，浅底深字，圆角做满（胶囊）
+    q_fill(dc, g_q_rc_min, (g_q_hover == 2) ? RGB(0xE7, 0xEB, 0xF0) : Q_COL_SOFT,
+           g_q_rc_min.bottom - g_q_rc_min.top);
+    q_text(dc, g_ui_en ? L"Minimise to tray" : L"缩小到托盘", g_q_rc_min,
+           Q_COL_TEXT2, g_q_f_btn, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
-    // 缩小到右下角（主按钮，实心）
-    q_fill(dc, g_q_rc_min, (g_q_hover == 2) ? Q_COL_PRI_HOT : Q_COL_PRIMARY, rad);
-    q_text(dc, g_ui_en ? L"Minimise to tray" : L"缩小到右下角",
-           g_q_rc_min, RGB(255, 255, 255), g_q_f_btn,
-           DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    // 右下：退出，红底白字，同样胶囊
+    q_fill(dc, g_q_rc_quit, (g_q_hover == 1) ? Q_COL_DANGER_H : Q_COL_DANGER,
+           g_q_rc_quit.bottom - g_q_rc_quit.top);
+    q_text(dc, g_ui_en ? L"Quit" : L"退出", g_q_rc_quit,
+           RGB(255, 255, 255), g_q_f_btn, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
     BitBlt(dc0, 0, 0, g_q_w, g_q_h, dc, 0, 0, SRCCOPY);
     SelectObject(dc, obm);
@@ -1248,7 +1339,7 @@ static int ask_quit(HWND owner) {
     if (!reg) {
         WNDCLASSEXW wc = {0};
         wc.cbSize = sizeof(wc);
-        wc.style = CS_DROPSHADOW;
+        wc.style = CS_DROPSHADOW | CS_DBLCLKS;
         wc.lpfnWndProc = quit_proc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -1259,32 +1350,31 @@ static int ask_quit(HWND owner) {
         RegisterClassExW(&wc);
         reg = true;
     }
-    if (!g_q_f_title) {
+    auto makeFont = [&](int px, int weight) -> HFONT {
         LOGFONTW lf = {0};
         lf.lfCharSet = DEFAULT_CHARSET;
         lstrcpyW(lf.lfFaceName, g_ui_en ? L"Segoe UI" : L"Microsoft YaHei UI");
-        lf.lfHeight = -qS(18, dpi);
-        lf.lfWeight = FW_SEMIBOLD;
-        g_q_f_title = CreateFontIndirectW(&lf);
-        lf.lfHeight = -qS(14, dpi);
-        lf.lfWeight = FW_NORMAL;
-        g_q_f_body = CreateFontIndirectW(&lf);
-        lf.lfHeight = -qS(15, dpi);
-        g_q_f_btn = CreateFontIndirectW(&lf);
-    }
+        lf.lfHeight = -qS(px, dpi);
+        lf.lfWeight = weight;
+        return CreateFontIndirectW(&lf);
+    };
+    if (!g_q_f_btn) g_q_f_btn = makeFont(13, FW_SEMIBOLD);
+    if (!g_q_f_title) g_q_f_title = makeFont(17, FW_BOLD);
+    if (!g_q_f_body) g_q_f_body = makeFont(15, FW_NORMAL);
 
-    g_q_w = qS(g_ui_en ? 486 : 444, dpi);
-    g_q_h = qS(206, dpi);
-    int pad = qS(28, dpi);
-    int ics = qS(40, dpi);
-    g_q_rc_icon = {pad, qS(26, dpi), pad + ics, qS(26, dpi) + ics};
-    g_q_rc_close = {g_q_w - qS(14, dpi) - qS(30, dpi), qS(12, dpi),
-                    g_q_w - qS(14, dpi), qS(12, dpi) + qS(30, dpi)};
-    int bh = qS(40, dpi), by = g_q_h - pad - bh;
-    int bw_quit = qS(g_ui_en ? 96 : 88, dpi);
-    int bw_min = qS(g_ui_en ? 182 : 150, dpi), gap = qS(10, dpi);
-    g_q_rc_min = {g_q_w - pad - bw_min, by, g_q_w - pad, by + bh};
-    g_q_rc_quit = {g_q_rc_min.left - gap - bw_quit, by, g_q_rc_min.left - gap, by + bh};
+    g_q_w = qS(g_ui_en ? 430 : 368, dpi);
+    g_q_h = qS(160, dpi);
+    int pad = qS(18, dpi);
+    g_q_rc_card = {0, 0, g_q_w, g_q_h};          // 卡片就是整窗，没有内缩
+
+    int bh = qS(36, dpi);
+    int by = g_q_h - pad - bh;                   // 两个按钮贴着底边，一左一右
+    int bw_min = qS(g_ui_en ? 152 : 112, dpi);
+    int bw_quit = qS(g_ui_en ? 84 : 76, dpi);
+    g_q_rc_min = {pad, by, pad + bw_min, by + bh};
+    g_q_rc_quit = {g_q_w - pad - bw_quit, by, g_q_w - pad, by + bh};
+    g_q_rc_close = {g_q_w - qS(14, dpi) - qS(24, dpi), qS(12, dpi),
+                    g_q_w - qS(14, dpi), qS(12, dpi) + qS(24, dpi)};
 
     RECT orc = {0};
     if (owner && !IsIconic(owner)) GetWindowRect(owner, &orc);
@@ -1299,7 +1389,11 @@ static int ask_quit(HWND owner) {
     if (!dlg) return 0;
     g_q_dlg = dlg;
 
-    // Win11 上给个系统圆角；老系统上没效果，直角也不难看
+    // 窗口自己裁圆角（Win7/10 也生效）；Win11 另外再叠一层系统圆角
+    {
+        HRGN rgn = CreateRoundRectRgn(0, 0, g_q_w + 1, g_q_h + 1, qS(28, dpi), qS(28, dpi));
+        if (rgn) SetWindowRgn(dlg, rgn, TRUE);   // 成功后 rgn 归系统，不要自己删
+    }
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
     if (dwm) {
         typedef HRESULT(WINAPI * PFN_SET)(HWND, DWORD, LPCVOID, DWORD);
@@ -1328,19 +1422,520 @@ static int ask_quit(HWND owner) {
     return g_q_pick;
 }
 
+// ---------- 窗口圆角 ----------
+// Win11 交给 DWM 圆（还有阴影和动画）；老系统只能自己把窗口裁成圆角。
+static bool g_win_sq = false;   // true = DWM 没接，自己在裁
+
+static void dwm_no_glass_frame(HWND h) {
+    HMODULE d = LoadLibraryW(L"dwmapi.dll");
+    if (!d) return;
+    typedef HRESULT(WINAPI * PFN)(HWND, const void *);
+    PFN f = (PFN)GetProcAddress(d, "DwmExtendFrameIntoClientArea");
+    if (f) {
+        struct { int a, b, c, e; } mg = {0, 0, 0, 0};   // MARGINS 全 0 = 不要扩展框
+        f(h, &mg);
+    }
+    FreeLibrary(d);
+}
+
+static bool dwm_round_ok(HWND h) {
+    HMODULE d = LoadLibraryW(L"dwmapi.dll");
+    if (!d) return false;
+    bool ok = false;
+    typedef HRESULT(WINAPI * PFN)(HWND, DWORD, LPCVOID, DWORD);
+    PFN f = (PFN)GetProcAddress(d, "DwmSetWindowAttribute");
+    if (f) {
+        int pref = 2;                        // DWMWCP_ROUND
+        ok = SUCCEEDED(f(h, 33, &pref, sizeof(pref)));  // DWMWA_WINDOW_CORNER_PREFERENCE
+    }
+    FreeLibrary(d);
+    return ok;
+}
+
+static BOOL CALLBACK kid_round_cb(HWND c, LPARAM lp) {
+    wchar_t cls[80] = {0};
+    GetClassNameW(c, cls, 80);
+    if (!wcsstr(cls, L"Chrome_WidgetWin")) return TRUE;
+    RECT rc;
+    GetClientRect(c, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return TRUE;
+    HRGN r = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, (int)lp, (int)lp);
+    if (r) SetWindowRgn(c, r, TRUE);
+    return TRUE;
+}
+
+static void round_window(HWND h) {
+    if (!g_win_sq) return;
+    RECT rc;
+    GetClientRect(h, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+    int r = qS(14, host_dpi(h));
+    HRGN rgn = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, r, r);
+    if (rgn) SetWindowRgn(h, rgn, TRUE);     // 成功后 rgn 归系统管
+    // 网页画面是子窗口，父窗裁了它不会跟着裁，得单独再来一遍
+    EnumChildWindows(h, kid_round_cb, (LPARAM)r);
+}
+
+// ---------- 桌面气泡 ----------
+// 最小化后的落点：桌面上一个小圆气泡，双击它回来，拖它能挪地方。
+// 圆边用 GDI+ 画（GDI 的 SetWindowRgn 出来是硬边，缩放到 125% 就是一圈锯齿），
+// 整块按 alpha 贴到屏幕上；GDI+ 万一起不来就退回 GDI 硬圆，功能不受影响。
+static HWND g_bub = nullptr;
+static bool g_use_bubble = true;
+static POINT g_bub_pos = {0, 0};
+static bool g_bub_pos_set = false;
+static int g_bub_sz = 52;
+static POINT g_bub_drag_pt = {0, 0};
+static POINT g_bub_drag_org = {0, 0};
+static bool g_bub_dragging = false;
+static POINT g_bub_prev = {0, 0};      // 上一帧鼠标位置，用来算甩出去的速度
+static float g_bub_vx = 0, g_bub_vy = 0;
+static DWORD g_bub_tick = 0;
+#define BUB_TM 7                        // 惯性用的小定时器
+static bool g_gdip_ok = false;
+static ULONG_PTR g_gdip_tok = 0;
+static bool g_bub_hover = false;      // 鼠标压在上面，画亮一点
+static bool g_bub_anim = false;       // 松手后还在滑/回弹，这时不许夹位置
+
+static void bubble_render(HWND h);
+static void bubble_show(bool on);
+static void bubble_clamp(void);
+static void bubble_menu(HWND h);
+static void bubble_open(bool jump);
+
+// GDI+ 只为了抗锯齿，起不来就算了
+static void gdip_try_init(void) {
+    if (g_gdip_ok) return;
+    Gdiplus::GdiplusStartupInput in;
+    if (Gdiplus::GdiplusStartup(&g_gdip_tok, &in, NULL) == Gdiplus::Ok) g_gdip_ok = true;
+}
+
+static void bubble_clamp(void) {
+    RECT wa = {0};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    if (g_bub_pos.x < wa.left) g_bub_pos.x = wa.left;
+    if (g_bub_pos.y < wa.top) g_bub_pos.y = wa.top;
+    if (g_bub_pos.x > wa.right - g_bub_sz) g_bub_pos.x = wa.right - g_bub_sz;
+    if (g_bub_pos.y > wa.bottom - g_bub_sz) g_bub_pos.y = wa.bottom - g_bub_sz;
+}
+
+static void bubble_default_pos(void) {
+    RECT wa = {0};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    g_bub_pos.x = wa.right - g_bub_sz - 18;
+    g_bub_pos.y = wa.bottom - g_bub_sz - 72;
+    g_bub_pos_set = true;
+}
+
+// 气泡右键：打开 / 设置 / 关闭（单击不做任何事，双击才是打开）
+// 菜单按菜单字体的实际大小估个宽高，只用来决定往哪边弹、别压住图标
+static void menu_size(HWND h, int *mw, int *mh) {
+    NONCLIENTMETRICSW ncm;
+    memset(&ncm, 0, sizeof(ncm));
+    ncm.cbSize = sizeof(ncm);
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+    HFONT f = CreateFontIndirectW(&ncm.lfMenuFont);
+    HDC dc = GetDC(h);
+    HGDIOBJ of = f ? SelectObject(dc, f) : NULL;
+    static const wchar_t *items[] = {L"打开", L"设置", L"关闭"};
+    int tw = 60, th = 16;
+    for (int i = 0; i < 3; i++) {
+        SIZE sz = {0, 0};
+        if (GetTextExtentPoint32W(dc, items[i], (int)wcslen(items[i]), &sz)) {
+            if (sz.cx > tw) tw = sz.cx;
+            if (sz.cy > th) th = sz.cy;
+        }
+    }
+    if (of) SelectObject(dc, of);
+    ReleaseDC(h, dc);
+    if (f) DeleteObject(f);
+    *mw = tw + 56;              // 左边那栏勾选位 + 左右留白
+    *mh = (th + 10) * 3 + 10;
+}
+
+static void bubble_menu(HWND h) {
+    HMENU m = CreatePopupMenu();
+    if (!m) return;
+    AppendMenuW(m, MF_STRING, 1, g_ui_en ? L"Open" : L"打开");
+    AppendMenuW(m, MF_STRING, 2, g_ui_en ? L"Settings" : L"设置");
+    AppendMenuW(m, MF_STRING, 3, g_ui_en ? L"Close" : L"关闭");
+
+    // 位置：气泡在左半屏就往右弹，在右半屏就往左弹；放不下竖直方向就翻到上边
+    int mw = 110, mh = 96;
+    menu_size(h, &mw, &mh);
+    RECT br;
+    GetWindowRect(h, &br);
+    HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    RECT wa = mi.rcWork;
+
+    UINT flags = TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY;
+    int x, y = br.top;
+    if ((br.left + br.right) / 2 >= (wa.left + wa.right) / 2) {   // 在右边 → 往左弹
+        flags |= TPM_RIGHTALIGN;
+        x = br.left - 8;
+        if (x - mw < wa.left) x = wa.left + mw;                   // 左边真放不下就贴屏边
+        if (x > wa.right) x = wa.right;
+    } else {                                                      // 在左边 → 往右弹
+        x = br.right + 8;
+        if (x + mw > wa.right) x = wa.right - mw;
+        if (x < wa.left) x = wa.left;
+    }
+    if (y + mh > wa.bottom) {                                     // 底下放不下 → 整个翻到气泡上方
+        y = br.top - mh - 8;
+        if (y < wa.top) y = wa.top;
+    }
+
+    SetForegroundWindow(h);           // 不先抢前台，点菜单外面它不消失
+    int cmd = (int)TrackPopupMenu(m, flags, x, y, 0, h, nullptr);
+    DestroyMenu(m);
+    PostMessageW(h, WM_NULL, 0, 0);
+    if (cmd == 1) bubble_open(false);
+    else if (cmd == 2) bubble_open(true);
+    else if (cmd == 3) { if (g_hwnd) PostMessageW(g_hwnd, WM_HOST_CMD, 1, 0); }
+}
+
+// 打开窗口；jump=true 时顺手跳到设置页
+static void bubble_open(bool jump) {
+    if (g_hwnd) {
+        ShowWindow(g_hwnd, SW_SHOW);
+        ShowWindow(g_hwnd, SW_RESTORE);
+        SetForegroundWindow(g_hwnd);
+    }
+    bubble_show(false);
+    if (jump && g_view)
+        g_view->ExecuteScript(
+            L"document.querySelector('.nav-item[data-page=\"settings\"]').click()",
+            new ScriptDone());
+}
+
+// 32 位带 alpha 的位图上画一遍，再整块贴上去
+static void bubble_render(HWND h) {
+    if (!g_bub_pos_set) bubble_default_pos();
+    if (!g_bub_dragging && !g_bub_anim) bubble_clamp();
+    int S = g_bub_sz;
+    HDC scr = GetDC(NULL);
+    if (!scr) return;
+    HDC mem = CreateCompatibleDC(scr);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = S;
+    bi.bmiHeader.biHeight = -S;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bmp) { DeleteDC(mem); ReleaseDC(NULL, scr); return; }
+    HGDIOBJ ob = SelectObject(mem, bmp);
+    memset(bits, 0, (size_t)S * S * 4);
+
+    // 气泡就是图标本身：整圆铺满，不再留白边
+    int ic = S;
+    HICON hico = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1),
+                                   IMAGE_ICON, ic, ic, LR_DEFAULTCOLOR);
+    if (g_gdip_ok) {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        // 园就铺满整个窗口，边上留半像素给抗锯齿
+        Gdiplus::REAL off = 0.5f;
+        Gdiplus::REAL dc = (Gdiplus::REAL)S - 1.0f;
+        // 圆就是底色：跟图标同一套对角渐变，看不出还有一层方块
+        Gdiplus::LinearGradientBrush lg(Gdiplus::PointF(off, off), Gdiplus::PointF(off + dc, off + dc),
+                                        Gdiplus::Color(255, 0x15, 0xAC, 0x9A),
+                                        Gdiplus::Color(255, 0x0E, 0x90, 0x81));
+        lg.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        g.FillEllipse(&lg, off, off, dc, dc);
+        if (hico) {
+            Gdiplus::GraphicsPath clip;
+            clip.AddEllipse(off, off, dc, dc);
+            g.SetClip(&clip);
+            Gdiplus::Bitmap ib(hico);
+            // 把图标自带的青底抠成透明，只留那个白色的文件图案
+            Gdiplus::ImageAttributes ia;
+            ia.SetColorKey(Gdiplus::Color(0, 0x00, 0x6E, 0x64),
+                           Gdiplus::Color(0, 0x46, 0xD2, 0xC8));
+            // 悬停时图案往里收一圈：边缘露出一道亮环
+            Gdiplus::REAL in = g_bub_hover ? dc * 0.045f : 0.0f;
+            g.DrawImage(&ib, Gdiplus::RectF(off + in, off + in, dc - in * 2, dc - in * 2),
+                        0, 0, (Gdiplus::REAL)ib.GetWidth(), (Gdiplus::REAL)ib.GetHeight(),
+                        Gdiplus::UnitPixel, &ia);
+            g.ResetClip();
+        }
+        if (g_bub_hover) {
+            // 整圆提亮：青底浅一档
+            Gdiplus::SolidBrush lift(Gdiplus::Color(46, 255, 255, 255));
+            g.FillEllipse(&lift, off, off, dc, dc);
+            Gdiplus::SolidBrush lift2(Gdiplus::Color(30, 255, 255, 255));
+            Gdiplus::REAL i2 = dc * 0.045f;
+            g.FillEllipse(&lift2, off + i2, off + i2, dc - i2 * 2, dc - i2 * 2);
+        } else {
+            // 平时一道厚白圈；鼠标一压上去就撤掉
+            Gdiplus::REAL bw1 = (Gdiplus::REAL)S * 0.030f;
+            if (bw1 < 2.0f) bw1 = 2.0f;
+            Gdiplus::Pen p1(Gdiplus::Color(215, 255, 255, 255), bw1);
+            p1.SetAlignment(Gdiplus::PenAlignmentInset);
+            Gdiplus::REAL o1 = bw1 * 0.5f + 0.4f;
+            g.DrawEllipse(&p1, off + o1, off + o1, dc - o1 * 2, dc - o1 * 2);
+        }
+    } else {
+        // 兜底：没有 GDI+ 时用 GDI 画，边上会硬一点，但看得见、点得动
+        HBRUSH br = CreateSolidBrush(RGB(0x12, 0xA5, 0x94));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x12, 0xA5, 0x94));
+        HGDIOBJ o1 = SelectObject(mem, br), o2 = SelectObject(mem, pen);
+        Ellipse(mem, 0, 0, S, S);
+        SelectObject(mem, o1); SelectObject(mem, o2);
+        DeleteObject(br); DeleteObject(pen);
+        if (hico) {
+            int ic2 = S * 54 / 100;
+            DrawIconEx(mem, (S - ic2) / 2, (S - ic2) / 2, hico, ic2, ic2, 0, NULL, DI_NORMAL);
+        }
+    }
+    if (hico) DestroyIcon(hico);
+
+    POINT dst = {g_bub_pos.x, g_bub_pos.y};
+    SIZE sz = {S, S};
+    POINT src0 = {0, 0};
+    BLENDFUNCTION bf;
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    UpdateLayeredWindow(h, scr, &dst, &sz, mem, &src0, 0, &bf, ULW_ALPHA);
+
+    SelectObject(mem, ob);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(NULL, scr);
+}
+
+static LRESULT CALLBACK bubble_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT:                      // 画面全走 UpdateLayeredWindow，这里什么都不画
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN: {
+        g_bub_dragging = true;
+        POINT p;
+        GetCursorPos(&p);
+        g_bub_drag_pt = p;
+        g_bub_drag_org = g_bub_pos;
+        g_bub_prev = p;
+        g_bub_tick = GetTickCount();
+        g_bub_vx = g_bub_vy = 0;
+        KillTimer(h, BUB_TM);
+        SetCapture(h);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!g_bub_dragging && !g_bub_hover) {
+            g_bub_hover = true;
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, h, 0};
+            TrackMouseEvent(&tme);
+            bubble_render(h);
+        }
+        if (g_bub_dragging) {
+            POINT p;
+            GetCursorPos(&p);
+            g_bub_pos.x = g_bub_drag_org.x + (p.x - g_bub_drag_pt.x);
+            g_bub_pos.y = g_bub_drag_org.y + (p.y - g_bub_drag_pt.y);
+            g_bub_prev = p;             // 记最近一帧，松手时算甩的速度
+            g_bub_tick = GetTickCount();
+            bubble_render(h);           // 拖着走，跟手
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_bub_hover) { g_bub_hover = false; bubble_render(h); }
+        return 0;
+    case WM_LBUTTONUP:
+        if (g_bub_dragging) {
+            g_bub_dragging = false;
+            ReleaseCapture();
+            // 甩得多快就滑多快，后面靠 WM_TIMER 一帧帧减速、撞边弹回来
+            POINT p;
+            GetCursorPos(&p);
+            float dx = (float)(p.x - g_bub_prev.x);
+            float dy = (float)(p.y - g_bub_prev.y);
+            DWORD now = GetTickCount();
+            float dt = (float)(now - g_bub_tick);
+            if (dt < 8 || dt > 300) dt = 16;
+            g_bub_vx = dx * 16.0f / dt;
+            g_bub_vy = dy * 16.0f / dt;
+            bool slow = (g_bub_vx * g_bub_vx + g_bub_vy * g_bub_vy) <= 1.0f;
+            if (slow) {
+                // 慢慢放下、又贴着边，就自己靠过去
+                RECT wa = {0};
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+                const int SN = (int)qS(16, host_dpi(NULL));
+                int dl = g_bub_pos.x - wa.left;
+                int dr = (wa.right - g_bub_sz) - g_bub_pos.x;
+                int dt2 = g_bub_pos.y - wa.top;
+                int db = (wa.bottom - g_bub_sz) - g_bub_pos.y;
+                if (dl >= 0 && dl < SN) g_bub_pos.x = wa.left;
+                else if (dr >= 0 && dr < SN) g_bub_pos.x = wa.right - g_bub_sz;
+                if (dt2 >= 0 && dt2 < SN) g_bub_pos.y = wa.top;
+                else if (db >= 0 && db < SN) g_bub_pos.y = wa.bottom - g_bub_sz;
+                bubble_render(h);
+            } else {
+                g_bub_anim = true;
+                SetTimer(h, BUB_TM, 16, NULL);
+            }
+        }
+        return 0;
+    case WM_TIMER:
+        if (wp == BUB_TM) {
+            RECT wa = {0};
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+            g_bub_pos.x += (LONG)g_bub_vx;
+            g_bub_pos.y += (LONG)g_bub_vy;
+            // 四边是软的：在界内轻轻弹一下，被甩出窗外就靠拉力自己回来
+            const float K = 0.16f;
+            bool out = false;
+            if (g_bub_pos.x < wa.left) { g_bub_vx += (wa.left - g_bub_pos.x) * K; out = true; }
+            if (g_bub_pos.x > wa.right - g_bub_sz) { g_bub_vx += (wa.right - g_bub_sz - g_bub_pos.x) * K; out = true; }
+            if (g_bub_pos.y < wa.top) { g_bub_vy += (wa.top - g_bub_pos.y) * K; out = true; }
+            if (g_bub_pos.y > wa.bottom - g_bub_sz) { g_bub_vy += (wa.bottom - g_bub_sz - g_bub_pos.y) * K; out = true; }
+            if (out) {
+                g_bub_vx *= 0.86f;
+                g_bub_vy *= 0.86f;
+            } else {
+                if (g_bub_pos.x <= wa.left + 1 || g_bub_pos.x >= wa.right - g_bub_sz - 1) g_bub_vx = -g_bub_vx * 0.55f;
+                if (g_bub_pos.y <= wa.top + 1 || g_bub_pos.y >= wa.bottom - g_bub_sz - 1) g_bub_vy = -g_bub_vy * 0.55f;
+                g_bub_vx *= 0.90f;          // 摩擦
+                g_bub_vy *= 0.90f;
+            }
+            bubble_render(h);
+            if (!out && g_bub_vx * g_bub_vx + g_bub_vy * g_bub_vy < 0.20f) {
+                g_bub_vx = g_bub_vy = 0;
+                g_bub_anim = false;
+                bubble_clamp();
+                bubble_render(h);
+                KillTimer(h, BUB_TM);
+            }
+        }
+        return 0;
+    case WM_LBUTTONDBLCLK:              // 双击：把窗口叫回来
+        g_bub_dragging = false;
+        ReleaseCapture();
+        if (g_hwnd) {
+            ShowWindow(g_hwnd, SW_SHOW);
+            ShowWindow(g_hwnd, SW_RESTORE);
+            SetForegroundWindow(g_hwnd);
+        }
+        bubble_show(false);
+        return 0;
+    case WM_RBUTTONUP:                  // 右键：打开 / 设置 / 关闭
+        bubble_menu(h);
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) SetCursor(LoadCursorW(NULL, IDC_HAND));
+        return TRUE;
+    case WM_DESTROY:
+        g_bub = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void bubble_show(bool on) {
+    if (!on || !g_use_bubble) {
+        if (g_bub) ShowWindow(g_bub, SW_HIDE);
+        return;
+    }
+    g_bub_sz = (int)qS(52, host_dpi(NULL));   // 跟窗口一样按 DPI 放大，别在大屏上缩成一粒
+    if (!g_bub) {
+        gdip_try_init();
+        static bool reg = false;
+        HINSTANCE inst = GetModuleHandleW(NULL);
+        if (!reg) {
+            WNDCLASSEXW wc = {0};
+            wc.cbSize = sizeof(wc);
+            // 千万别加 CS_DROPSHADOW：分层窗口上它会在圆外面画出一圈方方正正的残影
+            wc.style = CS_DBLCLKS;
+            wc.lpfnWndProc = bubble_proc;
+            wc.hInstance = inst;
+            wc.hCursor = LoadCursorW(NULL, IDC_HAND);
+            wc.hbrBackground = (HBRUSH)GetStockObject(NULL_BRUSH);
+            wc.lpszClassName = L"FileToolboxBubble";
+            RegisterClassExW(&wc);
+            reg = true;
+        }
+        g_bub = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+                                L"FileToolboxBubble", L"FileToolbox",
+                                WS_POPUP, 0, 0, g_bub_sz, g_bub_sz,
+                                NULL, NULL, inst, NULL);
+        if (!g_bub) return;
+        if (!g_gdip_ok) SetLayeredWindowAttributes(g_bub, 0, 255, LWA_ALPHA);
+        bubble_default_pos();
+        bubble_render(g_bub);
+    }
+    bubble_render(g_bub);
+    ShowWindow(g_bub, SW_SHOWNOACTIVATE);
+    SetWindowPos(g_bub, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 // ---------- 窗口过程 ----------
 static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_NCCALCSIZE:
+        // 标题条整条不要：客户区直接从窗口边缘算起
+        if (wp) return 0;
+        break;
+    case WM_NCHITTEST: {
+        // 四周留 6px 给系统拉大小，其余交给网页
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        RECT rc;
+        GetWindowRect(h, &rc);
+        UINT d = host_dpi(h);
+        int b = qS(6, d);
+        bool L = pt.x >= rc.left && pt.x < rc.left + b;
+        bool R = pt.x <= rc.right && pt.x > rc.right - b;
+        bool T = pt.y >= rc.top && pt.y < rc.top + b;
+        bool B = pt.y <= rc.bottom && pt.y > rc.bottom - b;
+        if (T && L) return HTTOPLEFT;
+        if (T && R) return HTTOPRIGHT;
+        if (B && L) return HTBOTTOMLEFT;
+        if (B && R) return HTBOTTOMRIGHT;
+        if (L) return HTLEFT;
+        if (R) return HTRIGHT;
+        if (T) return HTTOP;
+        if (B) return HTBOTTOM;
+        return HTCLIENT;
+    }
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mm = (MINMAXINFO *)lp;
         UINT d = host_dpi(h);
         mm->ptMinTrackSize.x = g_dpi_aware ? MulDiv(880, (int)d, 96) : 880;
         mm->ptMinTrackSize.y = g_dpi_aware ? MulDiv(580, (int)d, 96) : 580;
+        // 最大化按工作区算，不然会盖住任务栏、顶边还会被切掉一截
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) {
+            mm->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+            mm->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+            mm->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+            mm->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+        }
         return 0;
     }
     case WM_SETFOCUS:
         // 键盘焦点必须转给 WebView2，不然就是「点输入框没反应」
         if (g_ctrl) g_ctrl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        return 0;
+    case WM_CREATE:
+        dwm_no_glass_frame(h);
+        // 一律自己裁，保证 Win7 到 Win11 圆角一个样
+        dwm_round_ok(h);               // Win11 顺手把系统圆角也打开
+        g_win_sq = true;
         return 0;
     case WM_DPICHANGED: {
         RECT *pr = (RECT *)lp;
@@ -1352,7 +1947,27 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SIZE:
         sync_bounds(h);
+        round_window(h);
         return 0;
+    case WM_HOST_CMD: {
+        if (wp == 1) { g_force_close = true; DestroyWindow(h); }
+        else if (wp == 2) {
+            tray_add(h);
+            ShowWindow(h, SW_HIDE);
+            bubble_show(g_use_bubble);
+        } else if (wp == 3) { g_use_bubble = true; }
+        else if (wp == 4) { g_use_bubble = false; bubble_show(false); }
+        else if (wp == 5) {                       // 网页按住标题区拖窗口
+            ReleaseCapture();
+            SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        } else if (wp == 6) {                     // 最大化 / 还原
+            ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
+        } else if (wp >= HTLEFT && wp <= HTBOTTOMRIGHT) {   // 网页点上边缘了，交给系统缩放
+            ReleaseCapture();
+            SendMessageW(h, WM_NCLBUTTONDOWN, (WPARAM)wp, 0);
+        }
+        return 0;
+    }
     case WM_TRAY: {
         UINT ev = LOWORD(lp);
         if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK ||
@@ -1364,8 +1979,15 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CLOSE: {
-        // 点叉不再直接死掉：先问一句，让人选"整个退出"还是"缩到任务栏"
+        if (g_force_close) { DestroyWindow(h); return 0; }   // 网页里已经点了「退出」
         if (g_q_dlg) { SetForegroundWindow(g_q_dlg); return 0; }
+        // 网页在，就把确认交给网页自己去画（跟工具里其它弹窗一个长相）；
+        // 网页没起来（纯浏览器 / WebView2 缺失）才退回原生小窗。
+        if (g_view && g_page_ready) {
+            send_flag(L"{\"type\":\"ask-quit\"}");
+            SetForegroundWindow(h);
+            return 0;
+        }
         int pick = ask_quit(h);
         if (pick == 1) DestroyWindow(h);
         else if (pick == 2) { tray_add(h); ShowWindow(h, SW_HIDE); }
@@ -1438,28 +2060,61 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     if (!GetModuleFileNameW(NULL, self, _countof(self)))
         fail(L"拿不到自己的路径。");
 
-    wchar_t base[MAX_PATH * 2];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) {
-        n = GetEnvironmentVariableW(L"TEMP", base, MAX_PATH);
-        if (n == 0) fail(L"找不到可写的目录。");
+    // 程序所在目录（绿色包：exe、runtime、app、内核并排放在主文件夹里）
+    wchar_t exe_dir[MAX_PATH * 2];
+    wcsncpy_s(exe_dir, _countof(exe_dir), self, _TRUNCATE);
+    wchar_t *slash = wcsrchr(exe_dir, L'\\');
+    if (slash) *slash = 0; else wcscpy_s(exe_dir, _countof(exe_dir), L".");
+
+    // 绿色松散包判定：exe 同级就带了 runtime\python.exe，直接用同级目录，不再自解压。
+    wchar_t loose_py[MAX_PATH * 2];
+    _snwprintf_s(loose_py, _countof(loose_py), _TRUNCATE, L"%s\\runtime\\python.exe", exe_dir);
+    BOOL loose = file_exists(loose_py);
+
+    // 状态/日志目录优先级：环境变量 FTB_DATA_DIR → exe 同级 .ftb_data → APPDATA 兜底
+    wchar_t base[MAX_PATH * 2] = {0};
+    wchar_t env[MAX_PATH * 2];
+    DWORD en = GetEnvironmentVariableW(L"FTB_DATA_DIR", env, _countof(env));
+    if (en > 0 && en < _countof(env)) {
+        wcscpy_s(base, _countof(base), env);
+    } else {
+        wchar_t port[MAX_PATH * 2];
+        _snwprintf_s(port, _countof(port), _TRUNCATE, L"%s\\.ftb_data", exe_dir);
+        if (dir_writable(port)) {
+            wcscpy_s(base, _countof(base), port);
+        } else {
+            DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+            if (n == 0 || n >= MAX_PATH) {
+                n = GetEnvironmentVariableW(L"TEMP", base, MAX_PATH);
+                if (n == 0) fail(L"找不到可写的目录。");
+            }
+        }
     }
-    wchar_t root[MAX_PATH * 2];
-    _snwprintf_s(root, _countof(root), _TRUNCATE, L"%s\\FileToolbox\\%s", base, APP_VER);
-    mkdirs(root);
-    wcscpy_s(g_root, _countof(g_root), root);
+
+    // prog = 程序文件所在；state = 可写状态/日志所在。
+    // 松散包：程序在 exe 同级，状态放 .ftb_data；自解压兜底：程序和状态都在数据目录。
+    wchar_t prog[MAX_PATH * 2], state[MAX_PATH * 2];
+    if (loose) {
+        wcscpy_s(prog, _countof(prog), exe_dir);
+        _snwprintf_s(state, _countof(state), _TRUNCATE, L"%s\\FileToolbox\\%s", base, APP_VER);
+    } else {
+        _snwprintf_s(prog, _countof(prog), _TRUNCATE, L"%s\\FileToolbox\\%s", base, APP_VER);
+        wcscpy_s(state, _countof(state), prog);
+    }
+    mkdirs(state);
+    wcscpy_s(g_root, _countof(g_root), state);
     {
         wchar_t lp[MAX_PATH * 2];
-        _snwprintf_s(lp, _countof(lp), _TRUNCATE, L"%s\\drag.log", root);
+        _snwprintf_s(lp, _countof(lp), _TRUNCATE, L"%s\\drag.log", state);
         DeleteFileW(lp);
     }
-    diag(L"启动 版本 %s", APP_VER);
+    diag(L"启动 版本 %s（%s）", APP_VER, loose ? L"松散绿色包" : L"自解压");
 
     // 拖到图标上
     wchar_t dropbuf[8192];
     BOOL has_drop = drop_paths(dropbuf, _countof(dropbuf));
     wchar_t dropfile[MAX_PATH * 2];
-    _snwprintf_s(dropfile, _countof(dropfile), _TRUNCATE, L"%s\\drop.txt", root);
+    _snwprintf_s(dropfile, _countof(dropfile), _TRUNCATE, L"%s\\drop.txt", state);
     if (has_drop) write_utf8_file(dropfile, dropbuf);
 
     // 单实例
@@ -1470,69 +2125,75 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     }
 
     wchar_t py[MAX_PATH * 2], entry[MAX_PATH * 2];
-    _snwprintf_s(py, _countof(py), _TRUNCATE, L"%s\\runtime\\python.exe", root);
-    _snwprintf_s(entry, _countof(entry), _TRUNCATE, L"%s\\app\\server.py", root);
+    _snwprintf_s(py, _countof(py), _TRUNCATE, L"%s\\runtime\\python.exe", prog);
+    _snwprintf_s(entry, _countof(entry), _TRUNCATE, L"%s\\app\\server.py", prog);
 
-    // 缓存指纹
-    wchar_t stamp[MAX_PATH * 2];
-    _snwprintf_s(stamp, _countof(stamp), _TRUNCATE, L"%s\\.payload", root);
-    unsigned long long want = payload_len(self);
-    unsigned long long have = 0;
-    HANDLE hf = CreateFileW(stamp, GENERIC_READ, FILE_SHARE_READ, NULL,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf != INVALID_HANDLE_VALUE) {
-        DWORD g = 0;
-        ReadFile(hf, &have, sizeof(have), &g, NULL);
-        CloseHandle(hf);
-    }
-    BOOL stale = (want != 0 && have != want);
-    if (stale) {
-        wchar_t old_app[MAX_PATH * 2], old_rt[MAX_PATH * 2];
-        _snwprintf_s(old_app, _countof(old_app), _TRUNCATE, L"%s\\app", root);
-        _snwprintf_s(old_rt, _countof(old_rt), _TRUNCATE, L"%s\\runtime", root);
-        rm_tree(old_app);
-        rm_tree(old_rt);
+    // 仅自解压兜底才做指纹校验与解压；松散绿色包直接用 exe 同级程序文件。
+    if (!loose) {
+        wchar_t stamp[MAX_PATH * 2];
+        _snwprintf_s(stamp, _countof(stamp), _TRUNCATE, L"%s\\.payload", state);
+        unsigned long long want = payload_len(self);
+        unsigned long long have = 0;
+        HANDLE hf = CreateFileW(stamp, GENERIC_READ, FILE_SHARE_READ, NULL,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD g = 0;
+            ReadFile(hf, &have, sizeof(have), &g, NULL);
+            CloseHandle(hf);
+        }
+        BOOL stale = (want != 0 && have != want);
+        if (stale) {
+            wchar_t old_app[MAX_PATH * 2], old_rt[MAX_PATH * 2];
+            _snwprintf_s(old_app, _countof(old_app), _TRUNCATE, L"%s\\app", prog);
+            _snwprintf_s(old_rt, _countof(old_rt), _TRUNCATE, L"%s\\runtime", prog);
+            rm_tree(old_app);
+            rm_tree(old_rt);
+        }
+
+        if (stale || !file_exists(py) || !file_exists(entry)) {
+            if (payload_len(self) == 0)
+                fail(L"这个程序没有内置运行时。\n\n请重新下载完整的 FileToolbox。");
+            // 解压要落运行时 + 界面内核；磁盘满了会在中途失败，报错还看不懂，先看一眼
+            {
+                ULARGE_INTEGER avail = {0}, total = {0}, freeTotal = {0};
+                if (GetDiskFreeSpaceExW(prog, &avail, &total, &freeTotal) &&
+                    avail.QuadPart < 500ull * 1024 * 1024)
+                    fail(L"这台机器的可用空间只剩 %llu MB，装不下内置运行时（需要约 500MB）。\n\n"
+                         L"清理一下 %s 所在的磁盘再打开本程序。",
+                         (unsigned long long)(avail.QuadPart / (1024 * 1024)), prog);
+            }
+            diag(L"开始解压内置运行时（更新后首次启动较慢属正常）");
+            wchar_t emsg[512] = {0};
+            BOOL unpacked = unpack_payload(self, prog, emsg, _countof(emsg));
+            diag(unpacked ? L"内置运行时解压完成" : L"内置运行时解压失败");
+            if (!file_exists(py))
+                fail(L"内置运行时没解压出来。\n\n%s\n目录：%s", emsg, prog);
+            if (!file_exists(entry))
+                fail(L"程序文件没解压完整（缺 app\\server.py）。\n\n"
+                     L"多半是杀毒软件把解压出来的文件删了。把下面这个目录加进杀软信任后重新打开：\n%s",
+                     prog);
+            HANDLE hs = CreateFileW(stamp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hs != INVALID_HANDLE_VALUE) {
+                DWORD w = 0;
+                WriteFile(hs, &want, sizeof(want), &w, NULL);
+                CloseHandle(hs);
+            }
+        }
     }
 
-    if (stale || !file_exists(py) || !file_exists(entry)) {
-        if (payload_len(self) == 0)
-            fail(L"这个 exe 里没有内置运行时。\n\n请重新下载完整的 FileToolbox.exe。");
-        // 解压要落 60MB 左右；磁盘满了会在中途失败，报错还看不懂，先看一眼
-        {
-            ULARGE_INTEGER avail = {0}, total = {0}, freeTotal = {0};
-            if (GetDiskFreeSpaceExW(root, &avail, &total, &freeTotal) &&
-                avail.QuadPart < 200ull * 1024 * 1024)
-                fail(L"这台机器的可用空间只剩 %llu MB，装不下内置运行时（需要约 200MB）。\n\n"
-                     L"清理一下 %s 所在的磁盘再打开本程序。",
-                     (unsigned long long)(avail.QuadPart / (1024 * 1024)), root);
-        }
-        diag(L"开始解压内置运行时（更新后首次启动较慢属正常）");
-        wchar_t emsg[512] = {0};
-        BOOL unpacked = unpack_payload(self, root, emsg, _countof(emsg));
-        diag(unpacked ? L"内置运行时解压完成" : L"内置运行时解压失败");
-        if (!file_exists(py))
-            fail(L"内置运行时没解压出来。\n\n%s\n目录：%s", emsg, root);
-        if (!file_exists(entry))
-            fail(L"程序文件没解压完整（缺 app\\server.py）。\n\n"
-                 L"多半是杀毒软件把解压出来的文件删了。把下面这个目录加进杀软信任后重新打开：\n%s",
-                 root);
-        HANDLE hs = CreateFileW(stamp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hs != INVALID_HANDLE_VALUE) {
-            DWORD w = 0;
-            WriteFile(hs, &want, sizeof(want), &w, NULL);
-            CloseHandle(hs);
-        }
-    }
+    if (!file_exists(py) || !file_exists(entry))
+        fail(L"程序文件不完整（缺 runtime\\python.exe 或 app\\server.py）。\n\n目录：%s", prog);
 
     // 清掉上一次的地址文件，免得读到旧的
     wchar_t urlfile[MAX_PATH * 2];
-    _snwprintf_s(urlfile, _countof(urlfile), _TRUNCATE, L"%s\\url.txt", root);
+    _snwprintf_s(urlfile, _countof(urlfile), _TRUNCATE, L"%s\\url.txt", state);
     DeleteFileW(urlfile);
 
     // 拉起 Python 服务
     wchar_t run[4096];
-    _snwprintf_s(run, _countof(run), _TRUNCATE, L"\"%s\" -E -s \"%s\" --no-browser", py, entry);
+    _snwprintf_s(run, _countof(run), _TRUNCATE,
+                 L"\"%s\" -E -s \"%s\" --no-browser --data-dir \"%s\"", py, entry, state);
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof(si));
@@ -1549,9 +2210,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         _snwprintf_s(ucrt, _countof(ucrt), _TRUNCATE, L"%s\\ucrtbase.dll", sysdir);
         if (GetFileAttributesW(ucrt) == INVALID_FILE_ATTRIBUTES) {
             wchar_t appucrt[MAX_PATH * 2];
-            _snwprintf_s(appucrt, _countof(appucrt), _TRUNCATE, L"%s\\ucrtbase.dll", root);
+            _snwprintf_s(appucrt, _countof(appucrt), _TRUNCATE, L"%s\\ucrtbase.dll", prog);
             wchar_t appucrt2[MAX_PATH * 2];
-            _snwprintf_s(appucrt2, _countof(appucrt2), _TRUNCATE, L"%s\\runtime\\ucrtbase.dll", root);
+            _snwprintf_s(appucrt2, _countof(appucrt2), _TRUNCATE, L"%s\\runtime\\ucrtbase.dll", prog);
             if (GetFileAttributesW(appucrt) == INVALID_FILE_ATTRIBUTES &&
                 GetFileAttributesW(appucrt2) == INVALID_FILE_ATTRIBUTES) {
                 MessageBoxW(nullptr,
@@ -1565,7 +2226,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     }
 
     if (!CreateProcessW(NULL, run, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                        NULL, root, &si, &pi))
+                        NULL, prog, &si, &pi))
         fail(L"界面服务启动失败。\n\nPython：%s", py);
     g_py_proc = pi.hProcess;
     diag(L"Python 进程已拉起，等待地址（同时初始化 WebView2）");
@@ -1576,7 +2237,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     OleInitialize(nullptr);
 
     wchar_t loader[MAX_PATH * 2];
-    _snwprintf_s(loader, _countof(loader), _TRUNCATE, L"%s\\WebView2Loader.dll", root);
+    _snwprintf_s(loader, _countof(loader), _TRUNCATE, L"%s\\WebView2Loader.dll", prog);
     g_inst_bm = inst;
     HMODULE mod = LoadLibraryW(loader);
     if (!mod) {
@@ -1590,9 +2251,21 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
             g_browser_mode = TRUE;
         }
     }
+    // 随包固定版内核：prog\WebView2Runtime\msedgewebview2.exe 存在就用它，
+    // 否则回退到机器上已装的 Evergreen 运行库（第一参 nullptr）。
+    wchar_t wv2rt[MAX_PATH * 2] = {0};
+    BOOL has_wv2rt = FALSE;
+    _snwprintf_s(wv2rt, _countof(wv2rt), _TRUNCATE, L"%s\\WebView2Runtime", prog);
+    wchar_t rt_exe[MAX_PATH * 2];
+    _snwprintf_s(rt_exe, _countof(rt_exe), _TRUNCATE, L"%s\\msedgewebview2.exe", wv2rt);
+    if (file_exists(rt_exe)) has_wv2rt = TRUE;
+    diag(L"WebView2 内核目录: %s", has_wv2rt ? wv2rt : L"(系统 Evergreen)");
+
     // 第三参必须是 nullptr：曾传自定义 EnvironmentOptions，部分机器上
     // CreateEnvironment 会同步返回 E_INVALIDARG(0x80070057)，回调不触发、窗口全白。
-    HRESULT he = g_create_env ? g_create_env(nullptr, root, nullptr, new EnvDone()) : E_FAIL;
+    HRESULT he = g_create_env
+        ? g_create_env(has_wv2rt ? wv2rt : nullptr, state, nullptr, new EnvDone())
+        : E_FAIL;
     diag(L"CreateEnvironment 调用返回 0x%08X", (unsigned)he);
     if (!g_browser_mode && FAILED(he)) {
         diag(L"WebView2 环境创建失败，退化为系统浏览器");
@@ -1614,6 +2287,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     }
     g_url = url;
     diag(L"Python 地址就绪：%s", url);
+    ensure_desktop_shortcut(self);
 
     if (g_browser_mode) {
         // 这台机器没有可用的 WebView2（Win7 很常见）：用系统默认浏览器打开界面，
@@ -1661,8 +2335,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         winx = wa.left + (aw - winw) / 2;
         winy = wa.top + (ah - winh) / 2;
     }
-    g_hwnd = CreateWindowExW(0, L"FileToolboxHost", TITLE,
-                             WS_OVERLAPPEDWINDOW, winx, winy,
+    // 不要系统的白标题条：整个窗口就是工具自己的界面。
+    // 保留 THICKFRAME 是为了边缘还能拉大小、Aero 还肯给阴影。
+    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"FileToolboxHost", TITLE,
+                             WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+                             WS_SYSMENU | WS_CLIPCHILDREN, winx, winy,
                              winw, winh, NULL, NULL, inst, NULL);
     if (!g_hwnd) fail(L"窗口建不起来。");
     // class 图标在部分系统上会被任务栏缓存住，窗口建好后再按两个尺寸各压一次

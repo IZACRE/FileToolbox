@@ -65,6 +65,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   /* ---------- 接口 ---------- */
 
   let lastOut = '';
+  // 一次操作如果只产出一份、而且用户八成想直接看，后端会给 openFile
+  let lastFile = '';
 
   // 设置里的导出文件夹；ST 在文件偏后才定义，直接从存的设置里取，免得起太早踩到
   function stOut() {
@@ -86,44 +88,66 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     return Object.assign({}, body, { out: o });
   }
 
+  let writeInflight = 0;   // 正在飞的写请求数：>0 说明后端在忙，后来的要排队
   async function api(path, body) {
+    const isWrite = body !== undefined;
+    // 只有「已经有别的写请求在跑」才算真排队；单个慢活（比如校对 3 秒）
+    // 自己就是那条任务，不能提示"上一个还没跑完"。
+    const queued = isWrite && writeInflight > 0;
+    if (isWrite) writeInflight++;
     const opt = {
-      method: body === undefined ? 'GET' : 'POST',
+      method: isWrite ? 'POST' : 'GET',
       headers: {
         'X-Token': TOKEN,
         'X-Lang': (document.documentElement.lang || '').toLowerCase().startsWith('en') ? 'en' : 'zh',
       },
     };
-    if (body !== undefined) {
+    if (isWrite) {
       opt.headers['Content-Type'] = 'application/json';
       opt.body = JSON.stringify(withOut(path, body) || {});
     }
-    // 本地服务偶尔会被系统调度卡一下，重试两次再判定"真断了"，
-    // 别一次抖动就报 Failed to fetch 把人吓一跳。
-    let r;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        r = await fetch(path, opt);
-        break;
-      } catch (e) {
-        if (attempt >= 2) {
-          throw new Error('后台没响应了（可能刚重启），把窗口关掉重新双击 exe 就好');
+    // 排队 1.2 秒还没轮到，就在状态栏说一声，免得用户以为点漏了又点一遍。
+    let waitTip = 0;
+    if (queued) {
+      waitTip = setTimeout(() => {
+        setState('排队中', 'busy');
+        log('上一个任务还没跑完，这条在后面排队…', 'l-dim');
+      }, 1200);
+    }
+    try {
+      // 本地服务偶尔会被系统调度卡一下，重试两次再判定"真断了"，
+      // 别一次抖动就报 Failed to fetch 把人吓一跳。
+      let r;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          r = await fetch(path, opt);
+          break;
+        } catch (e) {
+          if (attempt >= 2) {
+            throw new Error('后台没响应了（可能刚重启），把窗口关掉重新双击 exe 就好');
+          }
+          await new Promise(res => setTimeout(res, 400 * (attempt + 1)));
         }
-        await new Promise(res => setTimeout(res, 400 * (attempt + 1)));
       }
+      let j;
+      try { j = await r.json(); } catch {
+        throw new Error(`接口 ${path} 没返回正常数据（HTTP ${r.status}）`);
+      }
+      if (!j.ok) throw new Error(j.error || '没成功，但没给原因');
+      // 记下这次产出的位置，完成弹窗里就能直接「打开所在位置」
+      // 每次都重算：不给就用空，别让上一次的产物路径串到这一次（会指错地方）
+      const cand = j.out || j.outdir || j.report || j.container || '';
+      lastOut = typeof cand === 'string' ? cand : '';
+      lastFile = typeof j.openFile === 'string' ? j.openFile : '';
+      return j;
+    } finally {
+      clearTimeout(waitTip);
+      if (isWrite) writeInflight--;
     }
-    let j;
-    try { j = await r.json(); } catch {
-      throw new Error(`接口 ${path} 没返回正常数据（HTTP ${r.status}）`);
-    }
-    if (!j.ok) throw new Error(j.error || '没成功，但没给原因');
-    // 记下这次产出的位置，完成弹窗里就能直接「打开所在位置」
-    const cand = j.out || j.outdir || j.report || j.container || '';
-    if (typeof cand === 'string' && cand) lastOut = cand;
-    return j;
   }
 
   const thumbUrl = (p) => `/api/thumb?p=${encodeURIComponent(p)}&t=${encodeURIComponent(TOKEN)}`;
+  const bindPageUrl = (p, n) => `/api/bindpage?p=${encodeURIComponent(p)}&n=${encodeURIComponent(n || 1)}&t=${encodeURIComponent(TOKEN)}`;
 
   /* ---------- 日志 / 状态 ---------- */
 
@@ -199,6 +223,18 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     return text;
   }
 
+  // 带变量句子的翻译：模板里的 {0} {1} 换成实际值。
+  // 中文界面词典没启用，模板原样返回，填完就是原来那句话
+  function trtpl(tpl, ...vals) {
+    let out = tpl;
+    try {
+      if (window.FTLang && window.FTLang.get && window.FTLang.get() === 'en' && window.FTLang.T) {
+        out = window.FTLang.T(tpl);
+      }
+    } catch (e) {}
+    return String(out).replace(/\{(\d+)\}/g, (m, i) => (vals[+i] !== undefined ? vals[+i] : m));
+  }
+
   function log(text, kind = '') {
     if (!logEl) return;
     text = trText(text);
@@ -216,9 +252,33 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     syncDockLast();          // 收起时，标题旁边就显示这一行
   }
 
+  // 一行一直在变的东西（清理进度这种）：原地刷新，别每 300ms 往记录里塞一条
+  let liveEl = null;
+  function logLive(text, kind = '') {
+    if (!logEl) return;
+    text = trText(text);
+    if (logEl.dataset.empty !== '0') { logEl.textContent = ''; logEl.dataset.empty = '0'; }
+    if (!liveEl || !liveEl.isConnected) {
+      liveEl = document.createElement('div');
+      liveEl.className = 'l-live' + (kind ? ' ' + kind : '');
+      logEl.appendChild(liveEl);
+    }
+    liveEl.textContent = `${stamp()}  ${text}`;
+    logEl.scrollTop = logEl.scrollHeight;
+    dockSay(text, false);        // 收起状态那行也跟着动
+  }
+  // 收尾：把这一行定成普通记录，下一次再起新的实时行
+  function logLiveDone(text) {
+    if (!liveEl || !liveEl.isConnected) { log(text); return; }
+    liveEl.className = '';
+    liveEl.textContent = `${stamp()}  ${trText(text)}`;
+    liveEl = null;
+    dockSay(trText(text), false);
+  }
+
   function setState(text, cls) {
     if (pill) {
-      pill.textContent = text;
+      pill.textContent = trText(text);
       pill.className = 'pill' + (cls ? ' ' + cls : '');
     }
     if (dot) dot.className = 'dot' + (cls === 'busy' ? ' busy' : cls === 'ok' ? ' ok' : cls === 'bad' ? ' bad' : '');
@@ -339,11 +399,11 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       showProg(false);
       setState('完成', 'ok');
       if (msg && !silent) log(msg);
-      log(`—— ${label} 结束，用了 ${sec} 秒`, 'l-dim');
+      log(trtpl('—— {0} 结束，用了 {1} 秒', trText(label), sec), 'l-dim');
       if (silent) {
         const one = String(msg || '').split('\n').map(x => x.trim()).filter(Boolean);
-        dockSay(one.length ? one[one.length - 1].replace(/^\[(完成|提示|错误)\]\s*/, '') : `${label} 完成`,
-                /\[错误\]|出错|失败|测不了/.test(String(msg || '')));
+        dockSay(one.length ? one[one.length - 1].replace(/^\[(完成|提示|错误)\]\s*/, '') : trtpl('{0} 完成', trText(label)),
+                /\[错误\]|出错|失败|测不了|找不到|不存在|没有权限|跳过\s*[1-9]\d*/.test(String(msg || '')));
         return msg || true;
       }
       if (raw) {
@@ -380,10 +440,13 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         // 后端把「[错误] 路径不存在」当普通文本回来，这里得认出来，别报「完成」
         const errLine = lines.find(x => /\[错误\]|\[失败\]|路径不存在|找不到|不存在|出错|无法|不支持|没有权限|密码不对|失败/.test(x));
         if (errLine) setState('出错了', 'bad');
-        // 有"没转成"的一律先说这个：用户要的是结果，不是过程
-        const miss = errLine || lines.find(x => /没转|不在了|失败|没成功|跳过/.test(x));
+        // 有"没转成"的一律先说这个：用户要的是结果，不是过程。
+        // 但「跳过 N 个」「没合进来」「没读进来」属于部分完成——产物是有的，
+        // 标题不能再说成「没做成」，否则用户会以为整件事白干了。
+        const miss = errLine || lines.find(x => /没转|不在了|没成功|没合进来|没读进来/.test(x) || /跳过\s*[1-9]\d*\s*(项|个)/.test(x));
+        // 标题已经写了"XX 没做成"，这里别再统一挂"没转成"（解压/加密/拆分都不是转）
         let head = miss
-          ? '没转成 · ' + miss.replace(/^\s*\[?(没转|跳过|失败)\]?\s*/, '')
+          ? miss.replace(/^\s*\[?(没转成?|跳过|失败|错误)\]?\s*/, '')
           // 后端明确标了 [完成] 的那句才是结论；不然会抓到"已写出：某个文件"这种过程行
           : (lines.find(x => /^\[完成\]/.test(x))
              || lines.find(x => /完成|建好|改好|转好|已|取出|打好/.test(x)) || lines[0] || '已完成');
@@ -407,11 +470,41 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         // 成功就只给一句话，别在弹窗里堆补充说明；只有没做成/跳过时才摊开明细。
         // 详细过程一直在下面的运行记录里，想翻随时能翻。
         const showDetail = (!!errLine || !!miss) && detail.length;
-        const title = errLine ? `${label} 没做成` : (miss ? `${label} · 没转成` : `${label} 完成`);
+        const title = errLine ? trtpl('{0} 没做成', trText(label)) : (miss ? trtpl('{0} · 有一部分没做成', trText(label)) : trtpl('{0} 完成', trText(label)));
         dockSay(head, !!errLine || !!miss);
-        finishBox(title, head, showDetail ? detail.join('\n') : '');
-        if (lastOut && $('#done-open')) $('#done-open').hidden = false;
-        if (lastOut) donePath = lastOut;
+        // 干得干净利落、一句话能说完的，就用顶部小抽屉报一下，不占满屏逼着点确定；
+        // 出错 / 有东西没做成 / 话长得多，还是老老实实弹窗，让人看清要处理什么。
+        // 分界线是"这件事要不要把东西摆给用户看"：
+        // 顺利做完 → 顶部抽屉闪一下就完（建文件夹、合并、改名都是这一档）；
+        // 没做成 / 有东西跳过 / 得看原因和位置 → 老老实实弹窗说清楚。
+        // 但凡是生成了东西（清单、文档、CSV、压缩包…）就得弹窗：
+        // 那里有「打开所在位置」，是下一步动作的入口，抽屉给不了。
+        // 成功就是成功：不管有没有产物，都用顶部抽屉报；产物的话抽屉右边带「打开所在位置」
+        const softOk = !errLine && !miss;
+        if (softOk) {
+          // 抽屉只报结论，一句话说完：清单、逐条明细、路径都别往里塞，
+          // 明细在下面的运行记录里，路径有右边那个按钮。
+          const mSize = head.match(/[（(]\s*([\d.]+\s*(?:B|KB|MB|GB))\s*[）)]/i);
+          let brief = head
+            .replace(/\s*·\s*\d+\..*$/, '')          // "· 1. 甲.docx（…）" 这类清单尾巴
+            .replace(/[：:]\s*[^：:]*、.*$/, '')        // 冒号后点名的清单
+            .replace(/[，,]\s*[^，,]*、.*$/, '')
+            .replace(/[：:]\s*$/, '')
+            .trim();
+          // 括号里那串细节（几个文件、几个内容块…）都砍掉，只留大小
+          brief = brief.replace(/[（(]([^）)]*)[）)]/g, (mm, inner) => {
+            const sz = inner.match(/[\d.]+\s*(?:B|KB|MB|GB)/i);
+            return sz ? `（${sz[0]}）` : '';
+          }).trim();
+          if (lastOut && /[\\/]/.test(brief)) brief = `${label}完成`;   // 带路径的只说完成了
+          if (brief.length > 24) brief = `${label}完成`;                  // 还长就只留结论
+          if (mSize && !/[（(]/.test(brief)) brief += `（${mSize[1]}）`;  // 最多补个大小
+          toast(brief, (lastFile || lastOut) ? { file: lastFile, open: lastOut } : undefined);
+        } else {
+          finishBox(title, head, showDetail ? detail.join('\n') : '');
+          if (lastOut && $('#done-open')) $('#done-open').hidden = false;
+          if (lastOut) donePath = lastOut;
+        }
       }
       return true;
     } catch (e) {
@@ -461,22 +554,39 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   /* 滑块填充色跟着圆点走。圆点中心在 thumb 宽度的半个处起步，
      所以直接按百分比算会有半个 thumb 的偏差，这里按实际轨道宽度换算。 */
   const THUMB_W = 17;
-  function paintRange(el) {
-    if (!el || el.type !== 'range') return;
+  // 只算百分比，不碰 DOM：读宽度和写样式必须分开。
+  // 以前是「读一个 clientWidth → 写一个 --fill → 再读下一个」，读和写交替，
+  // 每写一次样式就让下一次读宽度作废，浏览器被迫重排几十遍 —— 首屏光这一项
+  // 就吃掉 100ms 以上（CPU 采样实测 105ms）。
+  function rangeFill(el, w) {
     const min = Number(el.min) || 0, max = Number(el.max) || 100;
     const v = Number(el.value);
     const pct = max > min ? Math.max(0, Math.min(1, (v - min) / (max - min))) : 0;
-    const w = el.clientWidth || 0;
-    if (!w) { el.style.setProperty('--fill', (pct * 100).toFixed(2) + '%'); return; }
+    if (!w) return (pct * 100).toFixed(2) + '%';
     const pos = THUMB_W / 2 + pct * Math.max(0, w - THUMB_W);
-    el.style.setProperty('--fill', (pos / w * 100).toFixed(2) + '%');
+    return (pos / w * 100).toFixed(2) + '%';
   }
-  function paintAllRanges() {
-    document.querySelectorAll('input[type=range]').forEach(paintRange);
+  function paintRange(el) {
+    if (!el || el.type !== 'range') return;
+    const w = el.clientWidth || 0;
+    el.style.setProperty('--fill', rangeFill(el, w));
   }
+  /* 一批一起画：先把所有宽度读完（一次布局），再统一写样式。
+     隐藏着的页不用画，宽度是 0，画了也看不见，还白搭一次布局。 */
+  function paintRanges(list) {
+    const els = [];
+    for (const el of list) if (el && el.type === 'range' && el.offsetParent) els.push(el);
+    const ws = els.map(el => el.clientWidth || 0);
+    for (let i = 0; i < els.length; i++) els[i].style.setProperty('--fill', rangeFill(els[i], ws[i]));
+  }
+  function paintAllRanges() { paintRanges(document.querySelectorAll('input[type=range]')); }
   // 任何滑块一动就重画，不靠调用方记得调
   document.addEventListener('input', e => { if (e.target.type === 'range') paintRange(e.target); });
-  window.addEventListener('resize', paintAllRanges);
+  let rangeFitPending = 0;
+  window.addEventListener('resize', () => {          // 拖窗口时别每像素都重算
+    if (rangeFitPending) return;
+    rangeFitPending = requestAnimationFrame(() => { rangeFitPending = 0; paintAllRanges(); });
+  });
 
   /* 压缩后的体积是估的：拿原体积当底，按格式和质量外推。
      JPEG/WEBP 走「质量越低越瘦」，PNG 无损基本不变但要给个数，
@@ -645,9 +755,11 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     rename: ['批量改名', '选好规则，改之前先给你看一遍。'],
     arc:    ['压缩解压', '打包和解压，zip / 7z / rar 都行。'],
     ocr:    ['文字识别', '图片和 PDF 都能认成文字，认出来直接改、直接复制。'],
+    imggroup: ['图片分组', '整页图片按表头切成一组一组，数出每组几张，能按组改名。'],
     convert:['格式转换', '音乐、视频换格式，文档转 PDF，图片转格式、改尺寸。'],
     mkdir:  ['批量建文件夹', '一行一个，序号可以自动展开。'],
-    compare:['文件对比', '两份 Word / Excel / PDF / 文本，差在哪儿，一行一行告诉你。'],
+    compare:['文件校对 / 对比', '一份文件查标点、序号、空缺等问题；两份文件比出差异，一行一行告诉你。'],
+    bind:   ['装订检测', '看扫描页四周白边够不够装订，逐页告诉你哪一页会切到字。'],
     scan:   ['文件夹扫描', '看清一个文件夹到底被什么占着。'],
     split:  ['拆分', '一个 PDF 拆成多个，按页、按份数都行。'],
     fill:   ['表格互填', 'Word 表格和 Excel 按表头对应互相填。'],
@@ -660,57 +772,6 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     split: 'i-split', fill: 'i-table',
     scan: 'i-scan', settings: 'i-gear',
   };
-  const RECENT_DESC = {
-    batch: '合并 / 改名 / 建文件夹', convert: '音视频、文档、图片', arc: 'zip / 7z / rar',
-    vault: '锁成一个文件', split: '拆 PDF / Word / Excel',
-    fill: 'Word 和 Excel 互填', scan: '看谁占着空间',
-    settings: '外观和导出位置',
-  };
-  const RECENT_KEY = 'ftb.recent';
-  let recent = [];
-  try {
-    recent = (JSON.parse(localStorage.getItem(RECENT_KEY) || '[]') || [])
-      .filter(x => typeof x === 'string' && META[x] && NAV_ICON[x]);
-  } catch (e) { recent = []; }
-  if (!recent.length) recent = ['batch', 'convert', 'arc'];
-  // 图片处理、文本编码都并进格式转换了，旧记录里留着也别再显示
-  recent = recent.filter(x => x !== 'img' && x !== 'text');
-
-  function paintRecent() {
-    const box = $('#nav-recent');
-    if (!box) return;
-    box.textContent = '';
-    recent.slice(0, 3).forEach(p => {
-      const title = (META[p] || [p])[0];
-      const desc = RECENT_DESC[p] || '';
-      const b = document.createElement('button');
-      b.className = 'recent-item';
-      b.dataset.recent = p;
-      const ic = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      const us = document.createElementNS('http://www.w3.org/2000/svg', 'use');
-      us.setAttribute('href', '#' + (NAV_ICON[p] || 'i-file'));
-      ic.appendChild(us);
-      const tx = document.createElement('span');
-      tx.className = 'rt';
-      const bb = document.createElement('b');
-      bb.textContent = title;
-      const ii = document.createElement('i');
-      ii.textContent = desc || '';
-      tx.append(bb, ii);
-      b.append(ic, tx);
-      b.addEventListener('click', () => { go(p); });
-      box.appendChild(b);
-    });
-  }
-
-  function touchRecent(p) {
-    if (!META[p] || !NAV_ICON[p] || p === 'settings') return;
-    if (recent[0] === p) return;                 // 已经排第一，别无谓重绘
-    recent = [p].concat(recent.filter(x => x !== p)).slice(0, 5);
-    try { localStorage.setItem(RECENT_KEY, JSON.stringify(recent)); } catch (e) {}
-    paintRecent();
-  }
-
   let g_page = 'batch';        // 当前停在哪一页
   let g_sub = 'merge';         // 批量处理里停在哪一格
 
@@ -729,7 +790,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   /* 保险柜页不留痕迹：密码、柜子路径、要锁的路径、恢复码，切走就抹掉。
      别人凑过来点两下也看不到你上次锁了什么。 */
   function vaultWipe() {
-    ['#v-pw', '#vo-pw', '#v-paths', '#v-box', '#vo-box', '#vo-rec', '#vo-out'].forEach(sel => {
+    ['#v-pw', '#vo-pw', '#v-paths', '#vo-box', '#vo-rec'].forEach(sel => {
       const el = $(sel);
       if (el) el.value = '';
     });
@@ -760,25 +821,42 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     });
   }
 
+  // 路径框跟着内容长：一句话就一行高（跟按钮齐平），一行一个路径往上加，最多六行再自己滚
+  function agPath(el) {
+    if (!el || !el.classList || !el.classList.contains('pathbox')) return;
+    el.style.height = '';                       // 先交回样式表：一行的时候就按 36 走，跟按钮齐平
+    const cs = getComputedStyle(el);
+    const lh = parseFloat(cs.lineHeight) || 20;
+    const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    const max = lh * 6 + pad + 2;
+    const need = (el.scrollHeight || 0) + 2;    // scrollHeight 不含上下边框
+    if (need > 38) {                            // 两行以上才自己长
+      el.style.height = Math.min(need, max) + 'px';
+      el.style.overflowY = need > max ? 'auto' : 'hidden';
+    } else {
+      el.style.overflowY = 'hidden';
+    }
+  }
+  function agAll() { document.querySelectorAll('textarea.pathbox').forEach(agPath); }
+  document.addEventListener('input', e => agPath(e.target));
+  document.addEventListener('focusin', e => agPath(e.target));
+
   function go(page) {
     if (page && page !== 'vault') vaultWipe();
     if (page) pwWipe();
     if (page && page !== 'scan') resetScan();   // 去了别的功能，上次的扫描结果就别留着了
     if (page) g_page = page;
-    touchRecent(page);
     $$('.nav-item').forEach(a => a.classList.toggle('is-on', a.dataset.page === page));
     $$('.page').forEach(s => s.classList.toggle('is-on', s.id === 'p-' + page));
     const [t] = META[page] || ['', ''];
-    if ($('#page-title')) $('#page-title').textContent = t;
+    if ($('#page-title')) $('#page-title').textContent = trText(t);
 
     // 进去就用第一格
-    if (page === 'batch') { if (!g_sub || ['merge','rename','mkdir'].indexOf(g_sub) < 0) g_sub = 'merge'; switchSub('#p-batch', g_sub, 'p-' + g_sub); }
+    if (page === 'batch') { if (!g_sub || ['merge','rename','mkdir','delete'].indexOf(g_sub) < 0) g_sub = 'merge'; switchSub('#p-batch', g_sub, 'p-' + g_sub); }
     if (page === 'arc') { g_sub = 'unzip'; switchSub('#p-arc', 'unzip', 'sp-unzip'); }
     if (page === 'convert') {
       switchSub('#p-convert', g_ctab, 'cv-' + (g_ctab === 'topdf' ? 'pdf' : g_ctab));
-      stFillOut();
     }
-    if (page === 'split') stFillOut();
     if (page === 'split') { switchSub('#p-split', 'pdf', 's-pdf'); }
 
     // 走到这页才去问识别引擎在不在，顺带把"为什么没有这一页"说清楚
@@ -786,9 +864,11 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
     const sc = $('.scroll');
     if (sc) sc.scrollTop = 0;
+    dockAlign();                              // 这一页有没有滚动条，决定了记录条右边该留多少
     // 刚显示出来的滑块才有真实宽度，翻页后补画一次填充
     requestAnimationFrame(() => {
-      document.querySelectorAll('.page.is-on input[type=range]').forEach(paintRange);
+      paintRanges(document.querySelectorAll('.page.is-on input[type=range]'));
+      agAll();                                // 拖进来的路径、上次留下的路径，按内容把框撑到该有的高度
     });
   }
 
@@ -808,12 +888,15 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     switchSub('#p-batch', g_sub, 'p-' + g_sub);
   }));
   $$('[data-stab]').forEach(b => b.addEventListener('click', () => {
-    switchSub('#p-split', b.dataset.stab, 's-' + b.dataset.stab);
+    const tab = b.dataset.stab;
+    const box = b.closest('.page');
+    const boxId = box && box.id === 'p-fill' ? '#p-fill' : '#p-split';
+    switchSub(boxId, tab, 's-' + tab);
   }));
   let g_ctab = 'audio';      // 格式转换里停在哪一格，切走再回来还在原处
   try {                      // 链接里带了 ?ctab=text 就直接落那一格
     const _c = new URLSearchParams(location.search).get('ctab');
-    if (['audio', 'topdf', 'img', 'text'].includes(_c)) g_ctab = _c;
+    if (['any', 'audio', 'topdf', 'img', 'text'].includes(_c)) g_ctab = _c;
   } catch (e) { /* 老浏览器不支持就算 */ }
   $$('[data-ctab]').forEach(b => b.addEventListener('click', () => {
     g_ctab = b.dataset.ctab;
@@ -834,22 +917,29 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (qp && document.getElementById('p-' + qp)) setTimeout(() => go(qp), 0);
   } catch (e) {}
 
-  /* 说明里的邮箱：点了就起系统自带的邮件程序，收件人和标题都填好 */
-  $$('.doc-help a.mail').forEach(a => a.addEventListener('click', async ev => {
+  /* 说明里的邮箱：点了直接复制到剪贴板（机器上不一定有邮件程序） */
+  $$('.doc-help .mail').forEach(el => el.addEventListener('click', async ev => {
     ev.preventDefault();
-    const addr = a.dataset.mail || a.textContent.trim();
+    const addr = el.dataset.mail || el.textContent.trim();
+    let ok = false;
+    try { await navigator.clipboard.writeText(addr); ok = true; }
+    catch (e) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = addr;
+        ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        ok = document.execCommand('copy');
+        ta.remove();
+      } catch (_) {}
+    }
     const mask = $('#doc-mask');        // 收起说明，让底下的结果能看见
     if (mask) mask.classList.remove('is-on');
-    try {
-      await api('/api/mailto', { to: addr });
-      dockSay(`已经叫起邮件程序，收件人填好了：${addr}`, false);
-    } catch (e) {
-      try { await navigator.clipboard.writeText(addr); } catch {}
-      dockSay(`这台机器没找到邮件程序，${addr} 已复制，粘到网页邮箱也能发`, true);
-    }
+    const prefix = ok ? '邮箱已复制：' : '复制失败，手动抄一下：';
+    toast(prefix + addr);
   }));
 
-  /* 版本说明一个版本一长串，看着累：超过 3 条就折起来，只留前三条 */
+  /* 版本说明一个版本一长串，看着累：条数很多时才折起来 */
   (function foldChangelog() {
     const body = document.querySelector('#doc-mask .doc-body');
     if (!body) return;
@@ -860,7 +950,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       while (ul && ul.tagName !== 'UL') ul = ul.nextElementSibling;
       if (!ul) return;
       const lis = [...ul.children].filter(x => x.tagName === 'LI');
-      if (lis.length <= 3) return;
+      if (lis.length <= 12) return;   // 2.3 起每条只写一行，整段放得下就不再折
       const rest = lis.slice(3);
       rest.forEach(li => li.classList.add('fold-item'));
       const btn = document.createElement('button');
@@ -886,6 +976,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const shut = () => mask.classList.remove('is-on');
     const v = $('#ver');
     if (v) { v.style.cursor = 'pointer'; v.addEventListener('click', open); }
+    const rv = $('#rm-ver');                    // 左下「v2.1 · ZACRE」也走同一套
+    if (rv) rv.addEventListener('click', open);
     const c = $('#doc-close');
     if (c) c.addEventListener('click', shut);
     mask.addEventListener('click', e => { if (e.target === mask) shut(); });
@@ -1169,6 +1261,22 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   $$('[data-pick]').forEach(btn => {
     btn.addEventListener('click', () => dirOpen(btn));
+    // 路径框支持直接粘贴磁盘路径：去引号后回填，触发预览/校验
+    const t = document.getElementById(btn.dataset.target);
+    if (t && !t.dataset.pasteBound) {
+      t.dataset.pasteBound = '1';
+      t.addEventListener('paste', e => {
+        const txt = (e.clipboardData || window.clipboardData).getData('text');
+        if (!txt) return;
+        const clean = txt.trim().replace(/^["']+|["']+$/g, '');
+        if (/[\\/]|^[A-Za-z]:|\.[A-Za-z0-9]+$/.test(clean)) {
+          e.preventDefault();
+          t.value = clean;
+          t.dispatchEvent(new Event('input', { bubbles: true }));
+          t.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      });
+    }
   });
 
   /* 全站的框都带一个 ×：有字才冒出来，点一下清空。
@@ -1177,6 +1285,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const sel = 'input[type=text], input[type=number], input:not([type]), textarea';
     $$(sel).forEach(inp => {
       if (inp.dataset.xw) return;
+      if (inp.id === 'bind-pos') return;      // 只填序号的窄框，别叠个叉
+      if (inp.id === 'bind-loosepct') return; // 百分比设置，叉没意义
       if (inp.closest('.inp-wrap')) { inp.dataset.xw = '1'; return; }
       if (inp.disabled || inp.readOnly || inp.hidden) return;   // 藏着的别包，包了会白占一块宽度
       const wrap = document.createElement('span');
@@ -1239,7 +1349,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   /* ---------- 设置 ---------- */
   const ST_KEY = 'ftb.settings';
-  const ST = { theme: 'light', accent: '#12a594', dark: '#0e8b7d', out: '' };
+  const ST = { theme: 'light', accent: '#12a594', dark: '#0e8b7d', out: '', bubble: true };
 
   function stLoad() {
     try { Object.assign(ST, JSON.parse(localStorage.getItem(ST_KEY) || '{}')); } catch (e) {}
@@ -1271,25 +1381,6 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     $$('#st-accent .sw').forEach(b => b.classList.toggle('is-on', b.dataset.color === ST.accent));
     const out = $('#st-out');
     if (out && !out.value) out.value = ST.out || '';
-  }
-  // 记住哪些框里的路径是我们自动填进去的：设置改了（包括清空），
-  // 只要框里还是我们填的那个值，就跟着改；用户手改过的不动。
-  const outPainted = {};
-  const OUT_FIELDS = ['#cv-out', '#sp-out', '#ws-out', '#xs-out', '#vo-out'];
-  function stFillOut() {
-    OUT_FIELDS.forEach(sel => {
-      const el = $(sel);
-      if (!el) return;
-      const cur = el.value.trim();
-      const auto = outPainted[sel];
-      if (!cur || cur === auto) {
-        const next = ST.out || '';
-        if (cur === next) return;
-        el.value = next;
-        outPainted[sel] = next;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-    });
   }
   let plugOn = {};   // key → 是否已装，图片页的格式选项要按它来放
   async function stPlugins() {
@@ -1326,9 +1417,9 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         const dot = document.createElement('span'); dot.className = 'dot';
         const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = it.name;
         const v = document.createElement('span'); v.className = 'v';
-        v.textContent = it.on ? '已在用' : '没装';
+        v.textContent = it.on ? trText('已在用') : trText('没装');
         const tabs = document.createElement('span'); tabs.className = 'tabs';
-        tabs.textContent = '用在：' + (it.tabs || '');
+        tabs.textContent = trText('用在：') + (it.tabs || '');
         const g2 = document.createElement('span'); g2.className = 'gain'; g2.textContent = it.gain || '';
         d.append(dot, nm, v, tabs, g2);
         if (it.on && it.where && /[\\/]/.test(it.where)) {
@@ -1340,8 +1431,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
       const sum = document.createElement('p'); sum.className = 'plug-sum';
       sum.textContent = live.length
-        ? `认到 ${live.length} 个，已经在下面这些功能里顶上了 —— 不用另外打开它们，也不用在这里点开关。`
-        : '一个都没装，内置引擎照样能用；下面几个装了会自动接管对应功能。';
+        ? trtpl('认到 {0} 个，已经在下面这些功能里顶上了 —— 不用另外打开它们，也不用在这里点开关。', live.length)
+        : trText('一个都没装，内置引擎照样能用；下面几个装了会自动接管对应功能。');
       box.appendChild(sum);
       live.forEach(it => box.appendChild(row(it)));
 
@@ -1349,7 +1440,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         const det = document.createElement('details');
         det.className = 'plug-more';
         const sm = document.createElement('summary');
-        sm.textContent = `还差 ${miss.length} 个能力，装了自动生效（点开看能多干什么）`;
+        sm.textContent = trtpl('还差 {0} 个能力，装了自动生效（点开看能多干什么）', miss.length);
         det.appendChild(sm);
         miss.forEach(it => det.appendChild(row(it)));
         box.appendChild(det);
@@ -1371,7 +1462,6 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   on('#st-out', 'input', () => {
     ST.out = ($('#st-out').value || '').trim();
     stSave();
-    stFillOut();     // 这边清空/改了，功能页里预填的旧路径跟着走
   });
   // 磁盘速度：只列盘符，点一下就定那块盘
   async function dsDrives() {
@@ -1423,9 +1513,22 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     return `${v < 10 && i > 0 ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
   }
 
+  /* 文档类扩展名只写一处：模板、带宏、老二进制、WPS 自家的格式都算 */
+  const DOC_EXT = 'doc,docx,docm,dot,dotx,dotm,wps,wpt,rtf,odt';
+  const SHEET_EXT = 'xls,xlsx,xlsm,xlt,xltx,xltm,et,ett,ods,csv';
+  const PPT_EXT = 'ppt,pptx,pptm,pps,ppsx,dps,dpt';
+  const OFFICE_EXT = DOC_EXT + ',' + SHEET_EXT + ',' + PPT_EXT;
+  const ttSet = x => x.split(',').map(v => '.' + v);
+  const DOC_SET = ttSet(DOC_EXT);
+  const SHEET_SET = ttSet(SHEET_EXT);
+  const PPT_SET = ttSet(PPT_EXT);
+
   /* ---------- 合并文档：放进来自己认格式 ---------- */
 
-  const KIND_BY_EXT = { docx: 'word', doc: 'word', xlsx: 'xlsx', xls: 'xlsx', pdf: 'pdf' };
+  const KIND_BY_EXT = {};
+  DOC_EXT.split(',').forEach(e => { KIND_BY_EXT[e] = 'word'; });
+  SHEET_EXT.split(',').forEach(e => { KIND_BY_EXT[e] = 'xlsx'; });
+  KIND_BY_EXT.pdf = 'pdf';
   const KIND_NAME = { word: 'Word', xlsx: 'Excel', pdf: 'PDF' };
 
   let mfiles = [];
@@ -1520,7 +1623,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   on('#mg-add', 'click', async () => {
     try {
-      const j = await dirPick({ mode: 'files', ext: 'docx,doc,xlsx,xls,pdf' });
+      const j = await dirPick({ mode: 'files', ext: DOC_EXT + ',' + SHEET_EXT + ',pdf' });
       const paths = j.paths || [];
       const sizes = j.sizes || [];
       let bad = 0;
@@ -1543,13 +1646,10 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (mfiles.length < 2) return log('至少要 2 个文件才能合', 'l-err');
     if (k === 'mixed' || !k) return log('现在混着好几种格式，同样格式的放一起才能合', 'l-err');
     await run('合并', async () => {
-      // 输出框留空：后端默认放到第一个源文件旁边、沿用源名（xxx_合并）。
-      // 只有用户显式选/填了路径才传；若填的是文件夹，后端会在里面自动命名。
-      const out = ($('#mg-out') && $('#mg-out').value.trim()) || '';
+      // 存哪儿不在这一页问了：跟「设置 → 导出位置」走（没设就放第一个源文件旁边，xxx_合并）
       const j = await api('/api/merge', {
         kind: k,
         files: mfiles.map(f => f.path),
-        out: out || null,
       });
       return j.log;
     });
@@ -1557,19 +1657,2802 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   renderMerge();
 
-  /* ---------- 文件对比 ---------- */
+  /* ---------- 全局中转站：文件 / 文件夹进回收站 ---------- */
+
+  let trashBag = [];
+  let trashPage = 1;
+  const TRASH_PAGE_SIZE = 8;
+  const trashList = $('#trash-list'), trashEmpty = $('#trash-empty'), trashCount = $('#trash-count');
+  const trashPager = $('#trash-pager'), trashPrev = $('#trash-prev'),
+        trashNext = $('#trash-next'), trashPageInfo = $('#trash-page-info');
+
+  function renderTrash() {
+    const total = trashBag.length;
+    if (trashEmpty) trashEmpty.hidden = total > 0;
+    if (trashCount) trashCount.textContent = trtpl('{0} 项', total);
+    const badge = $('#btn-trash .trash-badge');
+    if (badge) {
+      badge.hidden = total === 0;
+      badge.textContent = total > 99 ? '99+' : String(total);
+    }
+    const pages = Math.max(1, Math.ceil(total / TRASH_PAGE_SIZE));
+    if (trashPage > pages) trashPage = pages;
+    if (trashPage < 1) trashPage = 1;
+    if (trashPager) trashPager.hidden = total === 0 || pages <= 1;
+    if (trashPageInfo) trashPageInfo.textContent = `${trashPage} / ${pages}`;
+    if (trashPrev) trashPrev.disabled = trashPage <= 1;
+    if (trashNext) trashNext.disabled = trashPage >= pages;
+    if (!trashList) return;
+    trashList.innerHTML = '';
+    const start = (trashPage - 1) * TRASH_PAGE_SIZE;
+    trashBag.slice(start, start + TRASH_PAGE_SIZE).forEach((f, k) => {
+      const i = start + k;
+      const li = document.createElement('li');
+      const idx = document.createElement('span');
+      idx.className = 'tr-idx'; idx.textContent = i + 1;
+      const fn = document.createElement('span');
+      fn.className = 'fn';
+      fn.textContent = f.path.split(/[\\/]/).pop();
+      fn.title = f.path;
+      const fs = document.createElement('span');
+      fs.className = 'fs';
+      fs.textContent = f.isdir
+        ? (f.files != null ? `文件夹 · ${f.files} 项` : '文件夹')
+        : (f.size ? size(f.size) : '文件');
+      const rm = document.createElement('button');
+      rm.className = 'rm';
+      rm.innerHTML = '<svg><use href="#i-x"/></svg>';
+      rm.onclick = () => { trashBag.splice(i, 1); refreshTrashPreview(); };
+      li.append(idx, fn, fs, rm);
+      li.tabIndex = 0;
+      li.addEventListener('keydown', e => {
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          trashBag.splice(i, 1);
+          refreshTrashPreview();
+        }
+      });
+      trashList.appendChild(li);
+    });
+  }
+
+  on('#trash-prev', 'click', () => { if (trashPage > 1) { trashPage--; renderTrash(); } });
+  on('#trash-next', 'click', () => {
+    const pages = Math.max(1, Math.ceil(trashBag.length / TRASH_PAGE_SIZE));
+    if (trashPage < pages) { trashPage++; renderTrash(); }
+  });
+
+  async function refreshTrashPreview() {
+    if (!trashBag.length) { renderTrash(); return; }
+    try {
+      const j = await api('/api/delete/preview', { files: trashBag.map(x => x.path) });
+      const by = {};
+      (j.result.items || []).forEach(it => { by[it.path] = it; });
+      trashBag.forEach(f => {
+        const it = by[f.path];
+        if (it) { f.isdir = it.is_dir; f.files = it.files; f.bytes = it.bytes; f.msg = it.msg; }
+      });
+    } catch (e) { /* 预览失败不阻断选择 */ }
+    renderTrash();
+  }
+
+  const trashDrawer = $('#drawer-trash');
+  function openTrash(on) {
+    if (!trashDrawer) return;
+    trashDrawer.classList.toggle('is-open', on);
+    const mask = $('#drawer-mask');
+    if (mask) mask.classList.toggle('is-on', on);
+    trashDrawer.setAttribute('aria-hidden', on ? 'false' : 'true');
+  }
+  on('#btn-trash', 'click', () => { refreshTrashPreview(); openTrash(true); });
+  on('#trash-close', 'click', () => openTrash(false));
+
+  on('#trash-delete', 'click', async () => {
+    if (!trashBag.length) return log('中转站是空的', 'l-err');
+    // 不再弹二次确认：中转站本身就是"待删清单"，拖进来是第一次确认，
+    // 点这个红按钮是第二次。东西都还在回收站，能还原。
+    await run('删除', async () => {
+      const j = await api('/api/delete', { files: trashBag.map(x => x.path) });
+      return j.log;
+    }, { toast: true });
+    trashBag = []; renderTrash();
+  });
+
+  on('#trash-clear', 'click', () => {
+    if (!trashBag.length) return log('中转站是空的', 'l-err');
+    // 清列表只是把待删清单倒掉，文件一个都不动，不用再问一遍
+    const n = trashBag.length;
+    trashBag = []; trashPage = 1; renderTrash();
+    log(`中转站列表已清空（${n} 项），文件都还在原处`, 'l-ok');
+  });
+
+  // 解析序号/区间清单：1,3,5 或 1-5 或混排
+  function dlNums(s) {
+    const set = new Set();
+    (s || '').split(/[,，;；\s]+/).forEach(seg => {
+      if (!seg) return;
+      const m = seg.match(/^(\d+)\s*[-~–—]\s*(\d+)$/);
+      if (m) { for (let i = +m[1]; i <= +m[2]; i++) set.add(i); }
+      else if (/^\d+$/.test(seg)) set.add(+seg);
+    });
+    return set;
+  }
+
+  // 解析点号语法：表号.右部，分号分组；表号省略=1；右部自动判别序号/区域
+  function dlParseTarget() {
+    const text = ($('#dl-target').value || '').trim();
+    const groups = [];
+    if (!text) return groups;
+    text.split(/[;；]/).forEach(seg => {
+      if (!seg.trim()) return;
+      let sheets = [1], right = seg;
+      if (seg.includes('.')) {
+        const parts = seg.split('.', 2);
+        const t = dlNums(parts[0]);
+        if (t.size) sheets = [...t].sort((a, b) => a - b);
+        right = parts[1];
+      }
+      const isCell = /[A-Za-z]/.test(right);
+      sheets.forEach(s => groups.push({ sheet: s, right: right.trim(), isCell }));
+    });
+    return groups;
+  }
+
+  function dlEsc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  async function dlPreview() {
+    const f = ($('#dl-file') && $('#dl-file').value.trim()) || '';
+    const box = $('#dl-structure');
+    if (!f) { if (box) box.hidden = true; return; }
+    try {
+      const j = await api('/api/delete/preview', { file: f });
+      const st = j.structure;
+      const axis = ($('#dl-axis') && $('#dl-axis').value) || 'rows';
+      const unit = axis === 'cols' ? '列' : '行';
+      const groups = dlParseTarget();
+      if (st.kind === 'word') {
+        const lines = (st.tables || []).map((t, i) => {
+          const tg = groups.find(g => g.sheet === i + 1 && !g.isCell);
+          if (!tg) return `表${i + 1}（${t.rows} 行 × ${t.cols} 列）`;
+          const idxs = dlNums(tg.right);
+          if (axis === 'cols') return `表${i + 1} 删${unit}：序号 ${[...idxs].sort((a, b) => a - b).join(', ')}`;
+          const rows = (t.rows_text || []).filter(r => idxs.has(r.no));
+          const desc = rows.map(r => `第${r.no}行「${dlEsc(r.text || '（空）')}」`).join('、');
+          return `表${i + 1} 删${unit}：${desc || '序号超出范围'}`;
+        });
+        box.innerHTML = lines.length ? lines.join('<br>') : '这个 Word 里没有表格';
+      } else {
+        box.innerHTML = (st.sheets || []).map(s => {
+          const sample = (s.sample || []).slice(0, 4).map(r => `第${r.no}行「${dlEsc(r.text || '（空）')}」`).join('、');
+          return `表「${dlEsc(s.name)}」：${s.rows} 行 × ${s.cols} 列` + (sample ? `；首列：${sample}` : '');
+        }).join('<br>');
+      }
+      box.hidden = false;
+    } catch (e) { if (box) box.hidden = true; log(e.message, 'l-err'); }
+  }
+  on('#dl-file', 'change', dlResetOnFile);
+  on('#dl-target', 'input', () => { dlValidate(); dlPreview(); });
+  on('#dl-axis', 'change', dlPreview);
+
+  // 换了文件：旧语法不跨类型复用，清空输入框 / 校验条 / 旧预览，再按新类型刷新
+  function dlResetOnFile() {
+    const target = $('#dl-target');
+    const f = ($('#dl-file').value || '').trim();
+    const isExcel = /\.(xlsx|xls|csv)$/i.test(f);
+    if (target) {
+      target.value = '';
+      target.classList.remove('bad');
+      target.placeholder = isExcel
+        ? '1.A1:A2,B3:B5（工作表号.区域；多表 2.A1:B2;3.C1:D4）'
+        : '1.1,3,5（表1 的 1/3/5 行或列）；多表 2.3-5;3.1-2';
+    }
+    const v = $('#dl-validate');
+    if (v) { v.hidden = true; v.textContent = ''; v.style.color = ''; }
+    const box = $('#dl-structure');
+    if (box) box.hidden = true;
+    dlPreview();
+  }
+
+  // 点号语法即时校验：类型互斥（Word 禁区域）+ 格式合法性
+  function dlValidate() {
+    const v = $('#dl-validate');
+    const target = $('#dl-target');
+    const text = (target && target.value || '').trim();
+    const f = ($('#dl-file').value || '');
+    const isExcel = /\.(xlsx|xls|csv)$/i.test(f);
+    let msg = '';
+    if (text) {
+      for (const g of dlParseTarget()) {
+        if (!isExcel && g.isCell) { msg = 'Word 用序号，不支持 A1 单元格区域'; break; }
+        if (g.isCell) {
+          g.right.split(/[,，]/).forEach(cs => {
+            cs = cs.trim();
+            if (cs && !/^[A-Za-z]{1,3}\d+\s*[:\-]\s*[A-Za-z]{1,3}\d+$/.test(cs)) msg = '区域格式不对：形如 A1:Z27';
+          });
+        } else if (/[^0-9,，;；\s\-~–—.]/.test(g.right)) {
+          msg = '序号格式不对：用 1.1,3,5；多表 2.3-5;3.1-2';
+        }
+      }
+    }
+    if (target) target.classList.toggle('bad', !!msg);
+    if (v) {
+      v.hidden = !msg;
+      v.textContent = msg;
+      v.style.color = msg ? 'var(--danger)' : '';
+    }
+  }
+  on('#dl-target', 'input', dlValidate);
+
+  on('[data-run="delete-doc"]', 'click', async () => {
+    const f = ($('#dl-file') && $('#dl-file').value.trim()) || '';
+    if (!f) return log('先选要处理的文档', 'l-err');
+    const target = ($('#dl-target').value || '').trim();
+    if (!target) return log('请填表/行/列/区域', 'l-err');
+    const axis = $('#dl-axis').value;
+    const isCell = /[A-Za-z]\d/.test(target);
+    const what = isCell
+      ? '清空区域内容（行列与合并保留）'
+      : `按${axis === 'rows' ? '行' : '列'}删除`;
+    if (!confirm(`将${what}，生成一份副本（原件保留）。继续？`)) return;
+    await run('文档删除', async () => {
+      const j = await api('/api/delete', { file: f, axis, target });
+      return j.log;
+    });
+  });
+
+  renderTrash();
+
+  /* ---------- 文件对比 / 校对 ---------- */
+
+  function cpSyncMode() {
+    const b = ($('#cp-b') && $('#cp-b').value.trim()) || '';
+    const cmp = !!b;
+    const btn = $('#cp-btn-text');
+    $$('#cp-checks input').forEach(c => { c.disabled = cmp; });
+    const cf = $('#cp-checks-field');
+    if (cf) cf.style.opacity = cmp ? '.45' : '1';
+  }
+  ['cp-a', 'cp-b'].forEach(id => {
+    const el = $('#' + id);
+    if (el) el.addEventListener('input', cpSyncMode);
+  });
+  cpSyncMode();
+
+  // 大类勾选联动：勾大类=组内全勾；细项半勾时大类显示 indeterminate
+  const CP_GROUPS = {
+    'cp-g-basic': ['cp-punct', 'cp-seq', 'cp-space', 'cp-blank', 'cp-case', 'cp-neg'],
+    'cp-g-consist': ['cp-consist', 'cp-unit', 'cp-pair', 'cp-typo'],
+  };
+  function cpSyncGroup(gid) {
+    const g = $('#' + gid);
+    if (!g) return;
+    const items = CP_GROUPS[gid].map(id => $('#' + id)).filter(Boolean);
+    const on = items.filter(i => i.checked).length;
+    g.checked = on === items.length;
+    g.indeterminate = on > 0 && on < items.length;
+  }
+  Object.entries(CP_GROUPS).forEach(([gid, ids]) => {
+    const g = $('#' + gid);
+    if (!g) return;
+    g.addEventListener('change', () => {
+      ids.forEach(id => { const el = $('#' + id); if (el) el.checked = g.checked; });
+    });
+    ids.forEach(id => { const el = $('#' + id); if (el) el.addEventListener('change', () => cpSyncGroup(gid)); });
+    cpSyncGroup(gid);
+  });
+
+  // 大类折叠：点竖线展开/收起组内小项；收起时只显示大类名称
+  $$('.chk-caret').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const box = document.querySelector(`[data-items="${btn.dataset.fold}"]`);
+      if (!box) return;
+      const open = box.hidden;
+      box.hidden = !open;
+      btn.setAttribute('aria-expanded', String(open));
+      btn.classList.toggle('is-open', open);
+    });
+  });
+
+  /* ---------- 对比结果面板：左差异清单，右上下两份原文对照 ---------- */
+  let cvState = null;
+  let cvCur = -1;
+
+  function cvRow(it, i) {
+    const d = document.createElement('div');
+    d.className = 'cv-item';
+    d.dataset.i = String(i);
+    const head = document.createElement('div');
+    head.className = 'cv-item-h';
+    const pos = document.createElement('i');
+    pos.textContent = (it.sheet ? it.sheet + ' · ' : '') + (it.pos || '');
+    head.appendChild(pos);
+    // 「改了」两个字不写了（绝大多数都是改了，摆在那儿只占地方）；
+    // 只有左边 / 右边新加 / 只改格式还得留个记号
+    if (it.kind && it.cat && it.cat !== 'chg') {
+      const kd = document.createElement('span');
+      kd.className = 'cv-kind' + (it.cat === 'left' ? ' is-left'
+        : it.cat === 'right' ? ' is-right'
+        : it.cat === 'fmt' ? ' is-fmt' : ' is-chg');
+      kd.textContent = it.kind;
+      head.appendChild(kd);
+    }
+    // 看完这条就收起来（跟校对面板那个叉一样）
+    const x = document.createElement('button');
+    x.className = 'cv-mark';
+    x.type = 'button';
+    x.title = '这条不用细看，收进上方';
+    x.setAttribute('aria-label', '收起这条');
+    x.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true">'
+      + '<path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8"/></svg>';
+    x.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (cvSkip.has(i)) cvSkip.delete(i); else cvSkip.add(i);
+      cvUpdFold();
+    });
+    head.appendChild(x);
+    d.appendChild(head);
+    // 一条下面写「加粗表头：内容」，跟原稿不一样的字画成红色
+    const pairs = Array.isArray(it.pairs) ? it.pairs : [];
+    if (pairs.length) {
+      pairs.forEach(pr => {
+        const row = document.createElement('div');
+        row.className = 'cv-pair';
+        const b = document.createElement('b');
+        b.textContent = pr.name || '';
+        row.appendChild(b);
+        row.appendChild(document.createTextNode('：'));
+        // 只写改后的值，用户看不出原来是啥（尤其「内容：9」这种只剩一个字的）
+        // 两句都写：原来什么样、改成什么样
+        const av = String(pr.a == null ? '' : pr.a).trim();
+        const bv = String(pr.b == null ? '' : pr.b).trim();
+        const diff = cvNorm(av) !== cvNorm(bv);
+        if (av && bv && diff) {
+          row.appendChild(document.createTextNode(av + '，改成 '));
+          const sp = document.createElement('span');
+          sp.innerHTML = pr.html || bv;
+          row.appendChild(sp);
+        } else if (av && !bv) {
+          row.appendChild(document.createTextNode(av));
+          const em = document.createElement('span');
+          em.className = 'cv-old';
+          em.textContent = '（右边没有）';
+          row.appendChild(em);
+        } else if (!av && bv) {
+          const em = document.createElement('span');
+          em.className = 'cv-old';
+          em.textContent = '（左边没有），右边是 ';
+          row.appendChild(em);
+          const sp = document.createElement('span');
+          sp.innerHTML = pr.html || bv;
+          row.appendChild(sp);
+        } else {
+          const sp = document.createElement('span');
+          sp.innerHTML = pr.html || '';
+          row.appendChild(sp);
+        }
+        d.appendChild(row);
+      });
+    } else {
+      if (it.a) {
+        const a = document.createElement('div');
+        a.className = 'cv-snip is-a';
+        a.textContent = it.a;
+        d.appendChild(a);
+      }
+      if (it.b) {
+        const b2 = document.createElement('div');
+        b2.className = 'cv-snip is-b';
+        b2.textContent = it.b;
+        d.appendChild(b2);
+      }
+    }
+    d.addEventListener('click', () => cvJump(i));
+    return d;
+  }
+
+  // ---- 右栏两栏铺整篇原文：跟校对面板同一个做法 ----
+  // 面板一打开就把原稿、改后各整篇取回来（只取一次），
+  // 之后点哪一条，就在这份整篇上把那一处标黄、滚到眼前，不再重画一篇。
+  let cvFull = { a: '', b: '' };
+  let cvFullSeq = 0;
+
+  async function cvPrefetch() {
+    if (!cvState) return;
+    const seq = ++cvFullSeq;
+    const one = async (path) => {
+      if (!path) return '';
+      try {
+        const j = await api('/api/peek', { path, text: '' });
+        return (j && j.html) || '';
+      } catch (err) { return ''; }
+    };
+    const [ha, hb] = await Promise.all([one(cvState.a_path), one(cvState.b_path)]);
+    if (seq !== cvFullSeq || !cvState) return;      // 早就换了一份文件，这批不要了
+    cvFull = { a: ha, b: hb };
+    if (cvCur >= 0) cvJump(cvCur);                  // 取回来了补画一次
+  }
+
+  const cvNorm = (t) => String(t || '').replace(/\s+/g, '');
+
+  function cvFullHtml(side, it) {
+    const html = cvFull[side];
+    if (!html) {
+      return '<p class="cv-para">正在把原文铺上来…</p>';
+    }
+    const box = document.createElement('div');
+    box.innerHTML = html;
+    // 这一条在这一侧到底变了哪几处：按「表头：内容」里存的两侧原文去对，
+    // 命中哪一块，再拿对面的原文跟它逐字比，把变掉的字单独描出来
+    const pairs = (Array.isArray(it.pairs) ? it.pairs : [])
+      .map(p => ({
+        n: cvNorm(side === 'a' ? p.a : p.b),
+        o: side === 'a' ? (p.b || '') : (p.a || '')
+      }))
+      .filter(p => p.n);
+    if (!pairs.length) {
+      const mine = side === 'a' ? it.a_full : it.b_full;
+      const other = side === 'a' ? it.b_full : it.a_full;
+      if (cvNorm(mine)) pairs.push({ n: cvNorm(mine), o: other || '' });
+    }
+    // 表格里按「格」判，段落按「段」判；只标命中那一块，别整篇发黄
+    const mark = (el) => {
+      const t = cvNorm(el.textContent);
+      if (!t) return;
+      // 只认「这一块里有这段字」：反着判（这段字里有这一块）会把 "1" 这种
+      // 只有一两个字的格子全标黄
+      const hit = pairs.filter(x => x.n.length >= 4 && t.includes(x.n));
+      if (!hit.length) return;
+      // 一句话可能同时落在好几个格子里（比如整列都写了「并加装…」），
+      // 取「跟对面原文差得最少」的那一块，也就是真正被改动的那一格
+      const core = t.replace(/^\s+|\s+$/g, '');
+      let best = hit[0], bestD = Infinity;
+      hit.forEach(x => {
+        const { mask, gaps } = cvDiffEx(core, String(x.o || '').replace(/[ \t]+/g, ' ').trim());
+        const d = mask.filter(Boolean).length
+          + gaps.reduce((s, g) => s + g.text.length, 0);
+        if (d < bestD) { bestD = d; best = x; }
+      });
+      el.classList.add('pk-hit');
+      cvPaintWords(el, best.o, side);
+    };
+    box.querySelectorAll('.pv-td').forEach(mark);
+    box.querySelectorAll('p').forEach(el => {
+      if (el.closest('.pv-td')) return;   // 格子里的段落不单独标
+      mark(el);
+    });
+    // 表格：整行逐列对上才算这一行，再拿两侧逐列比，只标真不一样的那几格。
+    // 短值（「4」「9」「赵六」）靠这条定位，不然按字面包含去捞会把整列都染黄
+    if (!box.querySelector('.pk-hit') && it.tbl) {
+      const splitVals = (v) => String(v == null ? '' : v).split('|').map(x => cvNorm(x));
+      const mine = splitVals(side === 'a' ? it.a_full : it.b_full);
+      const other = splitVals(side === 'a' ? it.b_full : it.a_full);
+      const trs = Array.prototype.slice.call(box.querySelectorAll('.pv-tr'));
+      let tr = null;
+      if (mine.filter(Boolean).length) {
+        tr = trs.find(t => {
+          const tds = Array.prototype.slice.call(t.querySelectorAll('.pv-td'))
+            .map(td => cvNorm(td.textContent));
+          if (tds.length < mine.length) return false;
+          // 每一列都得对上（空值不参与），宁可找不到也不乱标
+          return mine.every((v, k) => !v || tds[k] === v);
+        }) || null;
+      }
+      if (tr) {
+        const tds = Array.prototype.slice.call(tr.querySelectorAll('.pv-td'));
+        let n = 0;
+        mine.forEach((v, k) => {
+          if (cvNorm(other[k] || '') === v) return;        // 这一列两边一样，不标
+          if (tds[k]) {
+            tds[k].classList.add('pk-hit');
+            cvPaintWords(tds[k], other[k] || '', side);
+            n++;
+          }
+        });
+        // 整行这一侧根本没有（新增/删除）或一列都没标上，就整行给个底
+        if (!n) {
+          tr.classList.add('pk-hit-row');
+          tds.forEach(td => td.classList.add('pk-hit'));
+        }
+      }
+    }
+    return box.innerHTML;
+  }
+
+  // moveX 只让其中一栏算横向位置（算出来两栏一起挪），另一栏只管纵向，
+  // 否则两边各算各的，scrollLeft 不一样，上下就错开了
+  // 逐字比：返回 { mask, gaps }
+  //   mask[i] === true  这边第 i 个字是变的
+  //   gaps[]            对面有、这边没有的那几个字，记在这边第几个字之前
+  function cvDiffEx(a, b) {
+    const n = a.length, m = b.length;
+    if (!n) return { mask: [], gaps: m ? [{ at: 0, text: b }] : [] };
+    if (!m) return { mask: new Array(n).fill(true), gaps: [] };
+    if (n * m > 400000) return { mask: new Array(n).fill(true), gaps: [] };
+    const w = m + 1;
+    const dp = new Int16Array((n + 1) * w);
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i * w + j] = a[i] === b[j]
+          ? dp[(i + 1) * w + j + 1] + 1
+          : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+      }
+    }
+    const mask = new Array(n).fill(true);
+    const gaps = [];
+    const addGap = (at, ch) => {
+      const last = gaps[gaps.length - 1];
+      if (last && last.at === at) last.text += ch;
+      else gaps.push({ at, text: ch });
+    };
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (a[i] === b[j]) { mask[i] = false; i++; j++; }
+      else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) i++;
+      else { addGap(i, b[j]); j++; }
+    }
+    while (j < m) { addGap(n, b[j]); j++; }
+    return { mask, gaps };
+  }
+
+  // 把这一块里的字按「旧绿新红」上色，其余原样黑：
+  //   原稿这一侧，被改掉/替换掉的那几个字 — 绿（看得出原来写的是什么）
+  //   改后这一侧，新写上去的那几个字 — 红
+  //   改后这一侧，原稿里有、这里删掉的字 — 绿字补在原位
+  // 其余所有没问题的字保持原来的墨色，不铺底、不加粗
+  function cvPaintWords(el, other, side) {
+    const t = el.textContent || '';
+    if (!t || t.length > 4000) return;
+    const isA = side === 'a';
+    const o = String(other || '').replace(/[ \t]+/g, ' ').trim();
+    // 原文段落常带缩进空白；空白不参与比对，比完原样还回去
+    const lead = t.length - t.replace(/^\s+/, '').length;
+    const tail = t.length - t.replace(/\s+$/, '').length;
+    const core = t.slice(lead, t.length - tail);
+    const { mask, gaps } = cvDiffEx(core, o);
+    if (!mask.some(Boolean) && !(gaps.length && isA)) return;
+    const gapAt = {};
+    gaps.forEach(g => { gapAt[g.at] = (gapAt[g.at] || '') + g.text; });
+    const frag = document.createDocumentFragment();
+    if (lead) frag.appendChild(document.createTextNode(t.slice(0, lead)));
+    let buf = '', cur = null;
+    const flush = () => {
+      if (!buf) return;
+      if (cur) {
+        const sp = document.createElement('span');
+        sp.className = cur;
+        sp.textContent = buf;
+        frag.appendChild(sp);
+      } else {
+        frag.appendChild(document.createTextNode(buf));
+      }
+      buf = '';
+    };
+    // 对面有、这边没有的字：原稿这侧只放一道绿线把位置点出来
+    // （正文里本来就短一截，不点一下就完全看不出这里被动过）；
+    // 改后那侧不补旧字，那边只留红，免得红绿混在一起分不清
+    const putGap = (at) => {
+      if (!isA || !gapAt[at]) return;
+      flush();
+      const sp = document.createElement('span');
+      sp.className = 'pk-ins';
+      sp.title = '原稿这里没有，是改后新加的';
+      frag.appendChild(sp);
+    };
+    for (let k = 0; k <= core.length; k++) {
+      putGap(k);
+      if (k === core.length) break;
+      const cls = mask[k] ? (isA ? 'pk-old' : 'pk-red') : null;
+      if (cls !== cur) { flush(); cur = cls; }
+      buf += core[k];
+    }
+    flush();
+    if (tail) frag.appendChild(document.createTextNode(t.slice(t.length - tail)));
+    el.textContent = '';
+    el.appendChild(frag);
+  }
+
+  function cvScrollToHit(box, moveX) {
+    const hit = box.querySelector('.pk-hit');
+    if (!hit) return;
+    // 命中的格如果在表格里，先横向把那一列挪进来——两栏一起挪，上下才对得齐
+    const tb = moveX ? hit.closest('.pv-tb') : null;
+    // 那一列本来就在视野里就别动：一动整张表就歪了，反而看不清是哪一行
+    if (tb && hit.classList.contains('pv-td')) {
+      const tr = tb.getBoundingClientRect();
+      const hr = hit.getBoundingClientRect();
+      if (hr.left < tr.left || hr.right > tr.right) {
+        const x = Math.max(0, hr.left - tr.left + tb.scrollLeft);
+        cvScrollX(x);
+      }
+    }
+    // 竖向用容器自己的偏移，别让 scrollIntoView 把整个面板带着跳
+    const bb = box.getBoundingClientRect();
+    const hb = hit.getBoundingClientRect();
+    const delta = (hb.top - bb.top) - (bb.height / 2 - hb.height / 2);
+    box.scrollTop = Math.max(0, box.scrollTop + delta);
+  }
+
+  // 上下两栏各滚各的会错行：这里把两栏里「命中那一块」在各自视口里的纵向位置
+  // 拉成同一处，一行一行才对得起来（先让下面那栏让步，它滚到边界了再让上面退）
+  function cvSyncV() {
+    const a = $('#dv-a');
+    const b = $('#dv-b');
+    if (!a || !b) return;
+    const ha = a.querySelector('.pk-hit');
+    const hb = b.querySelector('.pk-hit');
+    if (!ha || !hb) return;
+    const gapY = () => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return (ha.getBoundingClientRect().top - ra.top) - (hb.getBoundingClientRect().top - rb.top);
+    };
+    for (let k = 0; k < 3; k++) {
+      const d = gapY();
+      if (Math.abs(d) < 1) return;
+      const before = b.scrollTop;
+      b.scrollTop = Math.max(0, b.scrollTop - d);
+      if (Math.abs(b.scrollTop - before) < 0.5) break;    // 滚不动了
+    }
+    for (let k = 0; k < 3; k++) {
+      const d = gapY();
+      if (Math.abs(d) < 1) return;
+      const before = a.scrollTop;
+      a.scrollTop = Math.max(0, a.scrollTop + d);
+      if (Math.abs(a.scrollTop - before) < 0.5) return;
+    }
+  }
+
+  // 收起来的条目：跟校对面板一样，列表顶上一行「已收起 N 条」，点开才铺回来
+  let cvSkip = new Set();
+  let cvFoldOpen = false;
+
+  function cvUpdFold() {
+    const list = $('#dv-list');
+    if (!list) return;
+    let done = 0;
+    $$('#dv-list .cv-item').forEach(el => {
+      const on = cvSkip.has(+el.dataset.i);
+      el.classList.toggle('is-fold', on);
+      if (on) done++;
+    });
+    let bar = $('#dv-fold');
+    if (!done) {
+      if (bar) bar.remove();
+      list.classList.remove('is-open');
+      cvFoldOpen = false;
+      return;
+    }
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'cv-fold';
+      bar.id = 'dv-fold';
+      bar.addEventListener('click', (e) => {
+        e.stopPropagation();
+        cvFoldOpen = !cvFoldOpen;
+        $('#dv-list').classList.toggle('is-open', cvFoldOpen);
+        cvUpdFold();
+      });
+      list.insertBefore(bar, list.firstChild);
+    } else if (bar !== list.firstElementChild) {
+      list.insertBefore(bar, list.firstChild);
+    }
+    bar.classList.add('is-on');
+    bar.classList.toggle('is-open', cvFoldOpen);
+    bar.innerHTML = '<span>已收起 ' + done + ' 条</span>'
+      + '<em>' + (cvFoldOpen ? '收起 ▴' : '展开 ▾') + '</em>';
+  }
+
+  function cvJump(i) {
+    if (!cvState) return;
+    const it = cvState.issues[i];
+    if (!it) return;
+    cvCur = i;
+    $$('#dv-list .cv-item').forEach(el => {
+      el.classList.toggle('is-on', Number(el.dataset.i) === i);
+    });
+    // 右上下两栏跟校对面板一样：铺的是整篇原文，只把这一处标黄，然后滚过去
+    const a = $('#dv-a');
+    const b = $('#dv-b');
+    // 先把两栏都铺好，列宽也统一了，最后再滚——先滚后改列宽，
+    // 换行一变高度就变，滚到的位置又漂了
+    if (a) {
+      a.innerHTML = cvFullHtml('a', it);
+      a.classList.toggle('is-empty', !it.a);
+    }
+    if (b) {
+      b.innerHTML = cvFullHtml('b', it);
+      b.classList.toggle('is-empty', !it.b);
+    }
+    const wa = $('#dv-a-name');
+    const wb = $('#dv-b-name');
+    if (wa) wa.textContent = it.a ? (it.sheet ? it.sheet + ' · ' : '') + (it.pos || '') : '这一处左边没有';
+    if (wb) wb.textContent = it.b ? (it.sheet ? it.sheet + ' · ' : '') + (it.pos || '') : '这一处右边没有';
+    cvSyncCols();
+    const ta0 = $('#dv-a .pv-tb');
+    if (ta0 && $('#dv-b .pv-tb')) cvScrollX(ta0.scrollLeft);
+    cvBindTblScroll();
+    if (a) cvScrollToHit(a, true);
+    if (b) cvScrollToHit(b, false);
+    cvSyncV();
+    // 列宽/字体稳定之后高度还会微调一下，隔一帧和稍后再各对齐一次
+    requestAnimationFrame(() => cvSyncV());
+    setTimeout(() => cvSyncV(), 160);
+  }
+
+  // 上下两栏各按自己的内容排表，列宽一定不一样；这里先把宽放开量一遍自然宽，
+  // 每列取两边最宽的那个，再把两边都设成同一个宽度，逐列才对得齐
+  function cvSyncCols() {
+    const A = $$('#dv-a .pv-tb');
+    const B = $$('#dv-b .pv-tb');
+    const rowsOf = (t) => Array.prototype.slice.call(t.querySelectorAll('.pv-tr'));
+    A.forEach((ta, i) => {
+      const tb = B[i];
+      if (!tb) return;
+      const tables = [ta, tb];
+      tables.forEach(t => {
+        t.querySelectorAll('.pv-td').forEach(c => {
+          c.style.width = ''; c.style.minWidth = ''; c.style.maxWidth = '';
+        });
+      });
+      let n = 0;
+      tables.forEach(t => rowsOf(t).forEach(r => { n = Math.max(n, r.children.length); }));
+      if (!n) return;
+      const w = new Array(n).fill(80);
+      // 量之前先让浏览器按内容排一次（读布局会强制回流）
+      tables.forEach(t => rowsOf(t).forEach(r => {
+        Array.prototype.forEach.call(r.children, (c, k) => {
+          w[k] = Math.max(w[k], Math.round(c.getBoundingClientRect().width));
+        });
+      }));
+      tables.forEach(t => rowsOf(t).forEach(r => {
+        Array.prototype.forEach.call(r.children, (c, k) => {
+          c.style.width = w[k] + 'px';
+          c.style.minWidth = w[k] + 'px';
+          c.style.maxWidth = w[k] + 'px';
+        });
+      }));
+    });
+  }
+
+  // 表格行多、列宽：把当前这一行（和真正变了的那格）滚进视野。
+  // 列宽由后端按两侧一起定死，所以上下两栏可以滚到同一个位置，列能对齐。
+  // 上下两栏横向摆到同一位置（列宽一致，才对得齐）
+  function cvScrollX(x) {
+    cvLockScroll = true;
+    ['#dv-a .pv-tb', '#dv-b .pv-tb'].forEach(sel => {
+      const t = $(sel);
+      if (t) t.scrollLeft = x;
+    });
+    requestAnimationFrame(() => { cvLockScroll = false; });
+  }
+
+  // 手动拖动其中一侧，另一侧跟着走
+  let cvLockScroll = false;
+  function cvBindTblScroll() {
+    const ta = $('#dv-a .pv-tb');
+    const tb = $('#dv-b .pv-tb');
+    if (!ta || !tb) return;
+    [[ta, tb], [tb, ta]].forEach(([x, y]) => {
+      x.addEventListener('scroll', () => {
+        if (cvLockScroll) return;
+        cvLockScroll = true;
+        y.scrollLeft = x.scrollLeft;
+        requestAnimationFrame(() => { cvLockScroll = false; });
+      });
+    });
+  }
+
+
+  function cvOpen(dv) {
+    const mask = $('#dv-mask');
+    if (!mask || !dv) return;
+    cvState = dv;
+    cvCur = -1;
+    cvSkip = new Set();
+    cvFoldOpen = false;
+    const c = dv.counts || {};
+    const cnt = $('#dv-count');
+    if (cnt) {
+      cnt.textContent = `共 ${dv.total} 处 · 改了 ${c.chg || 0} · 只有左边 ${c.left || 0}`
+        + ` · 只有右边 ${c.right || 0}` + (dv.capped ? '（只列前 1200 处）' : '');
+    }
+    const st = $('#dv-stat');
+    if (st) st.textContent = dv.stats || '';
+    const nm = $('#dv-names');
+    if (nm) nm.textContent = (dv.a_name || '') + '  ⇄  ' + (dv.b_name || '');
+    const an = $('#dv-a-name');
+    const bn = $('#dv-b-name');
+    if (an) an.textContent = dv.a_name || '';
+    if (bn) bn.textContent = dv.b_name || '';
+    const list = $('#dv-list');
+    if (list) {
+      list.innerHTML = '';
+      if (!dv.issues || !dv.issues.length) {
+        const e = document.createElement('div');
+        e.className = 'cv-empty';
+        e.textContent = '两边内容完全一致，没有可看的差异。';
+        list.appendChild(e);
+      } else {
+        dv.issues.forEach((it, i) => list.appendChild(cvRow(it, i)));
+      }
+    }
+    const a = $('#dv-a');
+    const b = $('#dv-b');
+    if (a) a.innerHTML = '';
+    if (b) b.innerHTML = '';
+    cvFull = { a: '', b: '' };
+    mask.classList.add('is-on');
+    cvPrefetch();
+    if (dv.issues && dv.issues.length) setTimeout(() => cvJump(0), 60);
+  }
+
+  function cvHide() {
+    const m = $('#dv-mask');
+    if (m) m.classList.remove('is-on');
+  }
+
+  // 只保留「最小化」一种收起方式：关掉会把这份结果连同清单一起丢掉，
+  // 用户要的是「收起、随时能点开」，那就别留两条路
+  function cvClose() {
+    cvHide();
+    cvState = null;
+    cvCur = -1;
+  }
+
+
+  // 收起来（不是关掉）：结果留着，点左下角那个小条还能原样展开
+  function cvMin() {
+    cvHide();                     // 收起，结果留在暂存里，点「查看暂存」能原样展开
+  }
+  // 收起后再打开：还停在原来那条差异上，不从头来
+  function cvResume() {
+    const m = $('#dv-mask');
+    if (!m || !cvState) return;
+    m.classList.add('is-on');
+    if (cvCur < 0) cvJump(0);
+  }
+  on('#dv-min', 'click', cvMin);
+  // 点面板外的蒙层 = 收起来，不关：误触一下不该把刚算出来的对比结果弄丢
+  const dvMaskEl = $('#dv-mask');
+  if (dvMaskEl) {
+    dvMaskEl.addEventListener('click', (e) => {
+      if (e.target === dvMaskEl && cvState) cvMin();
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const m = $('#dv-mask');
+    if (m && m.classList.contains('is-on')) {
+      cvMin();          // 跟「最小化」一个行为：收起来，结果留着
+      e.stopPropagation();
+    }
+  });
 
   on('[data-run="compare"]', 'click', async () => {
     const a = ($('#cp-a') && $('#cp-a').value.trim()) || '';
     const b = ($('#cp-b') && $('#cp-b').value.trim()) || '';
-    if (!a || !b) return log('左右两个文件都填上才能比', 'l-err');
-    const style = ($('#cp-style') && $('#cp-style').value) || 'mark';
-    await run('对比', async () => {
-      const j = await api('/api/compare', { a, b, style });
-      if (j.fallback) return `标注版做不了：${j.fallback}\n已改出差异清单${j.report ? '：' + j.report : ''}`;
-      if (j.marked) return `标注版：${j.marked}`;
-      return j.report ? `报告已生成：${j.report}` : '对比完成';
+    if (!a) return log('先选要处理的文件', 'l-err');
+    const checks = $$('#cp-checks input[data-c]:checked').map(c => c.value);
+    await run(b ? '对比' : '校对', async () => {
+      const j = await api('/api/compare', { a, b, checks });
+      if (j.style === 'proofread') {
+        if (j.preview && j.preview.issues && j.preview.issues.length) pvOpen(j.preview, checks);
+        const n = (j.preview && j.preview.issues) ? j.preview.issues.length : 0;
+        return n ? trtpl('查出 {0} 处需留意，右边逐条看、逐条改', n) : trText('没查出问题，这份看着挺干净');
+      }
+      if (j.diffview && j.diffview.total) cvOpen(j.diffview);
+      const d = (j.diffview && j.diffview.total) || 0;
+      return d ? `共 ${d} 处差异` : '两边一样，没找出差异';
     });
+  });
+
+  /* ---------- 装订检测：白边够不够 ---------- */
+  // 只看白边：把一页当黑白图，找到有笔画的那块外框，框到纸边的距离就是留白。
+  // 上下按纸高比，左右按纸宽比，最后都换成毫米，跟你量的尺子对得上。
+  let bindSize = 'small';
+  let bindSide = 'left';
+  let bindJudge = 'strict';      // strict 严格（默认）/ loose 宽松
+  let bindLoosePct = 0.5;        // 宽松时允许线内墨迹占多大比例
+  const BIND_MM = { small: 15, medium: 20, large: 25 };
+
+  function bindNeedMm() {
+    const el = $('#bind-custom');
+    const raw = el ? String(el.value || '').trim() : '';
+    const v = parseFloat(raw);
+    if (raw && v > 0) return v;
+    return BIND_MM[bindSize] || 15;
+  }
+
+  $$('#bind-size .seg-btn').forEach(b => b.addEventListener('click', () => {
+    bindSize = b.dataset.bsz;
+    $$('#bind-size .seg-btn').forEach(o => o.classList.toggle('is-on', o === b));
+  }));
+  $$('#bind-side .seg-btn').forEach(b => b.addEventListener('click', () => {
+    bindSide = b.dataset.bside;
+    $$('#bind-side .seg-btn').forEach(o => o.classList.toggle('is-on', o === b));
+  }));
+
+  // 严格：线内有一点墨迹就不算过；宽松：线内零星一小块（占比不超这个数）放过
+  function bindPaintJudge() {
+    // 严格时这一项根本用不上，整个收起来；宽松时才露出来填百分比
+    const field = document.querySelector('.bind-loosepct');
+    if (field) field.hidden = bindJudge === 'strict';
+  }
+  $$('#bind-judge .seg-btn').forEach(b => b.addEventListener('click', () => {
+    bindJudge = b.dataset.bjudge;
+    $$('#bind-judge .seg-btn').forEach(o => o.classList.toggle('is-on', o === b));
+    bindPaintJudge();
+  }));
+  const bindPctEl = $('#bind-loosepct');
+  if (bindPctEl) {
+    bindPctEl.addEventListener('input', () => {
+      const raw = String(bindPctEl.value).replace(/[^0-9.]/g, '');
+      if (raw !== bindPctEl.value) bindPctEl.value = raw;
+      const v = parseFloat(raw);
+      bindLoosePct = isFinite(v) && v >= 0 ? v : 0.5;   // 框里空着就按 0.5 走，但别把字填进去
+    });
+    bindPctEl.addEventListener('blur', () => {
+      if (!String(bindPctEl.value).trim()) bindPctEl.value = '';   // 留空就留空，占位小字还在
+    });
+  }
+  bindPaintJudge();
+
+  // 整份结果留在 bindAll 里（原始顺序）；左边列表按四种看法筛一遍，右边永远显示当前这一张。
+  // 图上两条线——虚线是「要求留到的位置」，红线是「实际内容顶到哪」，中间的红块就是被装订吃掉的部分。
+  let bindAll = [];
+  let bindList = [];
+  let bindSort = 'asc';      // asc 正序 / desc 倒序
+  let bindFilter = 'bad';    // all 全部 / ok 符合装订 / bad 不符合装订
+  let bindIdx = 0;
+  let bindNeedVal = 15;
+  let bindSideNow = 'left';
+  let bindFolder = '';
+  const BIND_FILTER_CN = { all: '全部', ok: '符合装订', bad: '不符合装订' };
+
+  function bindItemHtml(r, i) {
+    const gap = r.soft
+      ? '<span class="bi-gap is-soft">零星 ' + r.got_mm.toFixed(1) + ' mm</span>'
+      : (r.ok
+        ? '<span class="bi-gap is-ok">够</span>'
+        : '<span class="bi-gap">差 <b>' + (bindNeedVal - r.got_mm).toFixed(1) + '</b> mm</span>');
+    return '<button class="bind-item' + (r.ok ? ' is-okitem' : '') + '" type="button" data-i="' + i + '">'
+      + '<span class="bi-line"><span class="bi-file">' + r.file + '</span>' + gap + '</span>'
+      + '<span class="bi-meta">第 ' + r.page + ' 页</span>'
+      + '</button>';
+  }
+
+  // 排序和筛选是两件事，可以叠着用：不符合装订 + 倒序 也成立
+  function bindPick() {
+    let arr;
+    if (bindFilter === 'ok') arr = bindAll.filter(r => r.ok);
+    else if (bindFilter === 'bad') arr = bindAll.filter(r => !r.ok);
+    else arr = bindAll.slice();
+    if (bindSort === 'desc') arr = arr.slice().reverse();
+    return arr;
+  }
+
+  function bindSyncViews() {
+    $$('#bind-sort .seg-btn').forEach(b => b.classList.toggle('is-on', b.dataset.sort === bindSort));
+    $$('#bind-filter .seg-btn').forEach(b => b.classList.toggle('is-on', b.dataset.filter === bindFilter));
+  }
+
+  function bindRenderList() {
+    const names = $('#bind-names');
+    const okN = bindAll.filter(r => r.ok).length;
+    const badN = bindAll.length - okN;
+    const okEl = $('#bind-okn'), badEl = $('#bind-badn');
+    if (okEl) okEl.textContent = okN;
+    if (badEl) badEl.textContent = badN;
+    // 这一档一条都没有时，右栏还是要留着：空纸 + 那两条参考线，别整块空掉
+    {
+      const stage = $('#bind-stage');
+      if (stage) stage.hidden = false;
+      if (!bindList.length) bindShowEmpty();
+    }
+    if (!names) return;
+    if (!bindList.length) {
+      names.innerHTML = '<div class="bind-none">这一档里没有</div>';
+      return;
+    }
+    names.innerHTML = bindList.map((r, i) => bindItemHtml(r, i)).join('');
+    if (badN === 0 && bindFilter === 'bad') names.innerHTML = '<div class="bind-none">全部够装订</div>';
+  }
+
+  // 结果卡顶到视野最上面；只在这几秒的窗口里生效，免得翻页时页面乱跳
+  let bindFocusUntil = 0;
+  // 布局会随列表和图不断长高，逐帧盯两秒半：卡片没顶到上面就再对一次，比定时器可靠
+  function bindFocusWatch() {
+    const t0 = Date.now();
+    const tick = () => {
+      const box = $('#bind-out');
+      if (!box || box.hidden) return;
+      if (box.getBoundingClientRect().top > 80) bindFocusOut();
+      if (Date.now() - t0 < 2500) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+  function bindFocusOut() {
+    if (Date.now() > bindFocusUntil) return;
+    const box = $('#bind-out');
+    if (!box || box.hidden) return;
+    try { box.scrollIntoView({ block: 'start' }); } catch (e) {}
+  }
+
+  function bindRender(j) {
+    const out = $('#bind-out');
+    const stage = $('#bind-stage');
+    const hold = $('#bind-hold');
+    if (!out) return;
+    bindNeedVal = j.need_mm;
+    bindSideNow = j.side;
+    bindFolder = j.folder || '';
+    const rows = (j.rows || []).filter(r => !r.err);
+    bindAll = rows.map((r, i) => Object.assign({}, r, { seq: i + 1 }));
+    const _cnt = {};
+    bindAll.forEach(r => { _cnt[r.file] = (_cnt[r.file] || 0) + 1; });
+    bindAll.forEach(r => { r.fileCount = _cnt[r.file] || 1; });
+    bindSort = 'asc';
+    bindFilter = 'bad';
+    bindSyncViews();
+
+    if (j.skipped) log('超过 ' + j.limit + ' 页的部分这次没看，可以分两趟', 'l-warn');
+
+    if (!bindAll.length) {
+      if (hold) hold.hidden = true;
+      out.hidden = false;
+      bindList = [];
+      bindRenderList();
+      if (stage) stage.hidden = true;
+      return;
+    }
+    out.hidden = false;
+    if (hold) hold.hidden = true;
+    bindApply(0);
+    // 结果出来就把这张大卡拉到眼前，上面那截不用看了。
+    // 图是异步加载的，图一出来卡片高度会变、还会被 scroll anchoring 拽回去，
+    // 所以开个时间窗：这几秒里不管谁触发，都把卡片顶对齐一次
+    bindFocusUntil = Date.now() + 2500;
+    bindFocusOut();
+    bindFocusWatch();
+  }
+
+  // seq 给了就定位到那一条，没给就停在第 0 条
+  function bindApply(seq) {
+    bindList = bindPick();
+    bindRenderList();
+    const stage = $('#bind-stage');
+    if (stage) stage.hidden = false;     // 筛空了也留着：右栏是空纸加参考线
+    if (!bindList.length) return;
+    let i = 0;
+    if (seq) {
+      for (let k = 0; k < bindList.length; k++) if (bindList[k].seq === seq) { i = k; break; }
+    }
+    bindShow(i);
+  }
+
+  function bindShow(i) {
+    if (!bindList.length) return;
+    bindIdx = Math.max(0, Math.min(bindList.length - 1, i));
+    const r = bindList[bindIdx];
+    const img = $('#bind-img');
+    const zone = $('#bind-zone');
+    const cut = $('#bind-cut');
+    const edge = $('#bind-edge');
+    const pos = $('#bind-pos');
+    const prev = $('#bind-prev');
+    const next = $('#bind-next');
+    if (!img || !zone || !cut || !edge) return;
+    const frameBox = $('#bind-frame');
+    if (frameBox) frameBox.classList.remove('is-empty');
+    // 右栏直接取这一页的整图（不靠检测时存的小缩略图）
+    if (r.path) {
+      img.style.visibility = 'visible';
+      img.onload = () => { bindFocusOut(); };     // 图一撑开高度就补一次，防止被拽回顶部
+      img.src = bindPageUrl(r.path, r.page);
+    } else {
+      img.removeAttribute('src');
+      img.style.visibility = 'hidden';
+    }
+    const side = r.side || bindSideNow;
+    const horiz = side === 'left' || side === 'right';     // 线是竖的
+    const flip = side === 'right' || side === 'bottom';    // 从反方向量
+    const p = v => Math.max(0, Math.min(100, flip ? 100 - v : v));
+    const A = p(r.need_pct || 0);       // 虚线：要求
+    const B = p(r.got_pct || 0);        // 红线：实际
+    const lo = Math.min(A, B);
+    const hi = Math.max(A, B);
+    const place = (el, from, size) => {
+      el.style.left = el.style.top = el.style.width = el.style.height = '';
+      if (horiz) { el.style.top = '0'; el.style.bottom = '0'; el.style.left = from + '%'; el.style.width = size + '%'; }
+      else { el.style.left = '0'; el.style.right = '0'; el.style.top = from + '%'; el.style.height = size + '%'; }
+    };
+    cut.className = 'bind-cut ' + (horiz ? 'is-v' : 'is-h');
+    edge.className = 'bind-edge ' + (horiz ? 'is-v' : 'is-h');
+    const t1 = $('#bind-tag1');
+    const t2 = $('#bind-tag2');
+    place(zone, lo, Math.max(0, hi - lo));
+    place(cut, A, 0);
+    place(edge, B, 0);
+    // 两个标签放到图外，别压在图上挡字
+    if (t1) t1.textContent = '装订要求 ' + (bindNeedVal % 1 ? bindNeedVal.toFixed(1) : bindNeedVal) + ' mm';
+    if (t2) {
+      t2.textContent = (r.soft ? '零星墨迹 ' : '实际距离 ') + r.got_mm.toFixed(1) + ' mm';
+      t2.classList.remove('is-none');
+      t2.classList.toggle('is-bad', !r.ok);
+      t2.classList.toggle('is-soft', !!r.soft);
+    }
+    if (pos && document.activeElement !== pos) pos.value = bindIdx + 1;
+    // 两条线之间那块：够就是富余（淡绿），不够就是缺口（淡红），一眼能看出来
+    zone.style.background = r.ok ? 'rgba(18,165,148,.13)' : '';
+    const namesBox = $('#bind-names');
+    document.querySelectorAll('#bind-names .bind-item').forEach((el, i) => {
+      el.classList.toggle('is-on', i === bindIdx);
+      if (i !== bindIdx || !namesBox) return;
+      // 只滚容器，别把整个页面带着跳
+      const a = el.getBoundingClientRect(), b = namesBox.getBoundingClientRect();
+      if (a.top < b.top) namesBox.scrollTop -= (b.top - a.top) + 6;
+      else if (a.bottom > b.bottom) namesBox.scrollTop += (a.bottom - b.bottom) + 6;
+    });
+    if (prev) prev.disabled = bindIdx <= 0;
+    if (next) next.disabled = bindIdx >= bindList.length - 1;
+  }
+
+  // 这一档筛空了也要有东西看：一张白纸、要求线、红区，只是没有实际值
+  function bindShowEmpty() {
+    const img = $('#bind-img'), zone = $('#bind-zone'), cut = $('#bind-cut'), edge = $('#bind-edge');
+    const frame = $('#bind-frame'), pos = $('#bind-pos');
+    const prev = $('#bind-prev'), next = $('#bind-next');
+    if (!img || !zone || !cut || !edge) return;
+    img.removeAttribute('src');
+    img.style.visibility = 'hidden';
+    if (frame) frame.classList.add('is-empty');
+    const side = bindSideNow || 'left';
+    const horiz = side === 'left' || side === 'right';
+    const flip = side === 'right' || side === 'bottom';
+    const base = horiz ? 210 : 297;                       // 空态按 A4 估个纸宽/纸高
+    const p = v => Math.max(0, Math.min(100, flip ? 100 - v : v));
+    const A = p((bindNeedVal / base) * 100);
+    const B = p(0);                                       // 实际当 0，红区就铺满到要求线
+    const lo = Math.min(A, B), hi = Math.max(A, B);
+    const place = (el, from, size) => {
+      el.style.left = el.style.top = el.style.width = el.style.height = '';
+      if (horiz) { el.style.top = '0'; el.style.bottom = '0'; el.style.left = from + '%'; el.style.width = size + '%'; }
+      else { el.style.left = '0'; el.style.right = '0'; el.style.top = from + '%'; el.style.height = size + '%'; }
+    };
+    cut.className = 'bind-cut ' + (horiz ? 'is-v' : 'is-h');
+    edge.className = 'bind-edge ' + (horiz ? 'is-v' : 'is-h');
+    place(zone, lo, Math.max(0, hi - lo));
+    place(cut, A, 0);
+    place(edge, B, 0);
+    const t1 = $('#bind-tag1'), t2 = $('#bind-tag2');
+    if (t1) t1.textContent = '装订要求 ' + (bindNeedVal % 1 ? bindNeedVal.toFixed(1) : bindNeedVal) + ' mm';
+    if (t2) { t2.textContent = '实际距离 —'; t2.classList.remove('is-bad'); t2.classList.add('is-none'); }
+    if (pos) pos.value = '';
+    if (prev) prev.disabled = true;
+    if (next) next.disabled = true;
+  }
+
+  // 中间那个数字可以直接改：填第几张，回车就跳过去，左边列表跟着滚到那一条
+  function bindJump() {
+    const el = $('#bind-pos');
+    if (!el || !bindList.length) return;
+    const n = parseInt(String(el.value).replace(/[^0-9]/g, ''), 10);
+    if (!n) { el.value = bindIdx + 1; return; }
+    const i = Math.max(0, Math.min(bindList.length - 1, n - 1));
+    bindShow(i);
+    el.value = i + 1;
+  }
+  on('#bind-pos', 'input', (e) => {
+    const v = String(e.target.value || '').replace(/[^0-9]/g, '');
+    if (v !== e.target.value) e.target.value = v;
+  });
+  on('#bind-pos', 'keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); bindJump(); e.target.blur(); }
+    else if (e.key === 'Escape') { e.target.value = bindIdx + 1; e.target.blur(); }
+  });
+  on('#bind-pos', 'blur', () => bindJump());
+
+  // 两个开关：左筛选、右排序，各管各的，能叠着用
+  on('#bind-sort', 'click', (e) => {
+    const b = e.target.closest ? e.target.closest('.seg-btn') : null;
+    if (!b || b.dataset.sort === bindSort) return;
+    bindSort = b.dataset.sort;
+    bindSyncViews();
+    bindApply(0);
+  });
+  on('#bind-filter', 'click', (e) => {
+    const b = e.target.closest ? e.target.closest('.seg-btn') : null;
+    if (!b || b.dataset.filter === bindFilter) return;
+    bindFilter = b.dataset.filter;
+    bindSyncViews();
+    bindApply(0);
+  });
+
+  on('#bind-names', 'click', (e) => {
+    const b = e.target.closest ? e.target.closest('.bind-item') : null;
+    if (!b) return;
+    bindShow(Number(b.dataset.i));
+  });
+  // 导出当前这一份清单（带着现在的筛选和排序）成 Excel
+  on('#bind-export', 'click', async () => {
+    if (!bindList.length) return toast('这份清单是空的，没得导', { err: true });
+    const rows = bindList.map(r => ({
+      name: (r.page > 1 || r.fileCount > 1)
+        ? (r.file + ' 第 ' + r.page + ' 页')
+        : r.file,
+      ok: !!r.ok,
+      gap: (bindNeedVal - r.got_mm).toFixed(1),
+      soft: !!r.soft,
+      softSpan: r.soft ? r.soft_span : 0,
+    }));
+    const raw = ($('#bind-paths') && $('#bind-paths').value || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+    let outDir = '';
+    if (raw.length) {
+      const first = raw[0];
+      const parts = first.split(/[\\/]/);
+      outDir = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+      if (!bindFolder) {
+        // 单文件：导出到文件所在目录
+      } else {
+        outDir = first;
+      }
+    }
+    try {
+      setState('导出中', 'run');
+      const r = await api('/api/bindexport', { rows, folder: bindFolder, outDir });
+      setState('已导出', 'ok');
+      log('导出好了：' + r.path, 'l-ok');
+      toast('已导出：' + r.path, { open: r.path });
+    } catch (e) {
+      setState('导出没成', 'err');
+      log('导出没成：' + e.message, 'l-err');
+      toast('导出没成：' + e.message, { err: true });
+    }
+  });
+
+  on('#bind-prev', 'click', () => bindShow(bindIdx - 1));
+  on('#bind-next', 'click', () => bindShow(bindIdx + 1));
+  document.addEventListener('keydown', (e) => {
+    const stage = $('#bind-stage');
+    const page = $('#p-bind');
+    if (!stage || stage.hidden || !page || !page.classList.contains('is-on')) return;
+    if (e.key === 'ArrowLeft') { bindShow(bindIdx - 1); e.preventDefault(); }
+    if (e.key === 'ArrowRight') { bindShow(bindIdx + 1); e.preventDefault(); }
+  });
+
+  on('[data-run="bind"]', 'click', async () => {
+    const ta = $('#bind-paths');
+    const paths = ta ? String(ta.value || '') : '';
+    if (!paths.trim()) return log('先选要检测的文件或文件夹', 'l-err');
+    await run('装订检测', async () => {
+      const j = await api('/api/bind', {
+        paths, size: bindSize, side: bindSide, custom_mm: bindNeedMm(),
+        judge: bindJudge, loose_pct: bindLoosePct,
+      });
+      if (j.judge) bindJudge = j.judge;
+      if (typeof j.loose_pct === 'number') bindLoosePct = j.loose_pct;
+      const pctBox = $('#bind-loosepct');
+      if (pctBox && !String(pctBox.value).trim()) pctBox.value = '';
+      bindPaintJudge();
+      bindRender(j);
+      return j.bad
+        ? '看了 ' + j.pages + ' 页，' + j.bad + ' 页白边不够 ' + j.need_mm + ' mm'
+        : '看了 ' + j.pages + ' 页，白边都够 ' + j.need_mm + ' mm';
+    });
+  });
+
+  /* ---------- 统一转换：丢什么进来，就列它能转成什么 ---------- */
+
+  const ANY_T = {
+    image: ['pdf', 'jpg', 'png', 'bmp', 'tif', 'webp', 'gif'],
+    pdf: ['png', 'jpg', 'txt', 'docx', 'xlsx'],
+    word: ['pdf', 'txt'],
+    excel: ['pdf', 'csv'],
+    ppt: ['pdf'],
+    text: ['pdf', 'docx'],
+  };
+  const ANY_KIND = { image: '图片', pdf: 'PDF', word: 'Word', excel: '表格', ppt: 'PPT', text: '文本' };
+  const ANY_EXT = 'jpg,jpeg,png,bmp,gif,tif,tiff,webp,pdf,' + OFFICE_EXT + ',txt,md,log';
+  let anyPaths = [];
+
+  function anyKindOf(p) {
+    const m = String(p || '').match(/\.[a-z0-9]+$/i);
+    const e = m ? m[0].toLowerCase() : '';
+    if (['.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff', '.webp'].includes(e)) return 'image';
+    if (e === '.pdf') return 'pdf';
+    if (DOC_SET.includes(e)) return 'word';
+    if (SHEET_SET.includes(e)) return 'excel';
+    if (PPT_SET.includes(e)) return 'ppt';
+    if (['.txt', '.md', '.log'].includes(e)) return 'text';
+    return '';
+  }
+
+  /* 所有文件都能去的方向才列出来：混着放也不会给你一个转一半就报错的目标 */
+  function anyTargets() {
+    if (!anyPaths.length) return [];
+    // 并集：混着放也能选，转不了的那些会跳过并写清楚是哪几个
+    const seen = [];
+    anyPaths.forEach(pp => {
+      const k = anyKindOf(pp);
+      (ANY_T[k] || []).forEach(t => { if (!seen.includes(t)) seen.push(t); });
+    });
+    return seen;
+  }
+
+  function renderAny() {
+    const list = $('#any-list');
+    const cnt = $('#any-count');
+    const empty = $('#any-empty');
+    if (cnt) cnt.textContent = String(anyPaths.length);
+    if (empty) empty.hidden = anyPaths.length > 0;
+    if (!list) return;
+    list.innerHTML = '';
+    anyPaths.forEach((path, i) => {
+      const li = document.createElement('li');
+      li.className = 'order';
+      const idx = document.createElement('span');
+      idx.className = 'idx'; idx.textContent = i + 1;
+      const fn = document.createElement('span');
+      fn.className = 'fn'; fn.textContent = path.split(/[\\/]/).pop(); fn.title = path;
+      const fmt = document.createElement('span');
+      fmt.className = 'fmt';
+      const k = anyKindOf(path);
+      fmt.textContent = k ? (ANY_KIND[k] || k) : '?';
+      const rm = document.createElement('button');
+      rm.className = 'rm'; rm.innerHTML = '<svg><use href="#i-x"/></svg>';
+      rm.onclick = () => { anyPaths.splice(i, 1); renderAny(); };
+      li.append(idx, fn, fmt, rm);
+      list.appendChild(li);
+    });
+
+    const sel = $('#any-to');
+    const note = $('#any-note');
+    const targets = anyTargets();
+    if (sel) {
+      const keep = sel.value;
+      sel.innerHTML = '';
+      targets.forEach(t => {
+        const o = document.createElement('option');
+        o.value = t;
+        o.textContent = t.toUpperCase();
+        sel.appendChild(o);
+      });
+      if (targets.includes(keep)) sel.value = keep;
+      if (!targets.length) {
+        const o = document.createElement('option');
+        o.value = '';
+        o.textContent = anyPaths.length ? '没有共同的目标' : '先加文件';
+        sel.appendChild(o);
+      }
+      sel.disabled = !targets.length;
+    }
+    if (note) {
+      // 空态时下拉框已经写着「先加文件」，旁边再来一句就是同一句话说两遍
+      note.style.display = anyPaths.length ? '' : 'none';
+      if (!anyPaths.length) note.textContent = '先加文件';
+      else if (!targets.length) note.textContent = '这些文件没有共同可转的格式，挑一种类型再来';
+      else if (targets.length === 1 && targets[0] === 'pdf'
+               && anyPaths.every(p => anyKindOf(p) === 'image')) {
+        note.textContent = `这 ${anyPaths.length} 张会合成一个 PDF`;
+      } else if (anyPaths.every(p => anyKindOf(p) === 'pdf') && ['docx', 'xlsx'].includes(targets[0])) {
+        note.textContent = 'PDF 里没有段落和表格结构，只能把文字搬出来重排，版式不还原';
+      } else {
+        const cur = sel ? sel.value : '';
+        const can = anyPaths.filter(pp => (ANY_T[anyKindOf(pp)] || []).includes(cur)).length;
+        const miss = anyPaths.length - can;
+        note.textContent = miss > 0
+          ? `这些文件能去的都列在这；选 ${cur.toUpperCase()} 时有 ${miss} 个转不了，会跳过并说明`
+          : '这些文件都能转成上面选的格式';
+      }
+    }
+  }
+
+  on('#any-add', 'click', async () => {
+    try {
+      const j = await dirPick({ mode: 'files', ext: ANY_EXT });
+      (j.paths || []).forEach(p => { if (!anyPaths.includes(p)) anyPaths.push(p); });
+      renderAny();
+    } catch (e) { log(e.message, 'l-err'); }
+  });
+  on('#any-clear', 'click', () => { anyPaths = []; renderAny(); });
+
+  on('#any-go', 'click', async () => {
+    if (!anyPaths.length) return log('先把文件加进来', 'l-err');
+    const to = (($('#any-to') || {}).value || '').trim();
+    if (!to) return log('这些文件没有能转的目标格式', 'l-err');
+    const out = ST.out || '';
+    btnBusy('#any-go', true, '正在转…');
+    try {
+      const j = await api('/api/doc-convert', { files: anyPaths, to, out });
+      log(j.log || '转换完成', 'l-ok');
+      toast(`转好了：${to.toUpperCase()}`, out || anyPaths[0]);
+      renderAny();
+    } catch (e) {
+      log(e.message, 'l-err');
+      finishBox('格式转换 没做成', e.message, '');
+    } finally {
+      btnBusy('#any-go', false, '开始转换');
+    }
+  });
+
+  renderAny();
+
+  /* ---------- 校对结果分屏：左边问题，右边原文 ---------- */
+
+  let pvDocEl = null;
+
+  /* 片段里【】是问题处，转成红色加粗 */
+  function pvSnip(t) {
+    return String(t || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/\u3010([^\u3011]*)\u3011/g, '<i>$1</i>');
+  }
+
+  // 编辑框只放这一条的字，一句话就别撑成一整片空白：按内容长，最多到视口的 1/3
+  function pvBoxFit() {
+    const box = $('#pv-editbox');
+    if (!box) return;
+    box.style.height = 'auto';
+    const cap = Math.max(60, Math.min(window.innerHeight * 0.34, 280));
+    const h = Math.max(40, Math.min(box.scrollHeight + 2, cap));
+    box.style.height = h + 'px';
+  }
+
+  function pvEditBar() {
+    const bar = $('#pv-editbar');
+    const pane = $('#pv-edit');
+    const on = !!(pvState && pvCur >= 0);
+    if (bar) bar.classList.toggle('is-on', on);
+    if (pane) pane.classList.toggle('is-on', on);
+    if (!on) return;
+    setTimeout(pvBoxFit, 0);
+    const it = pvState.issues[pvCur];
+    const h = $('#pv-edit-hint');
+    if (h) {
+      const can = !!(it && (it.fixlabel || it.fix));
+      const line = can
+        ? '建议修改：' + (it.fixlabel || ((it.text || '') + '，改成 ' + it.fix))
+        : '这条没有现成改法，在下面框里自己改';
+      h.textContent = line;
+      h.title = line;
+      h.classList.toggle('is-fix', can);
+    }
+    const where = $('#pv-edit-where');
+    if (where) {
+      where.textContent = it
+        ? (it.pos || '') + (it.kind ? ' · ' + it.kind : '')
+        : '这一条';
+    }
+    pvPlaceSuggest();
+  }
+
+  // 「按建议改」挂在下面那条操作栏里，只有这条有确定改法时才亮
+  function pvPlaceSuggest() {
+    const btn = $('#pv-sug');
+    if (!btn) return;
+    const it = (pvState && pvCur >= 0) ? pvState.issues[pvCur] : null;
+    const on = !!(it && it.fix && !pvState.dec[pvCur]);
+    btn.style.display = on ? '' : 'none';
+  }
+
+  // 「按建议改」：把这条的建议直接落到右边那一段上，并算这条改好
+  function pvApplySuggest(i) {
+    if (!pvState || !pvDocEl) return;
+    const it = pvState.issues[i];
+    if (!it || !it.fix) return;
+    const box = $('#pv-editbox');
+    if (!box) return;
+    if (pvApplied[i]) return log('这条的建议已经填好了，核对后直接点「修改」', 'l-ok');
+    const cur = (box.innerText || '').replace(/\u00a0/g, ' ');
+    const at = cur.indexOf(it.text);
+    if (at < 0) return log('下面框里找不到这一处，可能已经改过了', 'l-err');
+    pvSnap();
+    box.textContent = cur.slice(0, at) + it.fix + cur.slice(at + it.text.length);
+    box.focus();
+    const node = box.firstChild;
+    if (node && node.nodeType === 3) {
+      const r = document.createRange();
+      r.setStart(node, at);
+      r.setEnd(node, Math.min(at + it.fix.length, node.nodeValue.length));
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+    }
+    pvApplied[i] = 1;
+    pvSeen = (box.innerText || '').replace(/\u00a0/g, ' ');
+    // 只把建议摆进去，不算改完：得点「修改」或回车，才进折叠栏
+    pvPlaceSuggest();
+    // 填进去要给个看得见的手感：框闪一下，下一步的「修改」亮一下
+    box.classList.add('is-filled');
+    setTimeout(() => box.classList.remove('is-filled'), 900);
+    const okBtn = $('#pv-edit-ok');
+    if (okBtn) {
+      okBtn.classList.add('is-pulse');
+      setTimeout(() => okBtn.classList.remove('is-pulse'), 1400);
+    }
+    log('建议已填进下面框，改动处已选中，核对无误点「修改」', 'l-ok');
+  }
+
+  let pvPrevEd = null;
+  let pvEditEl = null;
+
+  // 表格行按行定锚，真正动手（读写文字）只落在出错的那一格上，
+  // 往行容器写 innerText 会把整行每格的结构抹平
+  function pvTargetEl(anchorEl, item) {
+    if (!anchorEl || !anchorEl.classList || !anchorEl.classList.contains('pv-tr')) return anchorEl;
+    const want = item && item.text ? String(item.text).trim() : '';
+    const kids = Array.prototype.slice.call(anchorEl.children);
+    if (want) {
+      // 先认一字不差的格；都找不到才退回「包含」。否则序号 2 会撞上日期 20260712
+      const exact = kids.find(c => (c.innerText || '').replace(/\u00a0/g, ' ').trim() === want);
+      if (exact) return exact;
+      const hit = kids.find(c => (c.innerText || '').replace(/\u00a0/g, ' ').includes(want));
+      if (hit) return hit;
+    }
+    return kids[0] || anchorEl;
+  }
+
+
+  // 一条问题在「原文底稿」里的键：行锚点 + 这条自己的位置和原文。
+  // 同一行里常常有好几条（空格、标点、日期），只拿行锚点做键会串到上一格去。
+  function pvKey(anchorId, it) {
+    return anchorId + '|' + (it ? (it.pos || '') : '') + '|' + (it ? (it.text || '') : '');
+  }
+
+  // 当前右栏预览落在哪张表上：滚到哪张、或者点了哪条，就认哪张
+  let pvTblNow = 0;
+  function pvTblFromView() {
+    const doc = $('#pv-doc');
+    if (!doc) return 0;
+    const tbs = Array.prototype.slice.call(doc.querySelectorAll('.pv-tb[data-tbl]'));
+    if (!tbs.length) return 0;
+    const box = doc.getBoundingClientRect();
+    const mid = box.top + Math.min(box.height * 0.45, 260);   // 视口偏上一点，别被底栏带偏
+    let best = null, bestD = Infinity;
+    tbs.forEach(tb => {
+      const r = tb.getBoundingClientRect();
+      if (r.bottom < box.top || r.top > box.bottom) return;
+      const d = (r.top <= mid && r.bottom >= mid) ? 0 : Math.min(Math.abs(r.top - mid), Math.abs(r.bottom - mid));
+      if (d < bestD) { bestD = d; best = tb; }
+    });
+    return best ? (parseInt(best.dataset.tbl, 10) || 0) : 0;
+  }
+  let pvTblPinnedAt = 0;       // 刚点过条目：这一小段时间以点击的那条为准，滚动别抢
+  function pvTblTip() {
+    const btn = $('#pv-seqfix');
+    if (!btn) return;
+    btn.title = pvTblNow
+      ? `只顺当前预览的第 ${pvTblNow} 张表：按行序排成 1、2、3…，只动序号那一列`
+      : '点一条表格里的问题，或滚到那张表，再点这里：只顺当前看的那张表';
+  }
+  function pvTblSync() {
+    // 点了条目就按那条的表来；只有用户自己滚到别的表上，才改目标
+    if (Date.now() - pvTblPinnedAt < 1200) { pvTblTip(); return; }
+    const t = pvTblFromView();
+    if (t) pvTblNow = t;
+    pvTblTip();
+  }
+
+  function pvJump(anchorId, itemEl, idx) {
+    if (!pvDocEl || !anchorId) return;
+    // 离开上一条时，框里没回车的字先记下来
+    {
+      const ob = $('#pv-editbox');
+      if (ob && pvCur >= 0 && (idx === undefined || idx !== pvCur)) pvDraft[pvCur] = ob.innerText;
+    }
+    const el = pvDocEl.querySelector('[id="' + anchorId + '"]');
+    if (!el) return;
+    pvDocEl.querySelectorAll('.pv-hit').forEach(n => n.classList.remove('pv-hit'));
+    pvDocEl.querySelectorAll('.pv-hit-row').forEach(n => n.classList.remove('pv-hit-row'));
+    pvDocEl.querySelectorAll('.pv-cell').forEach(n => n.classList.remove('pv-cell'));
+    // 表格行：整行不铺底，只有真正出错的那一格标黄
+    {
+      const itS = (pvState && idx !== undefined) ? pvState.issues[idx] : null;
+      pvTargetEl(el, itS).classList.add('pv-hit');
+    }
+    // 上面只预览，改字在下边那个框里；表格里落到出错的那一格，行容器不动
+    const itNow = (pvState && idx !== undefined) ? pvState.issues[idx] : null;
+    const edEl = pvTargetEl(el, itNow);
+    pvEditEl = edEl;
+    // 表格按行定锚，再把范围收窄到出错的那一格，不然一整行都是黄的看不出哪格
+    if (edEl !== el) edEl.classList.add('pv-cell');
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    $$('#pv-list .pv-item').forEach(n => n.classList.remove('is-on'));
+    if (itemEl) itemEl.classList.add('is-on');
+    if (idx !== undefined) {
+      pvCur = idx;
+      pvCurEl = el;
+      const tbOf = (itNow && itNow.loc && itNow.loc.table) || 0;
+      if (tbOf) {
+        pvTblNow = tbOf;
+        pvTblPinnedAt = Date.now();
+        pvTblTip();          // 点哪条，按钮上的提示就跟着换成那张表
+      }
+      // 同一行里可能有好几条问题，锚点（行）一样，落到的格子不一样：
+      // 键里必须带上这条自己的位置和原文，不然第二条会沿用上一格的原文
+      const k = pvKey(anchorId, itNow);
+      if (!(k in pvBaseMap)) pvBaseMap[k] = (edEl.innerText || '').replace(/\u00a0/g, ' ');
+      pvBase = pvBaseMap[k];
+      // 框里先摆原文：建议要不要用、怎么用，让用户自己按「按建议改」
+      const box = $('#pv-editbox');
+      if (box) box.textContent = pvBase;
+      pvHisReset(pvBase);
+      if (idx !== undefined) delete pvApplied[idx];
+      pvEditBar();
+      pvBoxFit();
+      pvPlaceSuggest();
+      pvFit();                 // 换条目后按内容重新贴一下高度，别一直占满 86vh
+    }
+  }
+
+  function pvEditOk() {
+    const box = $('#pv-editbox');
+    if (!pvState || pvCur < 0 || !box) return;
+    const clean = t => String(t || '').replace(/\u00a0/g, ' ').replace(/\r/g, '').trim();
+    const now = clean(box.innerText);
+    const old = clean(pvBase);
+    // 快照必须在这一条被改动之前拍：先拍再写 pvCustom / dec，
+    // 否则记下的是"改后"的状态，撤销就成了原地不动
+    pvStepPush(pvCur);
+    if (now === old) {
+      // 一个字都没动就按了回车：当成"这条不用管"，跟点取消键（忽略）一个效果
+      log('这条没动，按「忽略」记：收进折叠条，接着看下一条', 'l-info');
+      pvState.dec[pvCur] = 'skip';
+      delete pvDraft[pvCur];
+      pvRerender();
+      pvEditBar();
+      pvNextTodo(pvCur);
+      return;
+    }
+    pvCustom[pvCur] = { old, new: now };
+    pvState.dec[pvCur] = 'fix';
+    delete pvDraft[pvCur];
+    pvRerender();
+    pvEditBar();
+    pvPaintOne(pvCur);
+    pvNextTodo(pvCur);
+  }
+
+  // 整段都按用户写的来：把这一段全文当成这条的改法，同段其他条一并算已处理
+  function pvClose() {
+    const m = $('#pv-mask');
+    if (m) m.classList.remove('is-on');
+    // 只是收起来，当前停在哪条、框里写到一半的字都留着
+    {
+      const ob = $('#pv-editbox');
+      if (ob && pvCur >= 0) pvDraft[pvCur] = ob.innerText;
+    }
+    pvEditBar();
+
+    if (pvPrevEd) { pvPrevEd.removeAttribute('contenteditable'); pvPrevEd = null; }
+    const sg = $('#pv-sug');
+    if (sg) sg.style.display = 'none';
+    const dd = $('#pv-doc');
+    if (dd) { dd.classList.remove('has-sug'); dd.style.removeProperty('--sugw'); }
+  }
+
+  // 处理过的（改完 / 忽略）一律收进顶部那条折叠条，不占列表；默认收起，点一下能重看。
+  // 列表里只剩还没处理的，所以「自动跳下一条」才有意义。
+  let pvFoldOpen = false;
+  function pvUpdFold() {
+    const list = $('#pv-list');
+    if (!list || !pvState) return;
+    let done = 0;
+    $$('#pv-list .pv-item').forEach(r => {
+      const d = !!pvState.dec[+r.dataset.i];
+      r.classList.toggle('is-done', d);
+      r.classList.toggle('is-fold', d);
+      if (d) done++;
+    });
+    let bar = $('#pv-fold');
+    if (!done) {
+      if (bar) bar.remove();
+      pvFoldOpen = false;
+      list.classList.remove('is-open');
+      return;
+    }
+    list.classList.toggle('is-open', pvFoldOpen);
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'pv-fold';
+      bar.className = 'pv-fold is-on';
+      const s = document.createElement('span');
+      const em = document.createElement('em');
+      bar.appendChild(s);
+      bar.appendChild(em);
+      bar.addEventListener('click', () => {
+        pvFoldOpen = !pvFoldOpen;
+        pvUpdFold();
+      });
+      list.insertBefore(bar, list.firstChild);
+    }
+    bar.querySelector('span').textContent = pvFoldOpen
+      ? `已处理 ${done} 条，都摊在这儿`
+      : `已收起 ${done} 条（改过 / 忽略的），点开重看`;
+    bar.querySelector('em').textContent = pvFoldOpen ? '收起' : '展开';
+  }
+
+  // 这条弄完就往下走一条，不用自己再找
+  function pvNextTodo(from) {
+    if (!pvState) return;
+    const n = pvState.issues.length;
+    // 只往后走：走到最后一条就停下。绕回第一条会让人以为"跳到第一个了"
+    for (let i = from + 1; i < n; i++) {
+      if (!pvState.dec[i]) {
+        const row = $('#pv-list .pv-item[data-i="' + i + '"]');
+        pvFoldOpen = false;              // 顺手把折叠条收回去
+        pvUpdFold();
+        if (row) pvJump(pvState.issues[i].anchor, row, i);
+        return;
+      }
+    }
+    // 没有下一条了：停在这一条，别把高亮和右栏丢掉
+    $$('#pv-list .pv-item').forEach(n => n.classList.remove('is-on'));
+    const stay = $('#pv-list .pv-item[data-i="' + from + '"]');
+    if (stay) stay.classList.add('is-on');
+    const left = pvState.issues.filter((_, k) => !pvState.dec[k]).length;
+    if (left) {
+      log(trtpl('这条是最后一条，前面还有 {0} 条没处理', left), 'l-info');
+    } else {
+      log('从头到尾都过了一遍，点右上角「完成」写文件', 'l-info');
+    }
+  }
+
+  // 标题行右边的符号键：键盘打不出来的括号、序号、单位，点一下落到光标处
+  const PV_SYMS = [
+    ['标点', '，。、；：？！“”‘’（）【】《》〈〉「」『』—…·～'],
+    ['不好打的', '｛｝［］〔〕〖〗﹙﹚﹝﹞‰℃°※№§¶†‡'],
+    ['序号', '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑴⑵⑶⑷⒈⒉⒊ⅠⅡⅢⅣⅤ'],
+    ['数学与量', '±×÷≠≈≤≥∞√∑∏πµΩ％‰′″½¼¾¹²³'],
+    ['箭头与其他', '→←↑↓↔⇒★☆○●△▲□■◇◆©®™√']
+  ];
+  // 编辑框里的逐步撤销：每动一下先存一份，点「撤销」退一步
+  let pvHis = [];        // 逐步撤销：从旧到新的历史文本
+  // 撤销按「做过的事」走，不按「现在停在哪条」走：改完自动跳了下一条，
+  // 点撤销也照样能退回刚处理的那一条，并滚回它。
+  let pvUndoStack = [];  // 每次处理前记一份 {i, dec, custom}
+  let pvSeqCovered = {}; // 被整表顺号覆盖掉的序号条目（清单里记已处理，落盘交给补丁）
+  let pvSeqPatch = {};   // 一键重排只改预览：{表号: {rows:[{para,row,col,old,new}]}}，点「完成」才落盘
+  let pvRedoStack = [];  // 撤销过的，按右箭头顺序拾回来
+  let pvSeen = null;     // 上一次看到的文本，用来判「刚才是从什么变成什么」
+  function pvSnap() {
+    const box = $('#pv-editbox');
+    if (!box) return;
+    const t = (box.innerText || '').replace(/\u00a0/g, ' ');
+    if (pvSeen === null || pvSeen === t) { pvSeen = t; return; }
+    if (pvHis[pvHis.length - 1] !== pvSeen) pvHis.push(pvSeen);
+    if (pvHis.length > 80) pvHis.shift();
+    pvRedoStack = [];                   // 又动手改了：之前撤掉的那条路就作废
+    pvSeen = t;
+  }
+  function pvHisReset(t) { pvHis = []; pvSeen = String(t == null ? '' : t); }   // 恢复栈不在这儿清：跳条目时撤掉的东西还要能拾回来
+  function pvCaretEnd(box) {
+    box.focus();
+    const r = document.createRange();
+    r.selectNodeContents(box); r.collapse(false);
+    const sel = window.getSelection();
+    sel.removeAllRanges(); sel.addRange(r);
+  }
+  // 一条处理前的样子：撤销就是把「处理状态 + 右栏改后的字」一起退回去
+  function pvSnapOf(i) {
+    return {
+      i,
+      dec: (pvState && pvState.dec[i]) || '',
+      custom: pvCustom[i] ? Object.assign({}, pvCustom[i]) : null
+    };
+  }
+  function pvStepPush(i) {
+    if (!pvState || i == null || i < 0) return;
+    pvUndoStack.push(pvSnapOf(i));
+    if (pvUndoStack.length > 200) pvUndoStack.shift();
+    pvRedoStack = [];
+  }
+  // 「还原」也是一步操作：整份状态先拍下来，误点还原后按「撤销」能整套拾回来
+  function pvStateSnapshot() {
+    const cp = o => JSON.parse(JSON.stringify(o || {}));
+    return {
+      all: 1,
+      dec: pvState ? pvState.dec.slice() : [],
+      custom: cp(pvCustom), applied: cp(pvApplied),
+      put: cp(pvPut), draft: cp(pvDraft),
+      patch: cp(pvSeqPatch), covered: cp(pvSeqCovered),
+      cur: pvCur
+    };
+  }
+  function pvRestoreAll(s) {
+    if (!pvState || !s) return;
+    pvState.dec = (s.dec || []).slice();
+    pvCustom = s.custom || {}; pvApplied = s.applied || {};
+    pvPut = s.put || {}; pvDraft = s.draft || {};
+    pvSeqPatch = s.patch || {}; pvSeqCovered = s.covered || {};
+    // 右栏：先全部按原文铺回，再把"已改"的按改后画上
+    pvState.issues.forEach((_, i) => pvPaintBack(i));
+    pvState.issues.forEach((it, i) => { if (pvState.dec[i] === 'fix' && pvCustom[i]) pvPaintOne(i); });
+    // 一键重排改过的格也要照着补丁再画一遍
+    Object.keys(pvSeqPatch).forEach(t => {
+      const rows = (pvSeqPatch[t] && pvSeqPatch[t].rows) || [];
+      rows.forEach(r => {
+        const cell = pvSeqCell(r);
+        if (!cell) return;
+        cell.textContent = r.new;
+        cell.classList.add('pv-changed');
+      });
+    });
+    pvRerender(); pvUpdFold(); pvTally(); pvEditBar();
+    const i = (s.cur != null && s.cur >= 0) ? s.cur : -1;
+    const row = i >= 0 ? $('#pv-list .pv-item[data-i="' + i + '"]') : null;
+    if (row) {
+      if (pvState.dec[i]) { pvFoldOpen = true; pvUpdFold(); }
+      pvJump(pvState.issues[i].anchor, row, i);
+    }
+    pvBoxFit();
+  }
+
+  function pvSnapApply(s) {
+    if (!pvState || !s || !pvState.issues[s.i]) return;
+    pvState.dec[s.i] = s.dec;
+    if (s.custom) pvCustom[s.i] = s.custom; else delete pvCustom[s.i];
+    delete pvApplied[s.i];
+    delete pvPut[s.i];       // 自动填过的标记也退掉，撤销后能重新「按建议改」
+    delete pvDraft[s.i];     // 草稿不留，回来就是原文
+    if (s.dec) pvPaintOne(s.i); else pvPaintBack(s.i);
+    pvRerender(); pvUpdFold(); pvTally(); pvEditBar();
+    const row = $('#pv-list .pv-item[data-i="' + s.i + '"]');
+    if (row && s.dec) {              // 恢复回来的这条是"已处理"，躺在折叠条里，先摊开才看得见
+      pvFoldOpen = true;
+      pvUpdFold();
+    }
+    if (row) pvJump(pvState.issues[s.i].anchor, row, s.i);   // 撤到哪条，右栏就滚到哪条
+  }
+  // 「撤销」：退掉最近处理过的那一条，不看你此刻停在哪一条。
+  // 改完会自动跳到下一条，按"当前这条"撤就永远撤不动 —— 这就是之前撤不了的根因。
+  // 预览是一行行 div（行 id 就是校对时的行号 wlN），按行号+列号拿那一格
+  function pvSeqCell(r) {
+    if (!pvDocEl || !r) return null;
+    const tr = pvDocEl.querySelector('[id="wl' + r.para + '"]');
+    if (!tr) return null;
+    const tds = tr.querySelectorAll('.pv-td');
+    const ci = typeof r.col === 'number' ? r.col : 0;
+    const at = (ci >= 0 && ci < tds.length) ? tds[ci] : null;
+    const txt = at ? (at.innerText || '').replace(/\u00a0/g, ' ').trim() : null;
+    if (at && (!r.old || txt === String(r.old).trim())) return at;
+    // 列号对不上（合并格、空列）：这一行里找文字正好是原来那个号的那一格
+    for (let k = 0; k < tds.length; k++) {
+      if ((tds[k].innerText || '').replace(/\u00a0/g, ' ').trim() === String(r.old == null ? '' : r.old).trim()) {
+        return tds[k];
+      }
+    }
+    return at;
+  }
+
+  function pvUndoStep() {
+    if (!pvState) return;
+    const box = $('#pv-editbox');
+    const clean = t => String(t == null ? '' : t).replace(/\u00a0/g, ' ');
+    if (!pvUndoStack.length) {
+      // 一条都还没处理过，但框里被手改过：至少把框退回原文
+      if (box && clean(box.innerText) !== clean(pvBase)) {
+        box.textContent = pvBase;
+        pvSeen = clean(box.innerText);
+        pvPlaceSuggest(); pvCaretEnd(box); pvBoxFit();
+        return log('撤销：框里回到原文', 'l-ok');
+      }
+      return log('还没处理过哪一条，没得撤', 'l-err');
+    }
+    const back = pvUndoStack.pop();
+    if (back && back.all) {                // 这一步撤的是「还原」：整份状态搬回去
+      pvRedoStack.push(pvStateSnapshot());
+      pvRestoreAll(back);
+      return log('撤销：回到点「还原」之前，刚改的都还在', 'l-ok');
+    }
+    pvRedoStack.push(pvSnapOf(back.i));    // 记着处理后的样子，右箭头要拾回来
+    pvSnapApply(back);
+    const it = pvState.issues[back.i];
+    log(trtpl('撤销：{0}这一条退回没处理', (it && it.pos ? it.pos + ' · ' : '')), 'l-ok');
+    pvBoxFit();
+  }
+  // 撤销的反向：「恢复」把刚撤掉的那一条按处理过的样子摆回去
+  function pvRedoStep() {
+    if (!pvState) return;
+    if (!pvRedoStack.length) return log('还没有撤过东西，没得恢复', 'l-err');
+    const fwd = pvRedoStack.pop();
+    if (fwd && fwd.all) {                  // 拾回来的是「还原」那一步
+      pvUndoStack.push(pvStateSnapshot());
+      pvRestoreAll(fwd);
+      return log('恢复：又把整份退回还原之后的样子', 'l-ok');
+    }
+    pvUndoStack.push(pvSnapOf(fwd.i));
+    pvSnapApply(fwd);
+    pvBoxFit();
+    log('恢复：这一条又回到刚处理过的样子', 'l-ok');
+  }
+  // 「还原」：整份回到刚校对完的样子 —— 清单、右栏、已改/忽略、历史一起清
+  function pvResetAll() {
+    if (!pvState) return;
+    const before = pvStateSnapshot();      // 先拍一份，误点了还能按「撤销」退回来
+    pvState.issues.forEach((_, i) => {
+      if (pvCustom[i]) pvPaintBack(i);   // 动过的块按原文铺回去
+    });
+    // 一键重排改的预览格也要按原来的字铺回去
+    Object.keys(pvSeqPatch).forEach(t => {
+      const rows = (pvSeqPatch[t] && pvSeqPatch[t].rows) || [];
+      rows.forEach(r => {
+        const cell = pvSeqCell(r);
+        if (!cell) return;
+        cell.textContent = r.old;
+        cell.classList.remove('pv-changed');
+      });
+    });
+    pvSeqPatch = {}; pvSeqCovered = {};
+    pvState.dec = pvState.issues.map(() => '');
+    pvCustom = {}; pvApplied = {}; pvDraft = {}; pvPut = {};
+    pvHisReset(''); pvUndoStack.push(before); pvRedoStack = [];   // 还原本身也是一步，按「撤销」先退它，再往前退逐条
+    pvFoldOpen = false;
+    pvRerender();
+    pvUpdFold();
+    pvTally();
+    const first = $('#pv-list .pv-item');
+    if (first) first.click();
+    log('已还原到最初状态：清单和右栏都回到刚校对完的样子（点错了按「撤销」能退回来）', 'l-info');
+  }
+
+  function pvInsertSym(ch) {
+    const box = $('#pv-editbox');
+    if (!box) return;
+    const sel = window.getSelection();
+    let done = false;
+    if (sel && sel.rangeCount) {
+      const r = sel.getRangeAt(0);
+      if (box.contains(r.commonAncestorContainer) || r.commonAncestorContainer === box) {
+        r.deleteContents();
+        const t = document.createTextNode(ch);
+        r.insertNode(t);
+        r.setStartAfter(t); r.collapse(true);
+        sel.removeAllRanges(); sel.addRange(r);
+        done = true;
+      }
+    }
+    if (!done) {
+      box.appendChild(document.createTextNode(ch));
+      const r = document.createRange();
+      r.selectNodeContents(box); r.collapse(false);
+      sel.removeAllRanges(); sel.addRange(r);
+    }
+    box.focus();
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  function pvSymInit() {
+    const pop = $('#pv-sym-pop'), btn = $('#pv-sym');
+    if (!pop || !btn || pop.dataset.ready) return;
+    pop.dataset.ready = '1';
+    const seen = {};
+    PV_SYMS.forEach(g => {
+      const t = document.createElement('div');
+      t.className = 'pv-sym-g';
+      t.textContent = g[0];
+      pop.appendChild(t);
+      const grid = document.createElement('div');
+      grid.className = 'pv-sym-grid';
+      Array.from(g[1]).forEach(ch => {
+        if (seen[ch]) return;
+        seen[ch] = 1;
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = ch;
+        // 按下就拦住默认行为，编辑框里的光标位置才不会丢
+        b.addEventListener('mousedown', e => e.preventDefault());
+        b.addEventListener('click', e => { e.stopPropagation(); pvInsertSym(ch); });
+        grid.appendChild(b);
+      });
+      pop.appendChild(grid);
+    });
+    btn.addEventListener('mousedown', e => e.preventDefault());
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const on = pop.classList.toggle('is-on');
+      btn.classList.toggle('is-on', on);
+    });
+    document.addEventListener('click', e => {
+      if (!pop.classList.contains('is-on')) return;
+      if (pop.contains(e.target) || btn.contains(e.target)) return;
+      pop.classList.remove('is-on');
+      btn.classList.remove('is-on');
+    });
+  }
+
+  const PV_ICO_X = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+  const PV_ICO_OK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.6 8.4l3 3 5.8-6.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function pvRow(it, i) {
+    const can = !!(it.fix || it.fixlabel);
+    const dec = (pvState && pvState.dec[i]) || '';
+    const b = document.createElement('div');
+    b.className = 'pv-item lv-' + (it.level === 'error' ? 'error' : 'warn')
+      + (dec === 'skip' ? ' is-skip' : '') + (dec === 'fix' ? ' is-fix' : '')
+      + (pvCustom[i] ? ' is-hand' : '');
+    b.dataset.i = String(i);
+    const markTitle = dec === 'fix' ? '这条已处理，点一下撤销'
+      : dec === 'skip' ? '已标为忽略，点一下恢复'
+        : '忽略这条（不用改，只做标记）';
+    b.innerHTML = `<button type="button" class="pv-mark${dec === 'fix' ? ' is-fix' : ''}"`
+      + ` data-a="${dec === 'skip' ? 'undo' : dec === 'fix' ? 'undo' : 'skip'}" title="${markTitle}">`
+      + (dec === 'fix' ? PV_ICO_OK : PV_ICO_X) + `</button>`
+      + `<div class="pv-meta">${it.pos} · ${it.kind}</div>`
+      + `<div class="pv-snip">${pvSnip(it.snip)}</div>`
+      + `<div class="pv-tip">${pvSnip(it.suggest)}</div>`;
+    ;
+    b.querySelector('.pv-mark').addEventListener('click', e => {
+      e.stopPropagation();
+      if (!pvState) return;
+      const cur = pvState.dec[i];
+      pvStepPush(i);                     // 忽略 / 取消忽略都能撤
+      let skipped = false;
+      if (cur === 'skip' || cur === 'fix') {
+        pvState.dec[i] = '';
+        delete pvCustom[i];
+        pvPaintBack(i);
+      } else {
+        // × 就是「这条没问题、跳过」：标成忽略，然后自己走到下一条，
+        // 不用再点一次别的条目
+        pvState.dec[i] = 'skip';
+        skipped = true;
+      }
+      pvRerender();
+      pvEditBar();
+      if (skipped) {
+        pvNextTodo(i);
+      } else {
+        // 撤销/恢复标记之后，右栏要跟着回到这一条：不然点了像没反应
+        const row2 = $('#pv-list .pv-item[data-i="' + i + '"]');
+        if (row2) pvJump(it.anchor, row2, i);
+      }
+    });
+    b.addEventListener('click', () => pvJump(it.anchor, b, i));
+    return b;
+  }
+
+
+  // 面板高度按内容贴合，最多到 88vh：内容少不空一大片，内容多到顶后内部滚动，
+  // 底部「还原 / 修改」那一栏始终贴在最下
+  function pvFit() {
+    const win = $('#pv-win'), doc = $('#pv-doc');
+    if (!win || !doc) return;
+    // 和 CSS 里 .pv-win 的 74vh / 780px 上限对齐，内容再高也不许把浮窗顶到全屏
+    const max = Math.max(420, Math.min(window.innerHeight * 0.74, 780));
+    // 改字框已按内容自适高（一句话就一行），这里只要不让面板矮到框和列表贴一起
+    const floor = (pvState && pvCur >= 0) ? 460 : 420;
+    win.style.height = 'auto';
+    doc.classList.add('is-auto');
+    const want = Math.ceil(win.getBoundingClientRect().height);
+    doc.classList.remove('is-auto');
+    win.style.height = Math.max(floor, Math.min(want, max)) + 'px';
+  }
+
+  function pvOpen(pv, checks) {
+    const mask = $('#pv-mask');
+    if (!mask) return;
+    pvDocEl = $('#pv-doc');
+    const list = $('#pv-list');
+    pvFile = (pv && pv.file) || '';
+    pvSeqPatch = {};                    // 换了结果，上一份顺号的预览补丁就作废
+    pvSeqCovered = {};
+    lastPv = pv || lastPv;
+    const sub = $('#pv-sub');
+    const cnt = $('#pv-count');
+    if (sub) {
+      const nm = pv.file ? pv.file.split(/[\\/]/).pop() : '';
+      sub.textContent = nm;
+    }
+    if (cnt && !cnt.textContent.trim()) cnt.textContent = '';
+    if (pvDocEl) {
+      pvDocEl.innerHTML = pv.html || '';
+
+    }
+    if (!list) return;
+    list.innerHTML = '';
+    // 把这次勾了哪些检查项记下来：点「完成」要按同一套重跑，
+    // 不然前后条数不一样，会误报「文件在中间被改过」
+    pvState = { issues: pv.issues, file: pv.file || '',
+                checks: Array.isArray(checks) ? checks.slice() : null,
+                dec: pv.issues.map(() => '') };
+    pvCur = -1; pvCurEl = null; pvBase = ''; pvCustom = {}; pvBaseMap = {}; pvPut = {};
+    pvApplied = {}; pvDraft = {};
+    // 预览此刻还是原始样子：先把每条问题所在格的原文记下来。
+    // 不先记的话，一键重排或改过之后再点回这一条，会把改后的字当成"原文"，
+    // 后面「撤销 / 还原」就只能回到改后的样子，回不到最初
+    if (pvDocEl) {
+      pv.issues.forEach(it => {
+        if (!it.anchor) return;
+        const el = pvDocEl.querySelector('[id="' + it.anchor + '"]');
+        if (!el) return;
+        const k = pvKey(it.anchor, it);
+        if (!(k in pvBaseMap)) {
+          pvBaseMap[k] = (pvTargetEl(el, it).innerText || '').replace(/\u00a0/g, ' ');
+        }
+      });
+    }
+    pvEditBar();
+    pv.issues.forEach((it, i) => list.appendChild(pvRow(it, i)));
+    pvFoldOpen = false;
+    list.classList.remove('is-open');
+    pvUpdFold();
+    pvTally();
+    mask.classList.add('is-on');
+    // 打开就落在第一处，省得自己先点一下
+    const first = list.querySelector('.pv-item');
+    if (first) setTimeout(() => { first.click(); pvTblSync(); }, 60);
+  }
+
+  let pvFile = '';
+  let lastPv = null;
+  let pvState = null;          // { issues, file, dec: [] }  dec[i] = 'fix' | 'skip' | ''
+  let pvCur = -1;              // 当前在右边改的是哪一条
+  let pvCurEl = null;          // 那一条对应的预览元素
+  let pvBase = '';             // 当前这块的原文（第一次打开它时的样子）
+  let pvBaseMap = {};          // 锚点 -> 原文：同一段改了几次，都拿最初那份做底
+  let pvPut = {};              // 已经先把自动改法填进预览的条目，别重复填
+  let pvCustom = {};           // i -> { old, new }  用户手工改成的样子
+  let pvApplied = {};          // i -> 1  建议已经填进编辑框，还没点「修改」
+  let pvDraft = {};            // i -> 框里改到一半、还没回车的字；收起再回来接着写
+
+  function pvTally() {
+    if (!pvState) return;
+    const tot = pvState.issues.length;
+    const fix = pvState.dec.filter(d => d === 'fix').length;
+    const skip = pvState.dec.filter(d => d === 'skip').length;
+    const cnt = $('#pv-count');
+    if (cnt) cnt.textContent = trtpl('共 {0} 条 · 已改 {1} · 忽略 {2}', tot, fix, skip);
+  }
+  // 改完之后右侧要跟着变：把那格/那段的字换成改后的样子，
+  // 不然左边写着"已改"、右边还是老文字，看着像没生效
+  function pvPaintOne(i) {
+    if (!pvState || !pvDocEl) return;
+    const it = pvState.issues[i], c = pvCustom[i];
+    if (!it || !c) return;
+    const el = pvDocEl.querySelector('[id="' + it.anchor + '"]');
+    if (!el) return;
+    const cell = pvTargetEl(el, it);
+    const box = c.whole ? el : cell;
+    box.innerText = c.new;
+    box.classList.add('pv-changed');
+    const ed = $('#pv-editbox');
+    if (ed && pvCur === i) ed.textContent = c.new;
+  }
+  function pvPaintBack(i) {
+    if (!pvState || !pvDocEl) return;
+    const it = pvState.issues[i];
+    if (!it) return;
+    const el = pvDocEl.querySelector('[id="' + it.anchor + '"]');
+    if (!el) return;
+    const cell = pvTargetEl(el, it);
+    cell.classList.remove('pv-changed');
+    cell.innerText = pvBaseMap[pvKey(it.anchor, it)] || cell.innerText;
+  }
+  // 收起再打开：右栏还停在原来那一条，框里没回车的字也还在
+  function pvResume() {
+    const mask = $('#pv-mask');
+    if (!mask || !pvState) return;
+    mask.classList.add('is-on');
+    const box = $('#pv-editbox');
+    if (pvCur >= 0 && pvState.issues[pvCur]) {
+      const it = pvState.issues[pvCur];
+      pvJump(it.anchor, $('#pv-list .pv-item[data-i="' + pvCur + '"]'), pvCur);
+    } else {
+      const first = $('#pv-list .pv-item:not(.is-fold)');
+      if (first) first.click();
+    }
+    const b2 = $('#pv-editbox');
+    if (b2 && pvCur >= 0) {
+      const keep = pvDraft[pvCur] !== undefined ? pvDraft[pvCur]
+        : (pvCustom[pvCur] ? pvCustom[pvCur].new : null);
+      if (keep !== null) { b2.textContent = keep; }
+      pvHisReset(b2.innerText);
+    }
+    pvEditBar();
+    pvBoxFit();
+    pvFit();
+  }
+
+  function pvRerender() {
+    const list = $('#pv-list');
+    if (!list || !pvState) return;
+    list.innerHTML = '';
+    pvState.issues.forEach((it, i) => {
+      const row = pvRow(it, i);
+      const d = pvState.dec[i];
+      if (d) {
+        row.classList.toggle('is-fix', d === 'fix');
+        row.classList.toggle('is-skip', d === 'skip');
+        const btn = row.querySelector(`.pv-act button[data-a="${d}"]`);
+        if (btn) btn.classList.add('is-on');
+      }
+      list.appendChild(row);
+    });
+    pvUpdFold();
+    pvTally();
+  }
+
+  // 完成：到这一步才真的写文件
+  async function pvDone() {
+    if (!pvState) return;
+    const picks = [];
+    pvState.dec.forEach((d, i) => {
+      if (d === 'fix' && !pvSeqCovered[i]) picks.push(i);   // 序号那条交给整表补丁
+    });
+    // 一键重排只改了预览，这里连同逐条改动一起落盘
+    const seq = Object.keys(pvSeqPatch).map(t => ({
+      table: +t, rows: (pvSeqPatch[t] && pvSeqPatch[t].rows) || []
+    })).filter(x => x.rows.length);
+    if (!picks.length && !seq.length) {
+      // 一条都没改也照样出副本：点「完成」就是要一份文件，不该被拦下来
+      log('这一条都没挑，照样给你出一份「（已校对）」副本，内容和原件一致', 'l-info');
+    }
+    const src = pvState.file;
+    const isDone = /（已校对）/.test(src);
+    const suf = '（已校对）';
+    const out = isDone ? src : src.replace(/(\.[^.\\/]+)$/, suf + '$1');
+    // 用户自己在右边改过的，按他改的落盘
+    const customs = {};
+    Object.keys(pvCustom).forEach(k => {
+      const i = +k;
+      if (pvState.dec[i] === 'fix') customs[k] = pvCustom[k];
+    });
+    try {
+      const j = await api('/api/proofread-fix', {
+        file: src, out, picks, total: pvState.issues.length, customs, seq,
+        checks: pvState.checks || null,
+      });
+      const r = (j && j.result) || {};
+      log(`完成：改了 ${r.done || 0} 条 → ${r.out || out}${r.note ? '（' + r.note + '）' : ''}`, 'l-ok');
+      if (r.drift) log('这份文件在扫描后有了变化，已按每条的原文逐条对过，对不上的那几条没动', 'l-warn');
+      const covered = Object.keys(pvSeqCovered).length;
+      const left = Math.max(0, pvState.issues.length - picks.length - covered);
+      if (left > 0) log(`另有 ${left} 条按你的选择没动`, 'l-warn');
+      const idle = pvState.issues.filter((_, i) => pvPut[i] && !pvState.dec[i]).length;
+      if (idle > 0) log(`有 ${idle} 条右边已经填好、但没按回车确认，这次没写进去`, 'l-warn');
+      log('原件没动，只多出一份「（已校对）」副本；没按回车确认的条目这次不写进去', 'l-info');
+      pvSeqPatch = {}; pvSeqCovered = {};
+      pvClose();
+      pvState = null; lastPv = null;
+    } catch (err) {
+      log('没写成：' + (err && err.message ? err.message : err), 'l-err');
+    }
+  }
+
+  pvSymInit();
+  {
+    const ub = $('#pv-undo');
+    if (ub) ub.addEventListener('click', pvUndoStep);
+    const rb = $('#pv-redo');
+    if (rb) rb.addEventListener('click', pvRedoStep);
+    const eb = $('#pv-editbox');
+    if (eb) {
+      eb.addEventListener('input', () => { pvSnap(); pvBoxFit(); });
+      eb.addEventListener('paste', () => setTimeout(pvSnap, 0));
+    }
+  }
+  const pvMask = $('#pv-mask');
+  if (pvMask) {
+    // 点蒙层空白处：跟对比面板一样收起来，不关掉
+    pvMask.addEventListener('click', (e) => {
+      if (e.target !== pvMask || !pvState) return;
+      pvClose();                        // 结果留在暂存里，回来还在
+    });
+    const done = $('#pv-done');
+    if (done) done.addEventListener('click', pvDone);
+    const eok = $('#pv-edit-ok');
+    if (eok) eok.addEventListener('click', pvEditOk);
+    // 「还原」＝整份回到最初：清单、右栏、改过/忽略的记录一并清掉
+    const eundo = $('#pv-edit-undo');
+    if (eundo) eundo.addEventListener('click', pvResetAll);
+    const min = $('#pv-min');
+    if (min) min.addEventListener('click', () => {
+      pvClose();                        // 收起，不销毁：点「查看暂存」原样回来
+    });
+    // 右侧那颗「按建议改」跟着内容滚
+    document.addEventListener('scroll', e => {
+      if (e.target && e.target.id === 'pv-doc') { pvPlaceSuggest(); pvTblSync(); }
+    }, true);
+
+    const sug = $('#pv-sug');
+    if (sug) sug.addEventListener('click', () => { if (pvCur >= 0) pvApplySuggest(pvCur); });
+
+    // 导出报告：按界面上这份清单出 Word，处理状态、改后文字都在里面
+    on('#pv-export', 'click', async () => {
+      if (!pvState || !pvState.issues.length) return log('先把校对结果打开，再导出报告', 'l-err');
+      const rows = pvState.issues.map((it, i) => {
+        const c = pvCustom[i];
+        const dec = pvState.dec[i] || '';
+        return {
+          pos: it.pos || '', kind: it.kind || '', snip: it.snip || '',
+          suggest: it.suggest || '', state: dec,
+          after: dec === 'fix' ? ((c && c.new) || it.fix || '') : '',
+        };
+      });
+      const stats = {
+        fix: pvState.dec.filter(d => d === 'fix').length,
+        skip: pvState.dec.filter(d => d === 'skip').length,
+      };
+      try {
+        await run('导出报告', async () => {
+          const j = await api('/api/proofread-report', { file: pvState.file, rows, stats });
+          toast('报告已导出');
+          return `校对报告：${j.out}`;
+        });
+      } catch (err) {
+        log('报告没导出来：' + (err && err.message ? err.message : err), 'l-err');
+      }
+    });
+
+    // 一键重排序号：只把右栏预览里那张表的序号顺好，不生成文件；
+    // 点「完成」时才跟别的改动一起写进「（已校对）」副本
+    on('#pv-seqfix', 'click', async () => {
+      const src = (pvState && pvState.file) || (lastPv && lastPv.file) || '';
+      if (!src) return log('先点「开始校对/对比」校对一份文件', 'l-err');
+      // 目标表：刚点过哪条就是哪条所在的表；没点过就看右栏当前滚到哪张
+      const cur = (pvState && pvCur >= 0) ? (pvState.issues[pvCur] || null) : null;
+      let tb = 0;
+      if (Date.now() - pvTblPinnedAt < 1200 && pvTblNow) tb = pvTblNow;
+      else tb = pvTblFromView() || pvTblNow || ((cur && cur.loc && cur.loc.table) || 0);
+      if (!tb) {
+        return log('先点左边一条表格里的问题（右栏跳到那张表），再点「一键重排序号」', 'l-err');
+      }
+      await run('排序号', async () => {
+        const j = await api('/api/seq-plan', { file: src, table: tb });
+        const rows = (j.tables && j.tables[0] && j.tables[0].rows) || [];
+        if (!rows.length) return log(trtpl('第 {0} 张表的序号本来就顺，没有要改的', tb), 'l-info');
+        // 直接在预览里改那一格，文件一个字都不动
+        let painted = 0;
+        rows.forEach(r => {
+          const cell = pvSeqCell(r);
+          if (!cell) return;
+          cell.textContent = r.new;
+          cell.classList.add('pv-changed');
+          painted++;
+        });
+        const prev = pvSeqPatch[tb] || { rows: [] };
+        // 同一行重排两次就覆盖，别在补丁里堆两份
+        const keep = prev.rows.filter(x => !rows.some(r => r.para === x.para));
+        pvSeqPatch[tb] = { rows: keep.concat(rows) };
+        // 这张表里的序号问题已经被整表顺号管了：清单里也记成处理过，
+        // 免得左边还挂着几条"没改"。落盘只走 seq 补丁，不重复写。
+        pvState.issues.forEach((it, i) => {
+          const l2 = it.loc || {};
+          if (+l2.table !== +tb) return;
+          if (!/序号|Numbering/i.test(it.kind || '')) return;
+          pvState.dec[i] = 'fix';
+          pvSeqCovered[i] = true;
+        });
+        pvRerender(); pvUpdFold(); pvTally();
+        // 顺号之后，之前那些条目的撤销顺序接不上了：清掉，免得撤到别的条目上
+        pvUndoStack = []; pvRedoStack = [];
+        log(painted < rows.length
+          ? trtpl('已在右栏把第 {0} 张表的 {1} 行序号顺好（另有 {2} 行没在预览里对上）；点「完成」才写进文件',
+                  tb, painted, rows.length - painted)
+          : trtpl('已在右栏把第 {0} 张表的 {1} 行序号顺好；点「完成」才写进文件', tb, painted), 'l-ok');
+        return j.log;
+      });
+    });
+
+    const pvDoc = $('#pv-editbox');
+    if (pvDoc) pvDoc.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        pvEditOk();
+      }
+    });
+    // 换了文件，上一份的结果就作废：面板收掉，小条也收起
+    document.addEventListener('input', e => {
+      if (!e.target || e.target.id !== 'cp-a') return;
+      // 选择栏空了，对比结果就没有对象了：面板和右下角气泡一并收掉
+      if (!String(e.target.value || '').trim() && cvState) cvClose();
+      pvClose();
+      pvState = null; lastPv = null;
+    });
+    const reopen = $('#cp-reopen');
+    if (reopen) reopen.addEventListener('click', () => {
+      // 暂存还在就原样展开，重建一遍会把改到一半的条目全清掉
+      if (pvState) {
+        pvResume();
+        return;
+      }
+      if (cvState) {
+        cvResume();
+        return;
+      }
+      if (lastPv && lastPv.issues && lastPv.issues.length) pvOpen(lastPv, lastPv.checks);
+      else log('还没有暂存的东西：先点「开始校对/对比」跑一遍，改到一半收起也不会丢', 'l-err');
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && pvMask.classList.contains('is-on')) pvClose();
+    });
+  }
+
+  /* ---------- 帮助面板 ---------- */
+  const HELP_DATA = [
+    [
+      "先看这儿",
+      [
+        [
+          "这个工具能干什么",
+          "把零散的办公杂活收在一个窗口里：校对错别字和标点、比两个文件的差异、给扫描件量装订留白、把整页图片按版式分组、批量改名和建文件夹、删文件和表格行列、合并文档、表格互填与回填、格式转换与转 PDF、压缩解压、加密保险柜、文件夹扫描、清理维护。用完直接关，不装服务，不注册。"
+        ],
+        [
+          "装在什么系统上能用",
+          "Windows 7 SP1 及以上都能用：Win7 和 Server 2008 R2 请用文件名里带 win7 的包，其余 Windows 版本用普通包。Linux x86_64 用 .run 安装包，龙芯 LoongArch64 用 .deb 安装包。绿色包解开就能用，配置和日志都写在程序自己的目录里，换电脑拷走整个文件夹即可。"
+        ],
+        [
+          "文件会不会传到网上",
+          "不会。校对、对比、装订检测、格式转换、压缩解压全在这台电脑上算，断网也一样用。程序不会主动连接互联网，也不做联网的更新检查，文件不出这台电脑。"
+        ],
+        [
+          "生成的东西存在哪",
+          "统一放在「设置 → 输出位置」那个文件夹，各页面不再单独问存到哪。产物都是新的一份，名字带「（已校对）」「（已排序号）」「（合并）」这类后缀，原文件一个字都不动。"
+        ],
+        [
+          "怎么知道它正在干什么",
+          "窗口底部那行「运行记录」是实时进度和结果。点右上角「后台」能看到更细的过程，包括每一步调了什么，Esc 关掉。跑到一半想停，按弹窗里的取消即可，已经写完的文件不会回滚。"
+        ],
+        [
+          "快捷键",
+          "Esc 关掉当前弹窗，F1 打开这个帮助。校对面板里：回车＝提交修改，Shift+回车＝在框里换行，Ctrl+Z 撤销，Ctrl+Shift+Z 恢复。列表、搜索框、改名预览里按 ↑↓ 可以在条目之间连着走，改名预览里双击可全选一条。"
+        ],
+        [
+          "文件怎么放进去",
+          "三种都行：直接把文件或文件夹拖进窗口；点旁边的「选择文件」「选文件夹」；或者把路径粘进地址框（多个路径用换行分开）。拖文件夹时，功能支持文件夹就直接接，不支持会提示你先选里面的文件。"
+        ],
+        [
+          "弄坏了怎么恢复",
+          "原文件全程只读，改出来的都是副本，所以最坏情况是删掉产物重跑一遍。删错的东西先在中转站里，确认前都能拿回来；确认删除时进系统回收站，还能再还原。设置里还有「清理维护」，只清本程序自己的临时残留和空文件夹。"
+        ]
+      ]
+    ],
+    [
+      "批量处理",
+      [
+        [
+          "几份文档怎么合成一份",
+          "「批量处理 → 合并文档」，把要合的文件一起拖进来（同类型最好），按住左边的 ⋮⋮ 拖动排顺序，选合并后的格式（Word / Excel / PPT / PDF / 文本），点「合并」。生成的是一份新文件，原来的几份都不动。"
+        ],
+        [
+          "合并的顺序按什么算",
+          "默认按你放进列表的先后，拖 ⋮⋮ 可以改；也可以点列表上方按文件名排序。合并按从上到下的顺序拼接，第一份的页面设置（纸张、页边距）通常决定整份的样子。"
+        ],
+        [
+          "不同格式能不能混着合",
+          "能，但只能搬得动的内容：文字、表格这些会按顺序拼进去，图片和复杂版式以第一份为准。要版式整齐，建议先转成同一种格式再合。"
+        ],
+        [
+          "改名模板怎么写",
+          "「批量处理 → 批量改名」，把文件加进来，在模板框里写新名字，用占位符自动编号：原名、序号、日期、扩展名都能插进去。右边会一行行预览改完的样子，不满意就改模板，预览跟着变。"
+        ],
+        [
+          "顺序怎么调、单条怎么改",
+          "按住条目左边的 ⋮⋮ 可以拖动换位置，序号会跟着重排。想单独改某一条，双击它的名字直接编辑，回车确认；按 Tab 或 ↓ 可以连着改下一条。末尾的 × 是把这条从列表里剔掉，不动文件。"
+        ],
+        [
+          "改完能撤回吗",
+          "能。执行完在结果里点「撤销改名」，最近一次改名会按记录倒回去，包括编号顺序。改过很多轮以后只能回退最后一轮，重要文件建议先试跑一小批。"
+        ],
+        [
+          "拿一张表当名单改名",
+          "在改名页选「按名单改名」，把 Excel 或文本名单放进去，选哪一列是新名字，预览确认后执行。名单行数和文件数不一样会提示，不会自己猜着配。"
+        ],
+        [
+          "一次建一批文件夹",
+          "「批量处理 → 批量建文件夹」，选父目录，一行写一个名字，或者写一个模板加数量（序号可放开头、中间、末尾）。先看预览，重名的会标出来并被跳过，确认后创建。"
+        ],
+        [
+          "文件、文件夹怎么删",
+          "把要删的拖到右上角「中转站」或直接拖进窗口，列表里核对一遍，点确认才真删。删除先进系统回收站，误删可以还原；中转站里点「清除列表」只是清空待删清单，不代表已删。"
+        ],
+        [
+          "文档里的表格行、列怎么删",
+          "在「批量删除」里选文档类型，写清楚删哪里：例如「表2.序号3」删第 2 张表序号为 3 的那一行，或者用区域写法删一段。可以先预览命中的行，确认后生成一份副本，原件不动。Word 表格有合并单元格时，按合并后的实际行算。"
+        ]
+      ]
+    ],
+    [
+      "加密保险柜",
+      [
+        [
+          "文件怎么锁进去",
+          "「加密保险柜」里把文件加进来，设一个密码（建议再记下恢复码），点锁定，生成一个加密柜文件。柜子可以随便拷走，只有密码或恢复码能打开。"
+        ],
+        [
+          "怎么拿出来、密码忘了怎么办",
+          "选中柜子输入密码解锁，文件会按原来的名字解出来。密码和恢复码都丢了就打不开，没有后门，也没有客服能帮你要回来——设密码时务必把恢复码抄在别处。"
+        ]
+      ]
+    ],
+    [
+      "压缩解压",
+      [
+        [
+          "怎么压缩",
+          "把文件或文件夹拖进「压缩解压」，选 zip 或 7z，需要的话设密码、分卷大小，点开始。产物默认沿用第一个文件的名字。"
+        ],
+        [
+          "怎么解压",
+          "把压缩包丢进去，先看包里的清单，可以只勾其中几个再解。加密包会先问密码，密码不对不会解开半个文件。解压默认放到压缩包旁边新建的文件夹里。"
+        ],
+        [
+          "rar 为什么只能解不能压",
+          "rar 的压缩算法不开放，程序里带的是解压库，所以能解 rar 但不能生成 rar。要打 rar 请装 WinRAR；打 zip 和 7z 不需要装任何东西。"
+        ]
+      ]
+    ],
+    [
+      "格式转换",
+      [
+        [
+          "什么能转成什么",
+          "把文件丢进「格式转换」，右边会按它实际是什么类型列出可选项：PDF 转图片 / 纯文本 / Word / 表格，图片转图片（含 iPhone 的 HEIC），图片合成 PDF，Word、表格、PPT 转 PDF，表格转 CSV，文本转 Word，音乐换格式。列出来的就是能做的，没列的不硬做。"
+        ],
+        [
+          "PDF 转 Word 为什么版式会变",
+          "PDF 本身没有段落和表格结构，只有一行行摆好位置的文字。转出来的 Word 是把文字重新排进段落，字体、行距、分栏都可能变；扫描件要先做文字识别才有文字。要求版式一模一样时，别用转 Word，直接用 PDF。"
+        ],
+        [
+          "老格式和 WPS 格式怎么办",
+          ".doc、.wps、.wpt、.et、.ett、.dps 这些可以直接拖进来。Windows 上会先借用本机的 WPS 或 Office 转一份临时文件再处理，没有就退到 LibreOffice；临时文件用完即删，原文件不动。"
+        ]
+      ]
+    ],
+    [
+      "文字识别",
+      [
+        [
+          "图片里的字怎么取出来",
+          "「文字识别」里加图片或 PDF（可以多张），选识别语言（中文、英文、中英混排），点开始。结果按页给出，可以复制，也可以存成 txt。"
+        ],
+        [
+          "表格能还原成表格吗",
+          "能，识别到表格线时会按行列还原；表格线不清楚、单元格里有换行的，行列可能串，出来以后核对一遍再拿去用。"
+        ],
+        [
+          "识别不准怎么办",
+          "清晰、正的扫描件最准；手机斜着拍的、光照不均的、字很小的会差一些。可以先旋转摆正、调高对比度再识别；非常重要的内容建议人工过一遍，别直接当定稿。"
+        ]
+      ]
+    ],
+    [
+      "图片分组",
+      [
+        [
+          "按什么分组",
+          "只看版式，不认字：每组第一页（表头那一页）长得像一个模子，续页是另一种样子。程序用表格线位置、顶部标题墨迹、整幅版式轮廓三条线索互相印证，再决定在哪里切组。卷内目录、公文合同、票据证书、连续书页都能分。"
+        ],
+        [
+          "PDF 怎么算",
+          "单页 PDF 当成一张整页图参与分组，分组后改名改的是这个 PDF 的文件名；多页 PDF 请先到「拆分文件」拆成一页一份再来。"
+        ],
+        [
+          "分错了怎么改",
+          "结果页可以先把分组的边界拖一下，或者把某张图拖到别的组、合并两组。确认之后再改名，改名规则是「组名_页序」，比如 1、1_1、1_2，主名永远排在前面，张数过 9 会补零。"
+        ]
+      ]
+    ],
+    [
+      "拆分文件",
+      [
+        [
+          "按什么拆",
+          "PDF 按页拆；Word 可以按分页符、按标题或按固定段数拆；表格按行数或按某一列的值拆。选好规则先看预览，确认每一份从哪开始到哪结束。"
+        ],
+        [
+          "拆出来怎么命名",
+          "默认是「原名_序号」，序号补零保证排序不乱；也可以带上每份的标题。拆出来的文件放在原文件旁边的子文件夹里。"
+        ]
+      ]
+    ],
+    [
+      "表格互填 / 回填",
+      [
+        [
+          "互填怎么用",
+          "选目标表和来源表，程序按表头名字把来源的列填进目标对应的列，表头写法不同（姓名 / 员工姓名）也能对上。先看预览里哪一列对哪一列，没问题再写出新的一份。"
+        ],
+        [
+          "回填怎么用",
+          "把 Word 里合并过的表格（一格横跨几行那种）放进来，程序按合并关系还原成规整的 Excel：一行一条记录，合并单元格的值向下填满。多张表可以拼成一张，每张表名前加一列来源。"
+        ]
+      ]
+    ],
+    [
+      "校对 / 对比",
+      [
+        [
+          "校对怎么做",
+          "「校对 / 对比」里把文件放进第一个框，第二个框留空；勾要查的项目（标点、序号、空缺、格式、日期负数、易错词、一致性），点「开始校对/对比」。几秒后弹出面板，左边一条条列问题。"
+        ],
+        [
+          "右边那一块怎么用",
+          "点左边任意一条，右边就滚到那一处并标黄，出错的那一格可以直接改字。改完按回车（或点「修改」）这条就算处理了，右栏立刻显示改后的文字。一个字都没动就按回车，按「忽略」记，收进折叠条、接着看下一条；走到最后一条就停住，不会绕回第一条。"
+        ],
+        [
+          "面板上的按钮各管什么",
+          "「修改」提交这一条的改动；条目右上角的 × 是「这条不用改」，标成忽略并自动跳到下一条；「撤销」把当前这条退回没处理，「恢复」把刚撤掉的那条拾回来；「还原」是整份回到刚校对完的样子，清单和右栏一起清空；「一键重排序号」按行序把表里的序号顺成连续；「导出报告」按当前清单出一份 docx；「完成」才真正写文件；「收起」把面板关小但状态留着，「查看暂存」能原样回来。"
+        ],
+        [
+          "改完的字什么时候写进文件",
+          "点「完成」才写。写的时候生成一份「（已校对）」副本，手改的字按原来那一段的格式写回去，加粗、斜体、字号都跟着，原文件不动。中途收起、最小化、切页面，回来内容都还在。"
+        ],
+        [
+          "这条不想改",
+          "点条目右上角的 ×，标成忽略，自动跳到下一条。处理过的条目（改完的和忽略的）都收进列表顶上的折叠条，不再占列表；想重看就点折叠条展开。忽略只影响报告和计数，原文件一个字不动。"
+        ],
+        [
+          "撤销、恢复、还原差在哪",
+          "「撤销」针对当前这一条：把它从已处理退回没处理，右栏回到原文，清单也回到待处理，并滚回这一条。「恢复」是撤销的反向，把刚撤掉的那一条连同改后的文字一起拾回来。「还原」是整份重来：所有改过的、忽略的都清掉，清单和右栏回到刚校对完的样子。"
+        ],
+        [
+          "序号那几条在说什么",
+          "「缺号」是中间跳过去了；「重号」是两条一个号；「回退到 1」是又从 1 开始。从 1 重新开始时，如果前面正好是新表、新标题或空行，算新的一段，不提示；否则会让你核对是不是漏了。"
+        ],
+        [
+          "一键重排序号会顺哪张表",
+          "先点中那条断号的问题，再点面板顶上的「一键重排序号」，只顺它所在的那张表；没点中哪条就是整份文件里的表都顺一遍。只动序号那一列，别的字和格式不碰，结果是新的一份「（已排序号）」。"
+        ],
+        [
+          "导出报告里有什么",
+          "七列：序号、位置、类型、原文、建议、处理、改后；页首写明共几条、已改几条、忽略几条。导的是当前这份清单（筛过、排过序的都算），另存成「（校对报告）」，原件不动。"
+        ],
+        [
+          "对比怎么用",
+          "第一个框放原稿，第二个框放改后那份，点「开始校对/对比」。左边列差异，右边上下两栏对照原文，点一条两栏一起滚到同一处。对比只读，不生成任何文件，也不改原件；只在这一侧出现的内容，另一栏会写「这一处右侧没有」。"
+        ],
+        [
+          "校对查不出来的东西",
+          "它按规则查字面：标点、序号、空格、日期、单位、配对符号、易错词、前后一致性。事实对不对、逻辑通不通、语气合不合适，这些要靠人。专用名词和行业术语如果被误报，可以加进忽略，别硬改。"
+        ]
+      ]
+    ],
+    [
+      "装订检测",
+      [
+        [
+          "怎么检测",
+          "「装订检测」里把扫描件、照片、整份 PDF 或者整个文件夹放进去，选页间距档位和装订方向，点「开始检测」。左边逐页列出不够的，右边看大图。"
+        ],
+        [
+          "量的是什么",
+          "从装订那一侧的纸边往里量，到第一处墨迹为止的空白有多少毫米，再和你要的标准比。够了标绿，不够标红并写出差多少；两条线会画在图上，一条是要的标准，一条是实际量到的。"
+        ],
+        [
+          "三档页间距怎么选",
+          "小 15 mm、中 20 mm、大 25 mm，也可以自己填。按你实际装订方式选：胶装一般要留得多，骑马钉和活页可以少一些。同一批稿子用同一个标准，结论才好比。"
+        ],
+        [
+          "严格和宽松差在哪",
+          "严格：标准范围内只要有一点墨迹就算不够。宽松：该范围内非白像素占比低于你填的百分比（默认 0.5%）就放过，适合带装订孔、扫描噪点、手写划痕的稿子。拿不准时先用严格跑一遍，再看误报。"
+        ],
+        [
+          "为什么一次只看一边",
+          "装订只吃一条边。左边装订就只看左边，右边同时有内容也不算不合格；上下装订同理。要两边都保证，就分两次跑。"
+        ],
+        [
+          "结果怎么带走",
+          "右边「导出 Excel」导的是正在看的这份清单：筛过、排过序的都算，A 列序号、B 列名称、C 列结论。整个文件夹丢进来时，表头会写上文件夹名。"
+        ]
+      ]
+    ],
+    [
+      "文件夹扫描",
+      [
+        [
+          "扫描能看出什么",
+          "选一个目录，程序列出里面的文件数、占用大小、按类型分布，以及重复文件和空文件夹。适合先看清一个盘或一个项目文件夹到底被什么占着，再决定删什么。"
+        ],
+        [
+          "会不会误删",
+          "扫描本身只读，不动任何文件。要删得你自己在中转站里确认；程序也不会去扫系统盘根目录这类位置，避免手滑。"
+        ]
+      ]
+    ],
+    [
+      "设置与维护",
+      [
+        [
+          "输出位置",
+          "所有产物的落点都在「设置 → 输出位置」，点一下能直接跳到那个文件夹。换位置只影响以后生成的，已经生成的不动。"
+        ],
+        [
+          "界面语言",
+          "右上角的地球按钮切中文 / English，切完整个界面和生成的文件名都跟着变，不用重启。"
+        ],
+        [
+          "外观",
+          "设置里可以跟系统深浅色，也可以手动固定浅色或深色。窗口大小、最近文件夹这些也会记住。"
+        ],
+        [
+          "清理维护",
+          "只扫你选的目录，找本程序留下的临时残留和空文件夹，列出来让你确认，确认后进回收站，能还原。不碰系统文件，也不做「一键全盘清理」这种事。"
+        ],
+        [
+          "回收站和中转站",
+          "中转站是待删清单：东西拖进去还没删，点确认才删。删除先进系统回收站，误删去系统回收站还原。中转站的「清除列表」只是把清单清空，不删文件。"
+        ],
+        [
+          "环境自检",
+          "侧栏的「环境自检」会查运行时、字体、图片引擎、压缩工具、Office/WPS 借用情况这些，哪一项缺了会写清楚，方便判断某个功能为什么用不了。"
+        ]
+      ]
+    ],
+    [
+      "出问题怎么办",
+      [
+        [
+          "双击没反应、只有白窗口",
+          "先看程序目录里的 boot.log，最后几行通常写着卡在哪一步。Win7 和 Server 2008 R2 请确认用的是文件名带 win7 的包，普通包在 Win7 上起不来。仍然打不开时，把 boot.log 最后二十行发我。"
+        ],
+        [
+          "提示读不到磁盘路径",
+          "说明现在打开的是浏览器窗口，不是应用窗口。浏览器出于安全拿不到本地路径，拖文件请在应用窗口里拖，或者用「选择文件」按钮。"
+        ],
+        [
+          "一批文件跑到一半失败",
+          "看运行记录里第一条红色的。最常见是某个文件正被 Word 或 Excel 打开着，关掉那个文件再跑一次；其次是文件在移动硬盘或网络盘上掉线，拷到本地再试。"
+        ],
+        [
+          "很慢",
+          "校对和装订检测都是多线程，几百页一般十几秒。特别慢先看文件是不是在网络盘上、扫描分辨率是不是特别大（600 dpi 的彩扫会比 200 dpi 慢好几倍），必要时先压一下图片再来。"
+        ],
+        [
+          "提示 No module named 'docx'",
+          "这是 2.3 之前的包缺了 Word 读写库。换 2.3 及以后的安装包即可，不用装 Python，也不用装 Office。"
+        ],
+        [
+          "界面变成了英文 / 想换回来",
+          "右上角地球按钮切换，切完立即生效。切到英文后，生成的文件名也会是英文，方便发给别人。"
+        ]
+      ]
+    ]
+  ];
+
+  let helpCat = 0;
+
+  function helpRender() {
+    const nav = $('#help-nav'), doc = $('#help-doc');
+    if (!nav || !doc) return;
+    nav.innerHTML = '';
+    HELP_DATA.forEach((g, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = trText(g[0]);
+      if (i === helpCat) b.className = 'is-on';
+      b.addEventListener('click', () => { helpCat = i; helpRender(); });
+      nav.appendChild(b);
+    });
+    const g = HELP_DATA[helpCat] || HELP_DATA[0];
+    const dl = document.createElement('dl');
+    let html = '<h4>' + trText(g[0]) + '</h4>';
+    // 小标题一行一句，正文单独一段：扫一眼就知道这条讲什么，不用整段读
+    g[1].forEach(qa => {
+      html += '<h5>' + trText(qa[0]) + '</h5><p>' + trText(qa[1]) + '</p>';
+    });
+    doc.innerHTML = html;
+    doc.scrollTop = 0;
+  }
+
+  function helpOpen(on) {
+    const m = $('#help-mask');
+    if (!m) return;
+    if (on) { helpRender(); m.classList.add('is-on'); }
+    else m.classList.remove('is-on');
+  }
+
+  const helpBtn = $('#btn-help');
+  if (helpBtn) helpBtn.addEventListener('click', () => helpOpen(true));
+  const helpX = $('#help-x');
+  if (helpX) helpX.addEventListener('click', () => helpOpen(false));
+  const helpMask = $('#help-mask');
+  if (helpMask) helpMask.addEventListener('click', e => { if (e.target === helpMask) helpOpen(false); });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'F1') { e.preventDefault(); helpOpen(true); }
+    else if (e.key === 'Escape' && helpMask && helpMask.classList.contains('is-on')) helpOpen(false);
   });
 
   /* ---------- 文件夹扫描 ---------- */
@@ -1623,6 +4506,109 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       if (ob) ob.disabled = !scanReport;
       return j.report ? `报告已生成：${j.report}` : '扫描完成';
     }).finally(() => { scanBusy = false; });
+  });
+
+  /* ---------- 清理维护（设置页） ---------- */
+  let clPreview = { junk_files: [], empty_dirs: [] };
+
+  function clWhat() {
+    const w = [];
+    if ($('#cl-what-junk') && $('#cl-what-junk').checked) w.push('junk');
+    if ($('#cl-what-empty') && $('#cl-what-empty').checked) w.push('empty');
+    return w;
+  }
+
+  function clIsRoot(p) {
+    return /^[A-Za-z]:[\\/]?$/.test(p) || p === '/' || p === '\\';
+  }
+  function clGuard() {
+    const path = ($('#cl-path') && $('#cl-path').value.trim()) || '';
+    if (!path) { log('先选一个文件夹', 'l-err'); return null; }
+    if (clIsRoot(path)) { log('不允许扫描整个盘或根目录，请选一个具体的文件夹', 'l-err'); return null; }
+    if (!clWhat().length) { log('至少勾选一类要清理', 'l-err'); return null; }
+    return path;
+  }
+
+  function clRenderPreview(j) {
+    const hold = $('#cl-hold'), out = $('#cl-out');
+    if (!out) return;
+    clPreview = j || { junk_files: [], empty_dirs: [] };
+    const junk = clPreview.junk_files || [];
+    const empty = clPreview.empty_dirs || [];
+    const jsum = (clPreview.summary && clPreview.summary.junk) || junk.length;
+    const esum = (clPreview.summary && clPreview.summary.empty) || empty.length;
+    if (hold) hold.hidden = !!(jsum || esum);
+    out.hidden = !(jsum || esum);
+    out.innerHTML = '';
+    const group = (title, list, total) => {
+      if (!total) return;
+      const g = document.createElement('div');
+      g.className = 'cl-group';
+      const h = document.createElement('div');
+      h.className = 'cl-group-head';
+      h.textContent = `${title} · ${total}`;
+      g.appendChild(h);
+      list.slice(0, 3).forEach(x => {
+        const row = document.createElement('div');
+        row.className = 'cl-row';
+        row.textContent = x.name;
+        row.title = x.path;
+        g.appendChild(row);
+      });
+      if (total > list.length) {
+        const more = document.createElement('div');
+        more.className = 'cl-row dim';
+        more.textContent = `… 其余 ${total - list.length} 项`;
+        g.appendChild(more);
+      }
+      out.appendChild(g);
+    };
+    group('临时残留', junk, jsum);
+    group('空文件夹', empty, esum);
+  }
+
+  on('[data-run="clean-preview"]', 'click', async () => {
+    const path = clGuard();
+    if (!path) return;
+    await run('清理预览', async () => {
+      const j = await api('/api/clean/preview', { path, what: clWhat().join(',') });
+      clRenderPreview(j);
+      const n = (j.summary && (j.summary.junk + j.summary.empty)) || 0;
+      return n ? `命中 ${n} 项，确认后才进回收站` : '这个文件夹没有可清理项';
+    });
+  });
+
+  on('[data-run="clean"]', 'click', async () => {
+    const path = clGuard();
+    if (!path) return;
+    const what = clWhat().join(',');
+    try {
+      await api('/api/clean/start', { path, what });
+    } catch (e) {
+      log(String(e.message || e), 'l-err');
+      return;
+    }
+    // 进度直接写在运行记录里：共多少项、已清理多少项，数字一直动
+    let p = null;
+    for (;;) {
+      await new Promise(r => setTimeout(r, 280));
+      try { p = await api('/api/clean/progress'); } catch { continue; }
+      if (p.error) { logLiveDone(`清理没做成：${p.error}`); return; }
+      if (p.stage === 'scan') {
+        logLive(`清理维护：正在统计可清理项（已扫 ${p.seen} 个文件夹）`);
+      } else {
+        const tail = p.name ? ` · 正在处理 ${p.name}` : '';
+        logLive(`清理维护：共 ${p.total} 项，已清理 ${p.done} 项${tail}`);
+      }
+      if (!p.running) break;
+    }
+    logLiveDone(`清理完成：清走 ${p.cleaned} 项` + (p.skip ? `，跳过 ${p.skip} 项` : '') +
+                '（都在回收站，能还原）');
+    try {
+      const pv = await api('/api/clean/preview', { path, what });
+      clRenderPreview(pv);
+    } catch {}
+    toast(`清理完成：${p.cleaned} 项` + (p.skip ? `（跳过 ${p.skip}）` : ''));
   });
 
   function scanStats(text) {
@@ -1771,22 +4757,6 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
 
   // 拖动换顺序：立刻在界面上挪，同时把顺序记下来重算序号
-  function moveRow(from, to) {
-    if (from < 0 || from === to || from >= rnRows.length) return;
-    const row = rnRows.splice(from, 1)[0];
-    rnRows.splice(to > from ? to - 1 : to, 0, row);
-    rnManual = rnRows.map(r => r.path);
-    if (rnSort) rnSort.value = 'manual';
-    const ul = rnList;
-    if (ul) {
-      const lis = [...ul.querySelectorAll('li')];
-      ul.innerHTML = '';
-      rnRows.forEach((_, i) => { if (lis[i]) ul.appendChild(lis[i]); });
-      [...ul.querySelectorAll('li')].forEach((li, i) => { li.dataset.i = String(i); });
-    }
-    invalidate();                  // 序号要跟着新顺序重算
-  }
-
   /* 改名预览：按住左边 ⋮⋮ 拖。指针事件实现，宿主抢不了 */
   pointerSort($('#rn-list'), {
     handle: '.grip',
@@ -1868,11 +4838,6 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   /* 老接口留着：数组跟着换，换完调 after 重画 */
   function sortableList(ul, arr, after) {
     pointerSort(ul, { arr: () => arr, after });
-  }
-
-  function clearDropMarks() {
-    if (!rnList) return;
-    rnList.querySelectorAll('li').forEach(li => li.classList.remove('drop-before', 'drop-after'));
   }
 
   function invalidate() {
@@ -2026,8 +4991,22 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       previewStats();
     };
     inp.addEventListener('input', check);
+    // 双击这条名字：整名全选（蓝底），直接打字就覆盖
+    inp.addEventListener('dblclick', () => { inp.focus(); inp.select(); });
+    // Tab / ↓ 跳下一条并全选，↑ 跳上一条并全选；纯键盘连着改
+    function moveNeighbor(dir) {
+      const lis = Array.from(rnList ? rnList.querySelectorAll('li[data-i]') : []);
+      const cur = lis.indexOf(li);
+      let n = cur + dir;
+      while (n >= 0 && n < lis.length && lis[n].classList.contains('off')) n += dir;
+      if (n < 0 || n >= lis.length) { inp.blur(); return; }
+      const t = lis[n].querySelector('.newname');
+      if (t) { t.focus(); t.select(); }
+    }
     inp.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { inp.blur(); e.preventDefault(); }
+      else if (e.key === 'Tab' || e.key === 'ArrowDown') { e.preventDefault(); moveNeighbor(1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); moveNeighbor(-1); }
     });
 
     const m = document.createElement('span');
@@ -2250,7 +5229,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       }
       await refreshPreview();
       return j.log;
-    });
+    }, { toast: true });
   });
 
   /* 名单：拖一个表格进来，指定从哪个单元格读到哪个单元格 */
@@ -2375,25 +5354,6 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   /* ---------- 批量建文件夹 ---------- */
 
-  const mkNames = $('#mk-names');
-  const mkCount = $('#mk-count');
-
-  function countNames() {
-    if (!mkNames || !mkCount) return;
-    const lines = mkNames.value.split('\n').map(x => x.trim()).filter(Boolean);
-    let n = 0, hasRange = false;
-    for (const l of lines) {
-      const m = l.match(/\{(\d+)\s*-\s*(\d+)\}/);
-      if (m) {
-        hasRange = true;
-        const a = +m[1], b = +m[2];
-        n += b >= a ? (b - a + 1) : 1;
-      } else n += 1;
-    }
-    mkCount.textContent = n ? `会建 ${n} 个${hasRange ? '（含展开的序号）' : ''}` : '';
-  }
-  on(mkNames, 'input', countNames);
-
   /* ---------- 批量建文件夹：给个名字和数量就行 ---------- */
 
   let mkNames2 = [];        // 从表格读出来的名单
@@ -2458,7 +5418,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const count = Math.max(1, Math.min(999, Number(($('#mk-num') && $('#mk-num').value) || 1)));
     const hint = $('#mk-count');
     if (!hint) return;
-    if (!base) { hint.textContent = '填个名字，比如「现场照片」'; return; }
+    if (!base) { hint.textContent = '先填个名字'; return; }
     const o = mkOpts();
     const list = buildSeries(base, count, o.style, o.digits, mkTpl());
     hint.textContent = `会建 ${count} 个：${list.slice(0, 3).join('、')}${count > 3 ? ' …… ' + list[list.length - 1] : ''}`;
@@ -2516,7 +5476,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (!base) return log('先填文件夹名', 'l-err');
     const o = mkOpts();
     const names = buildSeries(base, count, o.style, o.digits, mkTpl()).join('\n');
-    await run('建文件夹', async () => (await api('/api/mkdirs', { parent, names })).log);
+    await run('建文件夹', async () => (await api('/api/mkdirs', { parent, names })).log, { toast: true });
   });
 
   /* 名单模式：拖一个表格进来，按第一列建 */
@@ -2594,7 +5554,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (!parent) return log('先选个上级文件夹', 'l-err');
     if (!mkNames2.length) return;
     const names = mkNames2.join('\n');
-    await run('建文件夹', async () => (await api('/api/mkdirs', { parent, names })).log);
+    await run('建文件夹', async () => (await api('/api/mkdirs', { parent, names })).log, { toast: true });
   });
   renderMkList();
   mkPreview();
@@ -2705,13 +5665,6 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
 
   /* 拖进来就解，不先问一句：解到包旁边，原包不动，有密码才弹密码框 */
-  async function quickExtractInDrop(arcs) {
-    if ($('#uz-paths')) $('#uz-paths').value = arcs.join('\n');
-    // 拖拽即解同样尊重“解完保留压缩包”勾选；默认勾选，原包不动。
-    const keep = !!($('#uz-keep') && $('#uz-keep').checked);
-    await extractNow(arcs, null, keep);
-  }
-
   on('[data-run="extract"]', 'click', async () => {
     const raw = ($('#uz-paths') && $('#uz-paths').value.trim()) || '';
     if (!raw) return log('先选压缩包', 'l-err');
@@ -2772,7 +5725,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       const j = await api('/api/vault', {
         paths,
         password: pw,
-        container: ($('#v-box') && $('#v-box').value.trim()) || '',
+        // 柜子放哪不在这页问：不传就放到源文件旁边、同名 .fvault
         wipe: !!($('#v-wipe') && $('#v-wipe').checked),
       });
       const box = $('#v-rec'), code = $('#v-rec-code');
@@ -2792,7 +5745,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         `密码=${_typed0 ? '已填' : '空'}`, 'l-dim');
     if (!box) return log('先选柜子文件', 'l-err');
     const rec = ($('#vo-rec') && $('#vo-rec').value.trim()) || '';
-    const out = ($('#vo-out') && $('#vo-out').value.trim()) || null;
+    const out = ST.out || null;   // 解到哪跟设置走，没设就放到柜子旁边
     const typed = ($('#vo-pw') && $('#vo-pw').value) || '';
 
     // 用了恢复码，或者已经在框里填了密码：直接开
@@ -2883,7 +5836,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   on('[data-run="ocr"]', 'click', async () => {
     if (!ocPaths.length) return log('先把要识别的图片加进来', 'l-err');
-    const save = ($('#oc-save') && $('#oc-save').value.trim()) || '';
+    // 存哪儿统一跟「设置 → 导出文件夹」走，页面上不再单独摆一个框
+    const save = ST.out || '';
     const mode = ($('#oc-mode') && $('#oc-mode').value) || 'text';
     const card = $('#oc-result-card');
     const ta = $('#oc-result');
@@ -2902,6 +5856,250 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       return j.log;
     }, { silent: true });
   });
+  /* ---------- 图片分组（整页图按表头切组） ---------- */
+  let igPaths = [];
+  let igLast = null;
+  let igKey = '';        // 这一轮分组结果的凭据，改名时后端靠它对上号
+  let toastTid = 0;
+  let toastPath = '';
+  let toastFile = '';
+  // 这一轮里已经替用户打开过的目录：同目录再出结果就别摆「打开文件夹」了，点一次够
+  const revealedDirs = new Set();
+  const dirOf = (p) => String(p || '').replace(/[\\/][^\\/]*$/, '');
+  // 产物就在桌面上时也不用开「资源管理器定位到桌面」——用户抬头就能看见
+  const onDesktop = (d) => /(^|[\\/])(Desktop|桌面)$/i.test(String(d || ''));
+  // 顶部抽屉式轻提示：冒一下就收回，不挡操作、不用点确认。
+  // opt.open 给了路径，这条就变成可点开的"去目录看看"。
+  function toast(text, opt) {
+    const el = $('#toast');
+    if (!el) return;
+    // 左边有菜单栏，整屏居中会偏左。按工作区（main.stage）中线摆，看着才是正的
+    const stage = document.querySelector('main.stage');
+    if (stage) {
+      const r = stage.getBoundingClientRect();
+      el.style.left = Math.round(r.left + r.width / 2) + 'px';
+    }
+    toastPath = (opt && opt.open) || '';
+    toastFile = (opt && opt.file) || '';
+    // 抽屉只放一句话。清单、长解释一律砍短 —— 明细都在下面的运行记录里
+    let txt = String(trText(text) || '').trim();
+    if (txt.length > 40) txt = txt.slice(0, 40).replace(/[，、；：,;:\s]+$/, '') + '…';
+    const t = el.querySelector('.t-txt');
+    if (t) t.textContent = txt; else el.textContent = txt;
+    // 有产物就把入口放抽屉右边：单份产物给「打开文件」，多份给「打开文件夹」。
+    // 两个都给会把抽屉挤长，按这次到底产出了什么挑一个。
+    const fbtn = $('#toast-file');
+    if (fbtn) fbtn.hidden = !toastFile;
+    const btn = $('#toast-open');
+    if (btn) {
+      const d = dirOf(toastPath);
+      btn.hidden = !toastPath || !!toastFile || revealedDirs.has(d) || onDesktop(d);
+    }
+    el.hidden = false;
+    el.classList.remove('show');
+    void el.offsetWidth;          // 让收回的动画先归位，再滑出来
+    el.classList.add('show');
+    clearTimeout(toastTid);
+    // 成功通知留 3.8 秒：第一次用的人要看清、还得来得及点右边那个按钮
+    toastTid = setTimeout(() => {
+      el.classList.remove('show');
+      setTimeout(() => { el.hidden = true; }, 320);
+    }, 3800);
+  }
+  on('#toast-file', 'click', async (ev) => {
+    ev.stopPropagation();
+    if (!toastFile) return;
+    const p = toastFile;
+    try { await api('/api/open', { path: p }); } catch (e) { log('打不开：' + e.message, 'l-err'); }
+  });
+  on('#toast-open', 'click', async (ev) => {
+    ev.stopPropagation();
+    if (!toastPath) return;
+    const p = toastPath;
+    revealedDirs.add(dirOf(p));      // 点过就算打开了这个位置，同目录别再催第二次
+    try { await api('/api/reveal', { path: p }); } catch (e) { log('打不开：' + e.message, 'l-err'); }
+  });
+  let igNamed = {};      // 组号 → 已填的名字，重绘不丢
+  let igDone = {};       // 组号 → 已改过名，框变灰
+  function igPaint() {
+    const ul = $('#ig-list');
+    if (!ul) return;
+    ul.innerHTML = '';
+    const boxed = igBoxPaths();            // 手打、粘贴的也进来，跟计数保持一致
+    boxed.forEach((p, i) => {
+      const li = document.createElement('li');
+      const nm = document.createElement('span');
+      nm.className = 'ol-name';
+      nm.textContent = p;
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.className = 'ol-x';
+      x.textContent = '×';
+      x.title = '移除';
+      x.addEventListener('click', () => { igSetPaths(igBoxPaths().filter((_, j) => j !== i)); });
+      li.appendChild(nm);
+      li.appendChild(x);
+      ul.appendChild(li);
+    });
+    // 计数跟着地址框走：手打的路径也算进来，不然框里有东西却写「已加 0 项」
+    const c = $('#ig-count'); if (c) c.textContent = String(boxed.length);
+    ul.hidden = !boxed.length;            // 没东西时不占地方，省得跟地址框重复
+  }
+  on('#ig-paths', 'input', () => { igPaint(); });
+  // 地址框是唯一的真源头：手填、按钮选、拖进来，最后都落到这个框里
+  function igBoxPaths() {
+    const b = $('#ig-paths');
+    return b ? (b.value || '').split('\n').map(x => x.trim()).filter(Boolean) : igPaths.slice();
+  }
+  function igSetPaths(list) {
+    const box = $('#ig-paths');
+    if (box) box.value = list.join('\n');
+    igPaths = list.slice();
+    igPaint();
+  }
+  function igAdd(list) {
+    const cur = igBoxPaths();
+    (list || []).forEach(p => { if (p && cur.indexOf(p) < 0) cur.push(p); });
+    igSetPaths(cur);
+  }
+  function igShow(j) {
+    igLast = j;
+    const ul = $('#ig-result');
+    if (ul) {
+      ul.innerHTML = '';
+      (j.groups || []).forEach(g => {
+        const li = document.createElement('li');
+        li.style.cssText = 'display:flex;align-items:center;gap:10px';
+        const nm = document.createElement('span');
+        nm.className = 'ol-name';
+        nm.textContent = `第 ${g.no} 组 · ${g.start_name} → ${g.end_name} · ${g.count} 张`;
+        li.appendChild(nm);
+        // 每组右边一个名字框：填上按回车，这一组当场就改名
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'ol-rename';
+        inp.dataset.no = String(g.no);
+        inp.placeholder = '这组叫什么名，回车就改';
+        inp.title = '填名字后按回车 = 只改这一组；Tab 或 ↓ 跳下一组；全填完点「分组改名」一次改';
+        inp.style.cssText = 'margin-left:auto;width:230px;padding:6px 10px;border:1px solid #d7dbe0;'
+          + 'border-radius:8px;font-size:13px;background:#fff';
+        if (j.can_rename === false) {
+          inp.disabled = true;
+          inp.placeholder = '有 PDF 的页，改名用不上';
+          inp.style.background = '#f2f4f6';
+          inp.style.color = '#8a9199';
+        } else if (igDone[g.no]) {
+          inp.value = g.start_name.replace(/\.[^.]+$/, '');
+          inp.disabled = true;
+          inp.style.background = '#f2f4f6';
+          inp.style.color = '#8a9199';
+        } else {
+          inp.value = igNamed[g.no] || '';
+        }
+        li.appendChild(inp);
+        ul.appendChild(li);
+      });
+    }
+    const sum = $('#ig-sum');
+    if (sum) sum.textContent = `${j.total} 张 → ${j.groups ? j.groups.length : 0} 组`;
+    const card = $('#ig-result-card');
+    if (card) card.hidden = !(j.groups && j.groups.length);
+    const rb = $('#ig-rename');
+    if (rb) {
+      rb.disabled = !(j.groups && j.groups.length) || j.can_rename === false;
+      rb.title = j.can_rename === false ? '这批里有 PDF 的页，PDF 改不了名' : '';
+    }
+    // 提示就摆在结果上面，别让人去翻下面那行运行记录
+    const wb = $('#ig-warns');
+    if (wb) {
+      const ws = (j.warns || []).filter(Boolean);
+      wb.textContent = ws.join('　');
+      wb.hidden = !ws.length;
+    }
+    (j.warns || []).forEach(w => log(w, 'l-err'));
+  }
+  function igBody(extra) {
+    // save 不传：默认不出清单文件，结果就在页面上
+    return Object.assign({ paths: igBoxPaths(), key: igKey }, extra || {});
+  }
+  on('#ig-add', 'click', async () => {
+    const r = await dirPick({ mode: 'files', ext: '.jpg,.jpeg,.png,.bmp,.tif,.tiff,.webp,.gif,.heic,.heif,.ico,.tga,.dds,.ppm,.pgm,.pcx,.pdf' });
+    igAdd(r && r.paths);
+  });
+  on('#ig-adddir', 'click', async () => {
+    const r = await dirPick({ mode: 'folder' });
+    igAdd(r && r.paths);
+  });
+  on('#ig-clear', 'click', () => {
+    igPaths = [];
+    igLast = null;
+    igKey = '';
+    igNamed = {};
+    igDone = {};
+    const box = $('#ig-paths');
+    if (box) box.value = '';
+    igPaint();
+    const card = $('#ig-result-card'); if (card) card.hidden = true;
+    const rb = $('#ig-rename'); if (rb) rb.disabled = true;
+  });
+  on('[data-run="imggroup"]', 'click', async () => {
+    igPaths = igBoxPaths();
+    if (!igPaths.length) return log('先把整页图片或文件夹加进来', 'l-err');
+    // 每跑一轮给个新凭据：后面对名的就是这一轮的组
+    igKey = 'k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    igNamed = {};
+    igDone = {};
+    await run('分组', async () => {
+      const j = await api('/api/imggroup', igBody());
+      igShow(j);
+      toast('分组完成：' + j.groups.length + ' 组（' + j.total + ' 张）');
+      return j.log;
+    }, { silent: true });
+  });
+
+  // 真的去改名；names 形如 {1:'合同', 3:'发票'}
+  async function igDoRename(names) {
+    if (!igKey) return log('先点「开始分组」', 'l-err');
+    await run('改名', async () => {
+      const j = await api('/api/imggroup', { key: igKey, rename: true, names });
+      Object.keys(names).forEach(k => { igDone[k] = true; igNamed[k] = names[k]; });
+      igShow(j);
+      toast('改名完成：' + j.renamed + ' 张' + (j.bad ? '（' + j.bad + ' 张没改成）' : ''));
+      return j.log;
+    }, { silent: true });
+  }
+  // 单组：回车就改这一组
+  function igRenameOne(no, el) {
+    const v = (el.value || '').trim();
+    if (!v) return log('这个框还没填名字', 'l-err');
+    igDoRename({ [no]: v });
+  }
+  // Tab / ↓ 下一行，↑ 上一行，进去就全选，省一次 Ctrl+A
+  function igJump(el, step) {
+    const all = [...document.querySelectorAll('#ig-result input.ol-rename')].filter(x => !x.disabled);
+    const t = all[all.indexOf(el) + step];
+    if (t) { t.focus(); t.select(); }
+  }
+  on('#ig-result', 'keydown', (e) => {
+    const el = e.target;
+    if (!el || !el.classList || !el.classList.contains('ol-rename')) return;
+    if (e.key === 'Enter') { e.preventDefault(); igRenameOne(+el.dataset.no, el); }
+    else if (e.key === 'Tab' || e.key === 'ArrowDown') { e.preventDefault(); igJump(el, 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); igJump(el, -1); }
+  });
+  on('#ig-rename', 'click', async () => {
+    if (!igLast) return;
+    const names = {};
+    document.querySelectorAll('#ig-result input.ol-rename').forEach(x => {
+      const v = (x.value || '').trim();
+      if (v && !x.disabled) names[x.dataset.no] = v;
+    });
+    const n = Object.keys(names).length;
+    if (!n) return log('先在每组后面填上名字', 'l-err');
+    // 红按钮本身就是警示，不再弹一次原生确认框挡路
+    await igDoRename(names);
+  });
+
   // 这页顶上写清"现在用的是哪家的识别"，出问题先看这行
   async function ocEngine() {
     const el = $('#oc-engine');
@@ -2940,7 +6138,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const mode = (($('#sp-mode') || {}).value) || 'auto';
     const pages = ($('#sp-pages') && $('#sp-pages').value.trim()) || '';
     const every = parseInt(($('#sp-every') && $('#sp-every').value) || '1', 10) || 1;
-    const out = ($('#sp-out') && $('#sp-out').value.trim()) || '';
+    // 拆到哪儿不在这页问了，跟「设置 → 导出文件夹」走；没设就放原文件旁边
+    const out = ST.out || '';
     await run('拆分', async () => {
       let pw = '';
       for (let i = 0; i < 3; i++) {
@@ -2986,7 +6185,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const pages = (($('#ws-pages') || {}).value || '').trim();
     const marker = (($('#ws-marker') || {}).value || '').trim();
     if (mode === 'marker' && !marker) return log('按标记拆要填那行字，比如 拆分', 'l-err');
-    const out = (($('#ws-out') || {}).value || '').trim();
+    const out = ST.out || '';   // 拆到哪跟设置走，没设就放原文件旁边
     const one = all.length === 1;
     await run('拆分 Word', async () => {
       const logs = [];
@@ -3018,7 +6217,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const colVal = (($('#xs-col') || {}).value || 'A').trim() || 'A';
     const every = parseInt((($('#xs-every') || {}).value || '50'), 10) || 50;
     const header = parseInt((($('#xs-header') || {}).value || '1'), 10);
-    const out = (($('#xs-out') || {}).value || '').trim();
+    const out = ST.out || '';
     await run('拆分表格', async () => {
       const j = await api('/api/xlssplit', { file: f, mode, col: colVal, every, header, out });
       return j.log;
@@ -3051,7 +6250,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   on('#tp-add', 'click', async () => {
     try {
-      const j = await dirPick({ mode: 'files', ext: 'docx,doc,xlsx,xls,pptx,ppt' });
+      const j = await dirPick({ mode: 'files', ext: OFFICE_EXT });
       (j.paths || []).forEach(p => { if (!tpPaths.includes(p)) tpPaths.push(p); });
       renderTp();
     } catch (e) { log(e.message, 'l-err'); }
@@ -3076,7 +6275,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (!el) return;
     const f = ($('#fl-file') && $('#fl-file').value.trim().split('\n')[0].trim()) || '';
     if (!f) {
-      el.textContent = '源文件填 Word 就填进 Excel，填 Excel 就填进 Word 表格——方向看文件本身，不用选。';
+      el.textContent = trText('源文件填 Word 就填进 Excel，填 Excel 就填进 Word 表格——方向看文件本身，不用选。');
     } else if (flRev()) {
       el.textContent = '方向：Excel → Word 表格（源文件是 Excel，拿着它的数据去填 Word 里的表）。';
     } else {
@@ -3091,8 +6290,17 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       file: f.split('\n')[0].trim(),
       into: ($('#fl-into') && $('#fl-into').value.trim()) || '',
       map: ($('#fl-map') && $('#fl-map').value.trim()) || '',
-      out: ($('#fl-out') && $('#fl-out').value.trim()) || '',
+      // 输出位置不在这页问：不传 out，后端按老规则放源文件旁边
       x2w: flRev(),
+    })).log);
+  });
+
+  on('[data-run="backfill"]', 'click', async () => {
+    const f = ($('#bf-file') && $('#bf-file').value.trim()) || '';
+    if (!f) return log('先选要回填的文档', 'l-err');
+    await run('表格回填', async () => (await api('/api/backfill', {
+      file: f.split('\n')[0].trim(),
+      // 同上，输出位置跟设置/原规则走
     })).log);
   });
 
@@ -3116,11 +6324,6 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   const cmpReset = $('#fl-cmp-reset');
   const cmpPairsBox = $('#fl-cmp-pairs');
   const flMap = $('#fl-map');
-
-  function cmpColor(pairs, key, val) {
-    const p = pairs.find(x => x[key] === val);
-    return p ? CMP_COLORS[p.c % CMP_COLORS.length] : '';
-  }
 
   function cmpPairOfW(name) { return cmpPairs.find(p => p.w === name); }
   function cmpPairOfE(name) { return cmpPairs.find(p => p.e === name); }
@@ -3397,17 +6600,6 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   /* ---------- 文本编码 ---------- */
 
   const txPaths = [];
-  const txInfo = new Map();      // 路径 → 探测结果
-
-  const ENC_CN = {
-    'utf-8': 'UTF-8', 'utf-8-sig': 'UTF-8 BOM', 'gb18030': 'GBK / GB18030',
-    'gbk': 'GBK', 'cp936': 'CP936', 'big5': 'BIG5',
-    'utf-16-le': 'UTF-16 LE', 'utf-16-be': 'UTF-16 BE', 'utf-16': 'UTF-16',
-    'utf-32-le': 'UTF-32 LE', 'utf-32-be': 'UTF-32 BE',
-    'cp1252': 'Win-1252', 'latin-1': 'Latin-1', 'ascii': 'ASCII',
-  };
-  function encCn(e) { return ENC_CN[e] || String(e || '').toUpperCase(); }
-
   function txBadge(p) {
     const b = document.createElement('span');
     const info = txInfo.get(p);
@@ -3451,6 +6643,15 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     return b;
   }
 
+  const txInfo = new Map();      // 路径 → 探测结果
+
+  const ENC_CN = {
+    'utf-8': 'UTF-8', 'utf-8-sig': 'UTF-8 BOM', 'gb18030': 'GBK / GB18030',
+    'gbk': 'GBK', 'cp936': 'CP936', 'big5': 'BIG5',
+    'utf-16-le': 'UTF-16 LE', 'utf-16-be': 'UTF-16 BE', 'utf-16': 'UTF-16',
+    'utf-32-le': 'UTF-32 LE', 'utf-32-be': 'UTF-32 BE',
+    'cp1252': 'Win-1252', 'latin-1': 'Latin-1', 'ascii': 'ASCII',
+  };
   function txSum() {
     const row = $('#tx-sum-row'), el = $('#tx-sum');
     if (!row || !el) return;
@@ -3696,6 +6897,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   // 启动器把路径写进 drop.txt，这里取回来，按当前页就位。
 
   let dropSeq = 0;
+  let dropBaseline = false;   // 页面重载后先对齐后端已有序号，不重放历史拖入
   let acted = false;          // 用户自己点过导航没有
   $$('.nav-item').forEach(a => a.addEventListener('click', () => { acted = true; }));
 
@@ -3709,7 +6911,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     return !!m && ARC_EXTS.indexOf(m[1].toLowerCase()) >= 0;
   }
   const PIC_RE = /\.(jpe?g|png|bmp|gif|tiff?|webp)$/i;
-  const DOC_RE = /\.(docx?|xlsx?|pdf)$/i;
+  const DOC_RE = new RegExp('\\.(' + [DOC_EXT, SHEET_EXT, PPT_EXT, 'pdf'].join(',').replace(/,/g, '|') + ')$', 'i');
 
   // 柜子是「成品」，拖它进来只可能是要解开，不管当前停在哪一页
   // 只有两类东西不用管你停在哪：自家的柜子（拖进来就解锁）、压缩包（拖进来就问解不解）
@@ -3725,10 +6927,10 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
      到图片页，就往图片列表里塞 —— 完全跑偏。 */
   const EXT_KIND = {
     // 只有「合并文档」真能吃的那几种
-    doc: ['doc', 'docx', 'xls', 'xlsx', 'pdf', 'ppt', 'pptx'],
+    doc: OFFICE_EXT.split(',').concat(['pdf']),
     // 纯文本走「文本编码」，塞进合并页它也吃不下去
-    text: ['txt', 'md', 'log', 'csv', 'ini', 'json', 'xml', 'yml', 'yaml',
-           'rtf', 'odt', 'ods', 'et', 'wps', 'html', 'htm', 'srt', 'ass', 'tsv'],
+    text: ['txt', 'md', 'log', 'ini', 'json', 'xml', 'yml', 'yaml',
+           'html', 'htm', 'srt', 'ass', 'tsv'],
     img: ['jpg', 'jpeg', 'png', 'bmp', 'gif', 'tif', 'tiff', 'webp', 'heic', 'avif'],
     arc: ARC_EXTS,
     aud: ['mp3', 'wav', 'flac', 'ogg', 'oga', 'aiff', 'aif', 'aifc', 'au',
@@ -3828,7 +7030,9 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   const ACCEPT = {
     img:     { re: /\.(jpe?g|png|bmp|gif|tiff?|webp|heic|avif)$/i, name: '图片' },
     ocr:     { re: /\.(jpe?g|png|bmp|gif|tiff?|webp|pdf)$/i, name: '图片 / PDF' },
-    convert: { re: /\.(mp3|wav|flac|ogg|oga|aiff?|aifc|au|w64|caf|voc|m4a|aac|wma|opus|mp4|mkv|mov|avi|wmv|flv|webm|m4v|ts|rmvb)$/i, name: '音频 / 视频' },
+    // 这一页现在是个统一入口：图片、PDF、Word、表格、PPT、文本、音视频都收下，
+    // 具体能转成什么由下面的 anyTargets 现算，别在门口就把文档挡回去
+    convert: { re: /\.(jpe?g|png|bmp|gif|tiff?|webp|heic|avif|pdf|docx?|xlsx?|xlsm|pptx?|txt|md|log|mp3|wav|flac|ogg|oga|aiff?|aifc|au|w64|caf|voc|m4a|aac|wma|opus|mp4|mkv|mov|avi|wmv|flv|webm|m4v|ts|rmvb)$/i, name: '能转的文件' },
     merge:   { re: /\.(docx?|xlsx?|pdf|pptx?)$/i, name: 'Word / Excel / PDF / PPT' },
     text:    null,   // 编码页什么都能看：先探清楚再说什么能不能转
     split:   { re: /\.(pdf|docx?|xlsx?|xlsm)$/i, name: 'PDF / Word / Excel' },
@@ -3839,6 +7043,19 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   function fillDrop(page, entries, item) {
     let paths = entries.map(e => e.path).filter(isRealPath);
+    // 图片分组 / 装订检测：文件夹原样收下，后端自己会展开
+    if (page === 'imggroup' || page === 'bind') {
+      const box = page === 'imggroup' ? $('#ig-paths') : $('#bind-paths');
+      const list = entries.map(e => e.path).filter(Boolean);
+      if (box) {
+        const had = (box.value || '').split('\n').map(x => x.trim()).filter(Boolean);
+        list.forEach(p => { if (had.indexOf(p) < 0) had.push(p); });
+        box.value = had.join('\n');
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      if (page === 'imggroup') igAdd(list);
+      return;
+    }
     if (!paths.length) {
       log('拖进来的不是文件，没认出来（试试从资源管理器里拖文件）', 'l-err');
       return;
@@ -3966,9 +7183,27 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         if (dirs.length > 1) log(`拖进来 ${dirs.length} 个文件夹，序号从第一个文件夹接着往下排`, 'l-ok');
       }
     } else if (page === 'convert') {
-      // 音乐 / 视频、图片、纯文本现在都在这一页，按拖进来的东西自己挑标签
+      // 音乐 / 视频、图片、纯文本、文档都在这一页。
+      // 停在「统一转换」时就老老实实收在这一格，不再自作主张换标签
+      // （以前拖文档进来被切到音视频那一格，看着就像没拖进去）。
       const kindsAll = paths.map(p => kindOf(p));
-      if (kindsAll.every(k => k === 'img')) {
+      const isAV = kindsAll.every(k => k === 'aud' || k === 'vid');
+      const putAny = (list) => {
+        let added = 0;
+        list.forEach(p => { if (!anyPaths.includes(p)) { anyPaths.push(p); added++; } });
+        renderAny();
+        return added;
+      };
+      if (g_ctab === 'any') {
+        const can = [], cant = [];
+        paths.forEach(p => { (anyKindOf(p) ? can : cant).push(p); });
+        const added = putAny(can);
+        if (added) log(`加进来 ${added} 个，下面挑要转成的格式`, 'l-ok');
+        if (cant.length) {
+          const nm = cant.slice(0, 3).map(p => p.split(/[\\/]/).pop()).join('、');
+          log(`${nm}${cant.length > 3 ? ' 等' : ''}统一转换这边处理不了（换格式的音乐、视频去「音乐 / 视频」那格；压缩包去解压），没放进来`, 'l-err');
+        }
+      } else if (kindsAll.every(k => k === 'img')) {
         g_ctab = 'img';
         switchSub('#p-convert', 'img', 'cv-img');
         paths.forEach(p => { if (!imPaths.includes(p)) imPaths.push(p); });
@@ -3978,11 +7213,20 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         switchSub('#p-convert', 'text', 'cv-text');
         paths.forEach(p => { if (!txPaths.includes(p)) txPaths.push(p); });
         txProbe();
-      } else {
+      } else if (isAV) {
         g_ctab = 'audio';
         switchSub('#p-convert', 'audio', 'cv-audio');
         paths.forEach(p => { if (!cvPaths.includes(p)) cvPaths.push(p); });
         renderCv();
+      } else {
+        // 文档类：直接进统一转换，顺手把这一格切过来
+        g_ctab = 'any';
+        switchSub('#p-convert', 'any', 'cv-any');
+        const can = paths.filter(p => anyKindOf(p));
+        const added = putAny(can);
+        const cant = paths.filter(p => !anyKindOf(p));
+        if (added) log(`加进来 ${added} 个 → 「统一转换」，下面挑要转成的格式`, 'l-ok');
+        if (cant.length) log(`有 ${cant.length} 个认不出能转成什么，没放进来`, 'l-err');
       }
     } else if (page === 'ocr') {
       ocAdd(paths);
@@ -4009,11 +7253,17 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       // 拖进来两个：先来的进左（原稿），后来的进右（改后的）
       const a = $('#cp-a'), b = $('#cp-b');
       const files = paths.slice(0, 2);
-      if (a && !a.value.trim() && files[0]) a.value = files[0];
+      if (a && !a.value.trim() && files[0]) {
+        a.value = files[0];
+        a.dispatchEvent(new Event('input', { bubbles: true }));
+      }
       if (b && !b.value.trim()) {
         const used = a ? a.value.trim() : '';
         const rest = files.filter(q => q !== used);
-        if (rest[0]) b.value = rest[0];
+        if (rest[0]) {
+          b.value = rest[0];
+          b.dispatchEvent(new Event('input', { bubbles: true }));
+        }
       }
     } else if (page === 'scan') {
       resetScan();      // 换了目标文件夹，旧结果别赖着
@@ -4039,6 +7289,17 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         const t = $('[data-stab="pdf"]'); if (t) t.click();
       }
     } else if (page === 'fill') {
+      // 回填子页：一次只进一个文档
+      const bfBox = $('#s-backfill');
+      if (bfBox && bfBox.classList.contains('is-on')) {
+        const bf = $('#bf-file');
+        if (bf) {
+          bf.value = paths[0];
+          bf.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (paths.length > 1) log('回填一次只处理一个文档，其余未放入', 'l-err');
+        return;
+      }
       // 源文件空着就放源文件，已经有源文件就往模板里放
       const src = $('#fl-file'), tpl = $('#fl-into');
       let full = 0;
@@ -4053,6 +7314,35 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       });
       if (full) log('两个框都满了，要换哪个先点它右边的 ×', 'l-err');
       else log('已填入：' + ['源文件', '模板'].filter((_, i) => [src, tpl][i] && [src, tpl][i].value.trim()).join(' + '), 'l-ok');
+    } else if (page === 'delete') {
+      // 文档进下块（一次一个）；文件夹和其它文件进右上角中转站，确认后进回收站
+      const DOC_RE = /\.(docx|xlsx|xls|csv)$/i;
+      const dirs = (entries || []).filter(e => e.isdir).map(e => e.path);
+      const docs = paths.filter(p => DOC_RE.test(p));
+      const others = paths.filter(p => !DOC_RE.test(p));
+      const at = dropPoint(item);
+      let toDoc = null;
+      if (at) {
+        const docCard = $('#dl-file') ? $('#dl-file').closest('.card') : null;
+        if (docCard && inBox(docCard, at, 12)) toDoc = true;
+      }
+      if (toDoc === null) {
+        toDoc = docs.length > 0 && dirs.length === 0 && others.length === 0;
+      }
+      if (toDoc) {
+        const one = docs[0] || paths[0];
+        if ($('#dl-file')) {
+          $('#dl-file').value = one;
+          $('#dl-file').dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (docs.length > 1) log(`文档一次只处理一个，已取 ${one.split(/[\\/]/).pop()}，其余 ${docs.length - 1} 个未放入`, 'l-err');
+      } else {
+        [...dirs, ...others].forEach(p => {
+          if (!trashBag.some(x => x.path === p)) trashBag.push({ path: p, isdir: dirs.includes(p) });
+        });
+        refreshTrashPreview();
+        log('已放入中转站，确认后再删', 'l-ok');
+      }
     } else {
       // 没有再静默吞掉：说清楚这页接不住，别让人以为程序没反应
       log(`「${(META[page] || ['这一页', ''])[0]}」收不了拖进来的文件`, 'l-err');
@@ -4088,6 +7378,52 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     }
   }
 
+  // 落点在「回收」按钮或抽屉内都算拖向中转站
+  function trashTargetHit(pt) {
+    return inBox($('#btn-trash'), pt, 10) || inBox($('#drawer-trash'), pt, 4);
+  }
+  // 拖到中转站区域时，按钮和抽屉一圈发红，提示松手会进中转站
+  function markTrash(pt) {
+    const on = trashTargetHit(pt);
+    const drawer = $('#drawer-trash'), btn = $('#btn-trash');
+    if (drawer) drawer.classList.toggle('is-drop', on);
+    if (btn) btn.classList.toggle('is-drop', on);
+  }
+  /* 文件一进窗口，回收站图标就红边呼吸，告诉人"这里能拖"，
+     不用先点开抽屉才发现能拖。离开窗口或松手就收回。 */
+  let dragDepth = 0;
+  function dragHasFiles(e) {
+    const t = e && e.dataTransfer;
+    if (!t || !t.types) return false;
+    return Array.prototype.indexOf.call(t.types, 'Files') >= 0;
+  }
+  function hintTrash(on) {
+    const btn = $('#btn-trash');
+    if (btn) btn.classList.toggle('is-hint', !!on);
+  }
+  document.addEventListener('dragenter', (e) => {
+    if (!dragHasFiles(e)) return;
+    dragDepth++;
+    hintTrash(true);
+  }, true);
+  document.addEventListener('dragover', (e) => {
+    if (!dragHasFiles(e)) return;
+    hintTrash(true);
+  }, true);
+  document.addEventListener('dragleave', (e) => {
+    if (!dragHasFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) hintTrash(false);
+  }, true);
+  window.addEventListener('drop', () => { dragDepth = 0; hintTrash(false); }, true);
+  window.addEventListener('dragend', () => { dragDepth = 0; hintTrash(false); }, true);
+
+  function clearTrashDrop() {
+    const drawer = $('#drawer-trash'), btn = $('#btn-trash');
+    if (drawer) drawer.classList.remove('is-drop');
+    if (btn) btn.classList.remove('is-drop');
+  }
+
   function handleDrop(item) {
     let entries = item.entries || (item.paths || []).map(p => ({ path: p, isdir: false }));
     entries = entries.filter(e => isRealPath(e.path));
@@ -4102,6 +7438,16 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     if (sig === _lastDropSig && nowMs - _lastDropAt < 3000) return;
     _lastDropSig = sig;
     _lastDropAt = nowMs;
+    // 松手在「回收」按钮或抽屉内：全部进中转站，不走页面分流
+    const pt0 = dropPoint(item);
+    if (pt0 && trashTargetHit(pt0)) {
+      entries.forEach(e => {
+        if (!trashBag.some(x => x.path === e.path)) trashBag.push({ path: e.path, isdir: !!e.isdir });
+      });
+      refreshTrashPreview();
+      log('已放入中转站，确认后再删', 'l-ok');
+      return;
+    }
     // 按菜单栏来：你停在哪一页，拖进去就进哪一页。
     // 只有 .fvault 例外（那是自家柜子，拖进来就是要解密，直接跳到保险柜）。
     // 以前是按扩展名乱跳，拖个 Excel 想压缩却飞去了「合并成一份」。
@@ -4115,8 +7461,10 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       const onTab = document.querySelector('#p-convert .seg-btn.is-on');
       if (onTab && onTab.dataset.ctab === 'topdf') here = 'topdf';
     }
+    // 这几页本来就吃文件夹：图片分组、装订检测、扫描、批量改名
     const CUR_OK = ['merge', 'vault', 'unzip', 'rename', 'convert', 'topdf', 'ocr',
-                    'split', 'fill', 'mkdir', 'scan', 'compare'];
+                    'split', 'fill', 'mkdir', 'scan', 'compare', 'delete',
+                    'imggroup', 'bind'];
     const page = forcedPage(entries) ||
                  (CUR_OK.indexOf(here) >= 0 ? here : pageForDrop(entries));
     if (!page) {
@@ -4125,7 +7473,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       return;
     }
     // 子页不属于独立菜单，不能拿它去 go()，否则整页会切空
-    const SUB_OF = { merge: 'batch', rename: 'batch', mkdir: 'batch', unzip: 'arc', topdf: 'convert' };
+    const SUB_OF = { merge: 'batch', rename: 'batch', mkdir: 'batch', delete: 'batch', unzip: 'arc', topdf: 'convert' };
     if (SUB_OF[page]) {
       if (g_page !== SUB_OF[page]) go(SUB_OF[page]);
       if (SUB_OF[page] === 'batch') { g_sub = page; switchSub('#p-batch', page, 'p-' + page); }
@@ -4149,6 +7497,8 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   async function pollDrop() {
     try {
       const j = await api('/api/drop/poll');
+      // 首帧先把基线对齐到后端当前序号：重载 / 切语言后不把历史拖入再放一遍
+      if (!dropBaseline) { dropSeq = j.seq || 0; dropBaseline = true; return; }
       (j.items || []).forEach(it => {
         if (it.seq > dropSeq) { dropSeq = it.seq; handleDrop(it); }
       });
@@ -4166,20 +7516,92 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       let d = e && e.data;
       if (typeof d === 'string') { try { d = JSON.parse(d); } catch { return; } }
       if (!d) return;
+      if (d.type === 'ask-quit') { showQuit(true); return; }
       if (d.type === 'drag-enter') { showVeil(true); return; }
-      if (d.type === 'drag-over') { markSheetRow(dropPoint(d)); return; }
+      if (d.type === 'drag-over') { const pt = dropPoint(d); markSheetRow(pt); markTrash(pt); return; }
       if (d.type === 'drag-leave') {
         showVeil(false);
         const b = $('#rn-xls');
         if (b) b.classList.remove('drop-here');
+        clearTrashDrop();
         return;
       }
       if (d.type === 'drop' && d.entries && d.entries.length) {
         showVeil(false);
+        clearTrashDrop();
         handleDrop(d);
       }
     });
   }
+
+  /* ---------- 关窗口时的确认（只有窗口本体在场才可能触发） ----------
+     点右上角的叉不再弹 Windows 那种原生小窗，改成这里这张卡，
+     跟工具里其它弹窗一个长相。纯浏览器里没有这一层：浏览器不让拦叉。 */
+  const hasHost = !!(window.chrome && window.chrome.webview
+    && typeof window.chrome.webview.postMessage === 'function');
+  function showQuit(on) {
+    const m = $('#quit-mask');
+    if (!m) return;
+    m.classList.toggle('is-on', !!on);
+    if (on) { const b = $('#quit-ok'); if (b) b.focus(); }
+  }
+  function hostSay(cmd) {
+    try { window.chrome.webview.postMessage(cmd); } catch (e) {}
+  }
+  on('#quit-x', 'click', () => showQuit(false));
+  on('#quit-tray', 'click', () => { showQuit(false); hostSay('tray'); });
+  // 页面一就绪就把当前设置推给窗口本体，免得改过勾选后重启又用默认
+  on('#quit-ok', 'click', () => { showQuit(false); hostSay('quit'); });
+  if (hasHost) {
+    hostSay('ready');                  // 告诉窗口本体：页面在了，叉可以交给我
+    hostSay(ST.bubble === false ? 'bubble:0' : 'bubble:1');
+    // 系统标题条去掉了，拖窗口靠两片空地：
+    //   ① 左上角 FileToolbox 那块牌子  ② 右边标题行、回收站和后台按钮上方那条空白
+    const noDrag = 'button, a, input, select, textarea, label, .ver-btn, .iconbtn, .pill';
+    function asGrip(el, skipClosest) {
+      if (!el) return;
+      el.style.cursor = 'default';
+      el.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest(skipClosest)) return;
+        // 别把正文里的选中拖拽、链接拖拽给吃了
+        if (window.getSelection && String(window.getSelection())) return;
+        e.preventDefault();
+        hostSay('drag');
+      });
+    }
+    document.body.classList.add('has-host');   // 顶上那条拖动提示只在窗口本体里露脸
+    asGrip($('#grip-bar'), '.no-drag');
+    // 绿条右头那三个点
+    on('#win-min', 'click', () => hostSay('tray'));
+    on('#win-max', 'click', () => hostSay('max'));
+    on('#win-close', 'click', () => showQuit(true));
+    asGrip(document.querySelector('.rail .brand'), '.ver-btn');
+    asGrip(document.querySelector('.top'), noDrag);
+    asGrip(document.querySelector('.rail'), '.nav-item, button, a, input, .ver-btn, .rm-ver');
+
+    // 四边抓取区：按在边上就让系统去缩放（网页铺满了客户区，系统自己收不到）
+    document.querySelectorAll('#rz i').forEach((el) => {
+      el.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        const c = el.className.replace('rz-', '');
+        e.preventDefault();
+        hostSay('rz:' + (c === 't' ? 't' : c === 'b' ? 'b' : c === 'l' ? 'l' : c === 'r' ? 'r'
+                     : c === 'tl' ? 'tl' : c === 'tr' ? 'tr' : c === 'bl' ? 'bl' : 'br'));
+      });
+    });
+  }
+
+  /* 底部记录条跟上面的卡片对齐：卡片那边被滚动条挤掉多少，这边就补多少 */
+  function dockAlign() {
+    const d = $('#dock');
+    const sc = $('.scroll');
+    if (!d || !sc) return;
+    const sb = sc.offsetWidth - sc.clientWidth;
+    d.style.marginRight = (30 + (sb > 0 ? sb : 0)) + 'px';
+  }
+  window.addEventListener('resize', dockAlign);
+  setTimeout(dockAlign, 600);
 
   /* ---------- 右上角：后台抽屉 ---------- */
   const drawer = $('#drawer-console');
@@ -4198,9 +7620,9 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   }
   on('#btn-console', 'click', () => openDrawer(true));
   on('#con-close', 'click', () => openDrawer(false));
-  on('#drawer-mask', 'click', () => openDrawer(false));
+  on('#drawer-mask', 'click', () => { openDrawer(false); openTrash(false); });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') openDrawer(false);
+    if (e.key === 'Escape') { openDrawer(false); openTrash(false); }
   });
 
   /* ---------- 拖着文件进窗口：整窗亮一下 ---------- */
@@ -4243,7 +7665,9 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
     const to = (($('#cv-to') || {}).value || 'mp3').toLowerCase();
     const q = Number((($('#cv-q') || {}).value) || 75);
     const nVid = cvPaths.filter(p => VIDEO_RE.test(p)).length;
-    if (!cvPaths.length) return '转好的放在原文件旁边，不动原文件';
+    if (!cvPaths.length) return ST.out
+      ? trText('转好的放进') + ' ' + ST.out
+      : trText('转好的放在原文件旁边，不动原文件');
     if (!nVid) return '音频换格式，几乎无损，体积跟原来差不多';
     if (!cvInfo.seconds) return '正在读时长…';
     const secs = cvInfo.seconds;
@@ -4394,7 +7818,7 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
   on('#cv-go', 'click', async () => {
     if (!cvPaths.length) return log('先把歌拖进来，或者点「添加文件」', 'l-err');
     const to = ($('#cv-to') || {}).value || 'mp3';
-    const out = (($('#cv-out') || {}).value || '').trim();
+    const out = ST.out || '';   // 放哪儿跟设置走，没设就放原文件旁边
     const quality = Number((($('#cv-q') || {}).value) || 75);
     btnBusy('#cv-go', true, '正在转…');
     try {
@@ -4404,9 +7828,22 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
         log(`转好 ${r.dst.split(/[\\/]/).pop()}　${size(r.old)} → ${size(r.new)}（${pct}%）`, 'l-ok');
       });
       (j.failed || []).forEach(f => log(`${f[0]}：${f[1]}`, 'l-err'));
-      if ((j.rows || []).length) log(`一共转了 ${j.rows.length} 个`, 'l-ok');
+      const rows = j.rows || [], bad = j.failed || [];
+      if (rows.length) {
+        log(`一共转了 ${rows.length} 个`, 'l-ok');
+        // 成功就一句话：转好几个、多大；位置交给抽屉右边那个按钮
+        const total = rows.reduce((a, r) => a + (r.new || 0), 0);
+        const openAt = rows[0].dst || ST.out || '';
+        toast(`转好 ${rows.length} 个（${size(total)}）`, openAt ? { open: openAt } : undefined);
+      }
+      if (bad.length) {
+        finishBox('格式转换 · 有没转成的', `${bad.length} 个没转成`, bad.map(f => `${f[0]}：${f[1]}`).join('\n'));
+      } else if (!rows.length) {
+        finishBox('格式转换 没做成', '一个都没转成', '');
+      }
     } catch (e) {
       log(e.message, 'l-err');
+      finishBox('格式转换 没做成', e.message, '');
     } finally {
       btnBusy('#cv-go', false, '开始转');
     }
@@ -4747,9 +8184,62 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
 
   /* ---------- 日志坞 / 退出 ---------- */
 
+  // 最近文件夹这块撤了，旧版本存在浏览器里的那份记录顺手清掉，别留个死键
+  try { localStorage.removeItem('ftb.recentDirs'); } catch (e) {}
   initDockFold();
-  paintRecent();
   paintAllRanges();
+
+  // 侧栏信息区：磁盘剩余 + 自检快捷入口
+  function humanDisk(n) {
+    if (!n) return '—';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return `${n.toFixed(i === 0 ? 0 : 1)} ${u[i]}`;
+  }
+  async function refreshDisk() {
+    const el = $('#rail-disk');
+    if (!el) return;
+    try {
+      const j = await api('/api/diskfree', {});
+      el.textContent = j.free ? (trText('剩余') + ' ' + humanDisk(j.free)) : trText('磁盘剩余 —');
+    } catch { el.textContent = '磁盘剩余 —'; }
+  }
+  refreshDisk();
+
+  function jumpToCard(cardId) {
+    go('settings');
+    requestAnimationFrame(() => {
+      const card = $(cardId);
+      if (card) card.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    });
+  }
+  const railSc = $('#rail-selfcheck');
+  if (railSc) railSc.addEventListener('click', () => jumpToCard('#card-env'));
+  const railCl = $('#rail-clean');
+  if (railCl) railCl.addEventListener('click', () => jumpToCard('#card-clean'));
+  // 最小化留不留桌面气泡：默认留，改了立刻告诉窗口本体
+  {
+    const cb = $('#st-bubble');
+    if (cb) {
+      cb.checked = ST.bubble !== false;
+      cb.addEventListener('change', () => {
+        ST.bubble = !!cb.checked;
+        stSave();
+        hostSay(ST.bubble ? 'bubble:1' : 'bubble:0');
+      });
+    }
+  }
+  // 关窗确认里点「最小化」：先看要不要气泡
+  const railQuit = $('#rail-quit');
+  if (railQuit) railQuit.addEventListener('click', () => showQuit(true));
+
+  const railOut = $('#rail-out');
+  if (railOut) railOut.addEventListener('click', () => {
+    jumpToCard('#card-out');
+    const inp = $('#st-out');
+    if (inp) setTimeout(() => { inp.focus(); inp.select(); }, 380);
+  });
 
   on('#dock-toggle', 'click', () => {
     if (!dock) return;
@@ -4791,13 +8281,13 @@ const IN_BROWSER = /(^|[?&])w=browser(&|$)/.test(String(location.search || ""));
       const info = await api('/api/info');
       if ($('#ver')) $('#ver').textContent = `v${info.version}`;
       setState('就绪', 'ok');
-      log(`界面就绪，版本 ${info.version}，Python ${info.python}`, 'l-ok');
+      log(trText('界面就绪') + ' · v' + info.version + ' · Python ' + info.python, 'l-ok');
       log('选文件用「添加文件」按钮。', 'l-dim');
       // 显示环境自检：视口和缩放比，方便判断界面尺寸有没有对
       try {
-        log('视口 ' + innerWidth + '×' + innerHeight +
-            '，缩放比 ' + (devicePixelRatio || 1).toFixed(3) +
-            '，屏幕 ' + screen.width + '×' + screen.height, 'l-dim');
+        log(trText('视口') + ' ' + innerWidth + '×' + innerHeight +
+            ' · ' + trText('缩放比') + ' ' + (devicePixelRatio || 1).toFixed(3) +
+            ' · ' + trText('屏幕') + ' ' + screen.width + '×' + screen.height, 'l-dim');
       } catch (_) {}
     } catch (e) {
       setState('连不上', 'bad');

@@ -7,11 +7,19 @@ set -e
 DEST="$(cd "$(dirname "$0")" && pwd)"
 cd "$DEST"
 
-PY=python3
-command -v python3 >/dev/null 2>&1 || PY=python
-if ! command -v "$PY" >/dev/null 2>&1; then
-  echo "系统里没有 python3。先装：sudo apt install python3" >&2
-  exit 1
+# 优先用包内自带运行时（版本号不写死，按 runtime/bin/python3.* 探测）；
+# 包内运行时缺失时才退回系统 python3，保证旧环境仍有兜底。
+PY=""
+for c in "$DEST"/runtime/bin/python3.*; do
+  [ -x "$c" ] && PY="$c" && break
+done
+if [ -z "$PY" ]; then
+  PY=python3
+  command -v python3 >/dev/null 2>&1 || PY=python
+  if ! command -v "$PY" >/dev/null 2>&1; then
+    echo "包内没有自带运行时，系统里也没有 python3。" >&2
+    exit 1
+  fi
 fi
 
 "$PY" - <<'EOF' || exit 1

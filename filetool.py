@@ -49,17 +49,19 @@ import re
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import zipfile
 import zlib
 from pathlib import Path
 from pathlib import PurePosixPath
 
-VERSION = "1.3"
+VERSION = "2.3"
 IS_WIN = os.name == "nt"
+# 文件系统认不认大小写：Windows 和 macOS 不认，Linux 认
+_CI_FS = os.name == "nt" or sys.platform == "darwin"
 
 # =============================================================================
 # 0. 控制台 / 通用工具
@@ -111,6 +113,8 @@ _CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四":
               "壹": 1, "贰": 2, "叁": 3, "肆": 4, "伍": 5, "陆": 6, "柒": 7, "捌": 8, "玖": 9}
 _CN_UNITS = {"十": 10, "拾": 10, "百": 100, "佰": 100, "千": 1000, "仟": 1000}
 # 后面跟这些字时，"一二三" 才当数字看（第一卷 / 第三册 / 二〇二六年）
+# 中文数字全集，按「是不是数字」判断时统一用它（以前第二处又拼了一遍，漏了 拾佰仟）
+_CN_CHARS = "".join(list(_CN_DIGITS) + list(_CN_UNITS))
 _CN_UNIT_AFTER = "卷册章节篇部集期号页码次版批套份组表附年月日"
 _CN_RE = re.compile(r"\d+|[零〇一二两三四五六七八九十百千]+")
 
@@ -182,6 +186,11 @@ def info(msg: str) -> None:
     print(f"      {msg}")
 
 
+def note(msg: str) -> None:
+    """需要用户真看一眼、但还不是彻底失败的事（比如有几个文件没合进去）。"""
+    print(f"[注意] {msg}")
+
+
 # ---- 外部引擎命令行回显（后台控制台可见；密码/密钥打码）----
 _EXT_SECRET_SW = re.compile(r'^(-(?:hp|p|P|K))(:?)(.*)$')
 
@@ -233,6 +242,214 @@ def unique_path(path: Path) -> Path:
     raise RuntimeError(f"无法生成不冲突的文件名: {path}")
 
 
+# ---------------------------------------------------------------------------
+# 长路径
+#
+# Windows 的 260 字符上限不是 NTFS 的，是 Win32 API 的。加 \\?\ 前缀走的是
+# 另一套接口，绕开这个限制。不这么做的话，批量改名/解压/转格式做到一半就报
+# 「路径太长」，而这些操作恰恰是最容易把路径做长的。
+#
+# 用法：只有真要碰磁盘的时候才用 _lp()。给用户看、写日志、显示在界面上的
+# 一律用原路径，不然界面上会冒出一串 \\?\ 把人吓一跳。
+# ---------------------------------------------------------------------------
+_LONG_LIMIT = 235          # 留余量：调用方还会在后面接 ".tmp"、"_1" 之类
+_SEG_MAX = 240             # Windows 单段文件名上限 255，同样留余量
+
+
+def _lp(p) -> str:
+    r"""碰磁盘前的路径：Windows 上过长时加 \\?\ 前缀；其它平台原样返回。"""
+    s = str(p)
+    if not IS_WIN or len(s) < _LONG_LIMIT or s.startswith("\\\\?\\"):
+        return s
+    try:
+        ap = os.path.abspath(s)
+    except Exception:
+        return s
+    if ap.startswith("\\\\"):                  # UNC：\\server\share\...
+        return "\\\\?\\UNC\\" + ap[2:]
+    return "\\\\?\\" + ap
+
+
+# ---------------------------------------------------------------------------
+# 临时目录：自己建的每一个都登记，退出时统一删；进程被强杀也不留给用户
+# ---------------------------------------------------------------------------
+_TMP_PREFIXES = ("ft_extract_", "filetool_doctor_", "ftocr_", "fttbl_",
+                 "ftb_ig_", "ftpdf_", "ftb_bind_", "ftaes_", "ftchk_",
+                 "ftzip_", "fttmp_", "ftimg_", "ftcv_", "ftpk_", "ftpv_",
+                 "ftmark_", "ftprobe_", "ftcmp_", "ftfx_", "ftpr_", "ftloc_")
+_TMP_DIRS: list = []
+
+
+def _tmpdir(tag: str) -> Path:
+    """建一个本次进程专属的临时目录，退出（含异常）自动删。
+
+    名字里带 pid：万一是被强杀、断电，下一次启动靠这个 pid 认出"上一轮没收掉
+    的那个"，把死进程的目录收掉。用户在临时目录里不会攒出一堆认不出的东西。
+    """
+    d = Path(tempfile.mkdtemp(prefix=f"{tag}{os.getpid()}_"))
+    _TMP_DIRS.append(d)
+    return d
+
+
+def _drop_tmp(d) -> None:
+    """用完立刻删，别等退出。"""
+    if d is None:
+        return
+    d = Path(d)
+    try:
+        shutil.rmtree(d, ignore_errors=True)
+    finally:
+        try:
+            _TMP_DIRS.remove(d)
+        except ValueError:
+            pass
+
+
+def _pid_alive(pid: int) -> bool:
+    """那个进程还活着吗。活着就不许动它的临时目录。"""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid)        # 只查询，不动它
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259                   # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True                                     # 判不出就当活着，宁可不删
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except Exception:
+        return True
+    return True
+
+
+def _sweep_tmp() -> int:
+    """收掉上一轮没来得及清的临时目录。
+
+    只认自己这几个前缀、只动 pid 已经不在了的，别的一概不碰 ——
+    系统临时目录是大家共用的，宁可漏删也不能误删别人正在用的。
+    """
+    removed = 0
+    try:
+        base = Path(tempfile.gettempdir())
+        for tag in _TMP_PREFIXES:
+            for d in base.glob(tag + "*"):
+                try:
+                    if not d.is_dir():
+                        continue
+                    pid_txt = d.name[len(tag):].split("_", 1)[0]
+                    if not pid_txt.isdigit() or _pid_alive(int(pid_txt)):
+                        continue
+                    shutil.rmtree(d, ignore_errors=True)
+                    removed += 1
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return removed
+
+
+@atexit.register
+def _tmp_cleanup_all() -> None:
+    """退出兜底：本次建的临时目录一个都不留。"""
+    for d in list(_TMP_DIRS):
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+        except Exception:
+            pass
+    _TMP_DIRS.clear()
+
+
+@contextlib.contextmanager
+def _tmp_cm(tag: str = "fttmp_"):
+    """用完就删的临时目录，语义和 tempfile.TemporaryDirectory 一样。
+
+    区别只在名字里带 pid：TemporaryDirectory 建的是 tmpab3x9 这种随机名，
+    一旦进程被强杀/断电，谁也认不出这是谁留下的，只能在 Temp 里一直躺着。
+    带上 pid 之后，下次启动 _sweep_tmp() 就能认出来收掉。
+    """
+    d = _tmpdir(tag)
+    try:
+        yield d
+    finally:
+        _drop_tmp(d)
+
+
+@contextlib.contextmanager
+def _tmp_scope():
+    """一次操作里的临时目录，出了这个圈就删干净，中途报错也一样。"""
+    made = []
+
+    def _make(tag: str) -> Path:
+        d = _tmpdir(tag)
+        made.append(d)
+        return d
+
+    try:
+        yield _make
+    finally:
+        for d in made:
+            _drop_tmp(d)
+
+
+def _seg_len(name: str) -> int:
+    """一段名字占多少"单位"。口径跟文件系统走，不能只数字符个数：
+
+    Windows 数的是 UTF-16 码元（一个汉字算 1，emoji 算 2），上限 255；
+    Linux / macOS 数的是 UTF-8 字节（一个汉字算 3），上限 255 字节。
+    以前只按字符数截到 240，中文名照样是 720 字节，在 Linux 上还是写不进去。
+    """
+    if IS_WIN:
+        return len(name.encode("utf-16-le")) // 2
+    return len(name.encode("utf-8"))
+
+
+def _mv(a, b):
+    """搬文件。Windows 上路径过长时自动加长路径前缀，别让用户在深目录里搬不动。"""
+    return shutil.move(_lp(a), _lp(b))
+
+
+def _cp(a, b):
+    """复制文件，路径过长同样自动处理。"""
+    return shutil.copy2(_lp(a), _lp(b))
+
+
+def _fit_segment(name: str, keep_ext: bool = True) -> str:
+    """单段名字超长就截短，扩展名保住。
+
+    这一条跟 _lp 不一样：单段超过上限是文件系统自己就不收，加长路径前缀
+    也没用，所以只能截。截了名字总比整个操作失败强 —— 用户拿到文件，看名字
+    知道自己起了个太长的名字，也不至于一批活全废。
+    """
+    if _seg_len(name) <= _SEG_MAX:
+        return name
+    stem, ext = name, ""
+    if keep_ext:
+        a, dot, b = name.rpartition(".")
+        if dot and a and 0 < len(b) <= 12:
+            stem, ext = a, b
+    base = ("." + ext) if ext else ""
+    out = stem
+    while out and _seg_len(out + base) > _SEG_MAX:
+        out = out[: -max(1, len(out) // 8)]      # 一次多削一点，别一个字符一个字符挪
+    if not out:
+        out = "x"
+    return out + base
+
+
 # =============================================================================
 # 1. 编码自动探测（UTF-8 / GBK / UTF-16 / 其它）
 # =============================================================================
@@ -244,14 +461,6 @@ _BOM_TABLE = (
     (b"\xff\xfe", "utf-16-le"),
     (b"\xfe\xff", "utf-16-be"),
 )
-
-
-def _cjk_ratio(text: str) -> float:
-    """中文字符占比，用来校正第三方探测的误判（如 GBK 被认成韩文 cp949）。"""
-    if not text:
-        return 0.0
-    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf")
-    return cjk / len(text)
 
 
 # ---------------------------------------------------------------------------
@@ -585,16 +794,6 @@ def read_text_auto(path: Path) -> tuple[str, str]:
     except Exception:
         enc, text = "latin-1", raw.decode("latin-1", errors="replace")
     return text, enc
-
-
-def write_text_auto(path: Path, text: str, encoding: str = "auto") -> str:
-    """
-    encoding='auto'：.csv/.txt 用 utf-8-sig（Excel 双击打开不乱码），其余 utf-8。
-    """
-    if encoding == "auto":
-        encoding = "utf-8-sig" if path.suffix.lower() in (".csv", ".txt") else "utf-8"
-    path.write_text(text, encoding=encoding, newline="\n")
-    return encoding
 
 
 # =============================================================================
@@ -1314,6 +1513,91 @@ def _is_junk(name: str) -> bool:
             or low.endswith(_JUNK_TAILS))
 
 
+def _is_residue(name: str) -> bool:
+    """清理维护判定：Office 锁文件 / 缩略图缓存 / 未完成下载等残留。
+    desktop.ini 是系统文件夹视图配置，保留不删。"""
+    low = name.lower()
+    if low == "desktop.ini":
+        return False
+    if low in {"thumbs.db", "ehthumbs.db", ".ds_store", ".directory"}:
+        return True
+    if name.startswith("~$") or low.startswith("~lock."):
+        return True
+    if low.endswith((".tmp", ".temp", ".crdownload", ".part", ".download")):
+        return True
+    return False
+
+
+def _is_root_dir(p: Path) -> bool:
+    """是不是盘根目录 / 文件系统根（如 C:\\、D:\\、/）。这种范围太大，禁止整盘扫描。"""
+    try:
+        rp = p.expanduser().resolve()
+        return rp.parent == rp or rp == rp.anchor
+    except OSError:
+        return False
+
+
+def _collect_cleanup(root: Path, include_junk: bool, include_empty: bool,
+                     skip_names: set[str] | None = None, progress=None):
+    """扫描收集可清理项（不删任何东西）：残留文件 + 整棵树都空的文件夹。
+
+    progress(seen_dirs, None, cur_name)：边扫边报，界面好显示「正在统计」。
+    """
+    if _is_root_dir(root):
+        raise ValueError("不允许扫描整个盘或根目录，请选一个具体的文件夹")
+    skip = skip_names or set(DEFAULT_SKIP)
+    junk_files: list[Path] = []
+    dir_files: dict[Path, int] = {}
+
+    stack = [root]
+    seen = 0
+    while stack:
+        cur = stack.pop()
+        seen += 1
+        if progress and seen % 200 == 1:
+            try:
+                progress(seen, None, cur.name or str(cur))
+            except Exception:
+                pass
+        dir_files.setdefault(cur, 0)
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name in skip:
+                                continue
+                            d = Path(entry.path)
+                            dir_files.setdefault(d, 0)
+                            stack.append(d)
+                        elif entry.is_file(follow_symlinks=False):
+                            if include_junk and _is_residue(entry.name):
+                                junk_files.append(Path(entry.path))
+                            dir_files[cur] += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    # 自底向上累计：子目录里的文件数算进父目录
+    all_dirs = list(dir_files.keys())
+    depth = {p: len(p.relative_to(root).parts) if p != root else 0 for p in all_dirs}
+    for p in sorted(all_dirs, key=lambda x: -depth[x]):
+        if p == root:
+            continue
+        parent = p.parent
+        if parent in dir_files:
+            dir_files[parent] += dir_files[p]
+
+    empty_dirs: list[Path] = []
+    if include_empty:
+        empty_dirs = [p for p in all_dirs if p != root and dir_files[p] == 0]
+        # 先删最深的空子目录，父目录才会跟着变空
+        empty_dirs.sort(key=lambda p: -depth[p])
+
+    return {"junk_files": junk_files, "empty_dirs": empty_dirs}
+
+
 _SEQ_TAIL = re.compile(r"(\d+)(?!.*\d)")
 
 
@@ -1351,43 +1635,6 @@ def _seq_analysis(names: list[str]) -> dict | None:
     dups = {v: ns for v, ns in seen.items() if len(ns) > 1}
     gaps = [i for i in range(mn, mx + 1) if i not in seen]
     return {"start": mn, "end": mx, "dups": dups, "gaps": gaps}
-
-
-def _ext_line(ext: str, cnt: int, last: str, info: dict | None, pad: str) -> str:
-    """一行汇总：编号类才报末号，不是编号的只报数量。"""
-    if not info:
-        return f"{pad}{ext:<10} {cnt:>4} 个"
-    return f"{pad}{ext:<10} {cnt:>4} 个    最后一个：{last}{_seq_hint(cnt, last, info)}"
-
-
-def _seq_hint(count: int, last: str, info: dict | None) -> str:
-    """连续就一句话带过；有问题只给问题（缺号/重号另起行）。"""
-    if not info:
-        return ""
-    if not info["gaps"] and not info["dups"]:
-        return f"（序号 {info['start']}–{info['end']} 连续）"
-    if info["start"] != 1:
-        return f"（起始号 {info['start']}）"
-    return ""
-
-
-def _seq_lines(info: dict | None, limit: int = 6) -> list[str]:
-    """缺号 / 重号明细，正常就返回空列表（正常不展示）。"""
-    if not info:
-        return []
-    out: list[str] = []
-    if info["gaps"]:
-        head = f"缺号：{_num_ranges(info['gaps'][:40])}"
-        if len(info["gaps"]) > 40:
-            head += " ……"
-        out.append(f"{head}（共缺 {len(info['gaps'])} 个）")
-    if info["dups"]:
-        keys = sorted(info["dups"])
-        for v in keys[:limit]:
-            out.append(f"重号：{v} → " + " / ".join(info["dups"][v][:4]))
-        if len(keys) > limit:
-            out.append(f"重号：还有 {len(keys) - limit} 组重复")
-    return out
 
 
 def _ext_rows(row: dict) -> list[tuple[str, list]]:
@@ -1807,15 +2054,25 @@ def _collect_files(folder: Path, ext_filter: str | None, recursive: bool,
 
 
 def _col_index(ref: str) -> int:
-    """'A' / 'a' / '1' → 1-based 列号"""
-    ref = str(ref).strip()
+    """列 → 1-based 列号，认不出返回 0。
+
+    'A'→1、'AB'→28、'A1'→1（只看字母，后面的行号不管）、'3'→3（纯数字当列号）。
+    这个函数以前在文件里有个三份同名实现，兜底各不相同（有的回 1、有的回 0），
+    后定义的那份悄悄顶掉前面的，调用方却按各自的心智模型在用 —— 这类"同名覆盖"
+    是最难查的一类 bug，所以合并成这一份，要点写在这儿。
+    """
+    ref = str(ref or "").strip()
+    if not ref:
+        return 0
     if ref.isdigit():
-        return max(1, int(ref))
+        return int(ref)
+    m = re.match(r"[A-Za-z]+", ref)
+    if not m:
+        return 0
     n = 0
-    for ch in ref.upper():
-        if "A" <= ch <= "Z":
-            n = n * 26 + (ord(ch) - 64)
-    return max(1, n)
+    for ch in m.group(0).upper():
+        n = n * 26 + (ord(ch) - 64)
+    return n
 
 
 def _cell(row: list, idx: int) -> str:
@@ -1838,21 +2095,29 @@ def _apply_rename(folder: Path, pairs: list, dry_run: bool) -> Path | None:
     两阶段改名，避免 077→078 时撞到还没改的 078。
     返回撤销日志路径（dry_run 时返回 None）。
     """
+    global _LAST_UNDO
     if not pairs:
         warn("没有需要改名的文件")
         return None
 
-    existing = {p.name for p in folder.iterdir()} - {src.name for src, _ in pairs}
+    # Windows / macOS 的文件系统不认大小写：A.PDF 和 a.pdf 是同一个文件。
+    # 以前这里按原字符串比，这种撞名判不出来，等真去改的时候才失败，
+    # 而那时文件已经被挪成临时名了 —— 用户看到的就是"文件不见了"。
+    def _fold(n: str) -> str:
+        n = unicodedata.normalize("NFC", str(n))
+        return n.casefold() if _CI_FS else n
+
+    existing = {_fold(p.name) for p in folder.iterdir()} - {_fold(src.name) for src, _ in pairs}
     problems = []
     seen: dict[str, str] = {}
     for src, dst in pairs:
         if not src.exists():
             problems.append(f"源文件不存在：{src.name}")
-        if dst.name in existing:
+        if _fold(dst.name) in existing:
             problems.append(f"目标名已被其它文件占用：{dst.name}")
-        if dst.name in seen:
-            problems.append(f"目标名重复：{dst.name}")
-        seen[dst.name] = src.name
+        if _fold(dst.name) in seen:
+            problems.append(f"目标名重复（和「{seen[_fold(dst.name)]}」撞了）：{dst.name}")
+        seen[_fold(dst.name)] = src.name
     if problems:
         for p in problems[:20]:
             print(f"  [冲突] {p}")
@@ -1869,23 +2134,54 @@ def _apply_rename(folder: Path, pairs: list, dry_run: bool) -> Path | None:
     try:
         for i, (src, dst) in enumerate(pairs):
             tmp = folder / f"{tmp_tag}_{i}"
-            src.rename(tmp)
+            Path(_lp(src)).rename(_lp(tmp))
             staged.append((src, dst, tmp))
     except Exception as exc:
         for src, _dst, tmp in staged:
             try:
-                tmp.rename(src)
+                Path(_lp(tmp)).rename(_lp(src))
             except Exception:
                 pass
         die(f"改名中途失败，已尽量回滚。原因：{_explain_error(exc)}（{exc}）")
 
+    # 第二步：临时名 → 最终名。这一步以前没有任何保护，中途一失败（目标被
+    # 别的程序占着、名字太长被拒、盘满了），已经搬过去的还在临时名上，
+    # 用户打开文件夹看到一堆 .filetool_tmp_xxx，等于文件"没了"。
+    # 现在失败的当场退回原名，并把已经改好的记住，报清楚改了几个。
     record = []
+    broke = None
     for src, dst, tmp in staged:
-        tmp.rename(dst)
+        try:
+            Path(_lp(tmp)).rename(_lp(dst))
+        except Exception as exc:
+            broke = (src, dst, exc)
+            break
         record.append([str(src.name), str(dst.name)])
+    if broke:
+        _src, _dst, _exc = broke
+        put_back = 0
+        for st_src, _st_dst, st_tmp in staged:
+            try:
+                if st_tmp.exists():
+                    Path(_lp(st_tmp)).rename(_lp(st_src))
+                    put_back += 1
+            except Exception:
+                pass
+        log_path = folder / ".filetool_undo.json"
+        if record:
+            try:
+                log_path.write_text(
+                    json.dumps({"dir": str(folder), "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "pairs": record}, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+                _LAST_UNDO = log_path
+            except OSError:
+                pass
+        die(f"改到「{_dst.name}」这一步没成：{_explain_error(_exc)}\n"
+            f"   前面已经改好的 {len(record)} 个保持新名字（可以撤销），"
+            f"剩下 {put_back} 个原样退回，没有文件留在临时名上。")
 
     log_path = folder / ".filetool_undo.json"
-    global _LAST_UNDO
     _LAST_UNDO = log_path
     log_path.write_text(
         json.dumps({"dir": str(folder), "time": time.strftime("%Y-%m-%d %H:%M:%S"), "pairs": record},
@@ -2254,35 +2550,6 @@ def cmd_rename_excel(args) -> None:
         open_out(folder)
 
 
-def _print_numbered(objs: list, limit: int = 40, width: int = 3) -> None:
-    for i, o in enumerate(objs[:limit], start=1):
-        tag = "[夹]" if o.is_dir() else "[件]"
-        print(f"  {str(i).rjust(width)}. {tag} {o.name}")
-    if len(objs) > limit:
-        print(f"  … 共 {len(objs)} 个")
-
-
-def _sel_indices(text: str, n: int) -> list[int]:
-    """解析 1 / 1-9 / 1,5 / 1 3 5，返回 0-based 下标；空=全部。"""
-    text = (text or "").strip()
-    if not text:
-        return list(range(n))
-    idx: list[int] = []
-    for part in re.split(r"[,，、;；\s]+", text):
-        if not part:
-            continue
-        m = re.fullmatch(r"(\d+)\s*[-~—]\s*(\d+)", part)
-        if m:
-            a, b = int(m.group(1)), int(m.group(2))
-            if a > b:
-                a, b = b, a
-            idx.extend(range(a, b + 1))
-        elif part.isdigit():
-            idx.append(int(part))
-    out = sorted({i - 1 for i in idx if 1 <= i <= n})
-    return out
-
-
 def _names_from_table(table: list[list[str]]) -> list[str]:
     """从名单里取「新名字」：两列时取第二列(B)，一列时取第一列(A)。"""
     rows = list(table)
@@ -2389,15 +2656,15 @@ def cmd_rename_undo(args) -> None:
     staged = []
     for i, (src, dst) in enumerate(pairs):
         tmp = target_dir / f"{tmp_tag}_{i}"
-        src.rename(tmp)
+        Path(_lp(src)).rename(_lp(tmp))
         staged.append((dst, tmp))
     done = 0
     for dst, tmp in staged:
         if dst.exists():
             print(f"  [跳过] 原文件名已被占用：{dst.name}")
-            tmp.rename(unique_path(dst))
+            Path(_lp(tmp)).rename(_lp(unique_path(dst)))
             continue
-        tmp.rename(dst)
+        Path(_lp(tmp)).rename(_lp(dst))
         done += 1
     ok(f"已回滚 {done} 个文件")
     try:
@@ -2433,7 +2700,7 @@ def _safe_dir_path(raw: str) -> tuple[str, list[str]]:
         if part in ("", ".", ".."):
             notes.append("已跳过非法层级（. 或 ..）")
             continue
-        cleaned = _WIN_ILLEGAL.sub("_", part).rstrip(" .")
+        cleaned = _fit_segment(_WIN_ILLEGAL.sub("_", part).rstrip(" ."))
         if cleaned != part:
             notes.append(f"「{part}」含 Windows 非法字符或结尾空格，已改为「{cleaned}」")
         if not cleaned:
@@ -2976,7 +3243,7 @@ def _aes_cbc_bulk(key: bytes, data: bytes, iv: bytes, decrypt: bool = False) -> 
                 bc.BCryptCloseAlgorithmProvider(alg, 0)
         except Exception:
             pass
-    with tempfile.TemporaryDirectory() as td:
+    with _tmp_cm("ftaes_") as td:
         src = Path(td) / "in.bin"
         dst = Path(td) / "out.bin"
         src.write_bytes(data)
@@ -3243,7 +3510,7 @@ def _verify_encrypted(path: Path, password: str, backend: str) -> None:
                 raise RuntimeError(f"压缩包自检没通过：{bad}")
         return
     if backend == "zip":
-        with tempfile.TemporaryDirectory() as td:
+        with _tmp_cm("ftchk_") as td:
             try:
                 zipaes_extract(path, Path(td), password)
             except Exception as exc:
@@ -3251,7 +3518,7 @@ def _verify_encrypted(path: Path, password: str, backend: str) -> None:
         return
     if not find_archivers():
         return
-    with tempfile.TemporaryDirectory() as td:
+    with _tmp_cm("ftchk_") as td:
         try:
             archiver_extract(path, Path(td), password)
         except Exception as exc:
@@ -3452,14 +3719,6 @@ def _progress_step(done: int, total: int) -> None:
     eta_txt = ("剩 " + _fmt_eta(eta)) if eta >= 0 else "剩 计算中"
     print(f"\r  [{bar}] {pct:5.1f}%  {human_size(done)}/{human_size(total)}  "
           f"{speed}  {eta_txt}      ", end="", flush=True)
-
-
-def _progress_note(msg: str) -> None:
-    """进度行下面插一条提示（会顶掉当前进度行，随后自动重画）。"""
-    if _PROG_ACTIVE:
-        print(f"\r    {msg}")
-        global _PROG_LASTT
-        _PROG_LASTT = 0.0
 
 
 def _progress_end() -> float:
@@ -3839,89 +4098,27 @@ _ENGINE_SPECS = [
                    "batch conversion runs on its multithreaded engine, much faster over hundreds of images, "
                    "and it auto-rotates by photo orientation.",
     },
+    {
+        "key": "lt", "name": "LanguageTool",
+        "probe": lambda: (_lt_resolve() or [None, None])[1] or "",
+        "tabs": "文档校对", "tabs_en": "Proofread",
+        "gain": "装了以后校对时外接增强语法、拼写、风格检查，中英文均可；没装不影响内置规则。",
+        "gain_en": "Adds external grammar / spelling / style checks during proofread when installed; "
+                   "built-in rules still work without it.",
+    },
+    {
+        "key": "proselint", "name": "proselint",
+        "probe": lambda: shutil.which("proselint") or "",
+        "tabs": "文档校对", "tabs_en": "Proofread",
+        "gain": "英文散文风格检查；纯 Python 命令行，装了才在英文校对里增强。",
+        "gain_en": "English prose style checks; a Python CLI used only for English when installed.",
+    },
 ]
 # 文档转 PDF 不列进来：它不是在"增强"本工具，本工具就是让这台机器上
 # 已有的 WPS / Office / LibreOffice 去转，没装哪一个都转不了。这条写在功能页里说清。
 
 
 _PLUGIN_CACHE: dict | None = None
-
-
-def _win_app_list() -> list[dict]:
-    """一次性把「装了什么」从注册表卸载项里捞出来。比逐个翻盘快得多。"""
-    if os.name != "nt":
-        return []
-    try:
-        import winreg
-    except Exception:
-        return []
-    roots = [(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-             (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")]
-    out: list[dict] = []
-    for root, sub in roots:
-        try:
-            k = winreg.OpenKey(root, sub)
-        except OSError:
-            continue
-        try:
-            n = winreg.QueryInfoKey(k)[0]
-        except OSError:
-            continue
-        for i in range(n):
-            try:
-                sk = winreg.OpenKey(k, winreg.EnumKey(k, i))
-            except OSError:
-                continue
-            d = {}
-            for field in ("DisplayName", "InstallLocation", "DisplayIcon"):
-                try:
-                    d[field] = str(winreg.QueryValueEx(sk, field)[0])
-                except OSError:
-                    pass
-            try:
-                sk.Close()
-            except Exception:
-                pass
-            if d.get("DisplayName"):
-                out.append(d)
-    return out
-
-
-def _plug_hit(aliases, exes, app_list) -> str:
-    """认到了就返回一句「装在哪」，认不到返回空。"""
-    for a in aliases:
-        w = shutil.which(a)
-        if w:
-            return "已装"
-    for d in app_list:
-        nm = (d.get("DisplayName") or "").lower()
-        for a in aliases:
-            if a and a.lower() in nm:
-                loc = d.get("InstallLocation") or ""
-                if loc and os.path.isdir(loc):
-                    for e in exes:
-                        if (Path(loc) / e).exists():
-                            return str(Path(loc) / e)
-                    return loc
-                return d.get("DisplayIcon") or "已安装"
-    # 常见安装位置兜底（绿色版、没写注册表的）
-    for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", ""),
-                 os.environ.get("LOCALAPPDATA", "")):
-        if not base:
-            continue
-        for sub in ("7-Zip", "WinRAR", "Bandizip", "ffmpeg", "FFmpeg", "VLC", "IrfanView",
-                    "XnView", "XnViewMP", "FastStone Image Viewer", "Honeyview", "ACDSee",
-                    "Paint.NET", "ImageMagick-7.1.1-Q16-HDRI", "Audacity", "foobar2000",
-                    "GoldWave", "LibreOffice", "LibreOffice\\program", "Adobe"):
-            for e in exes:
-                try:
-                    cand = Path(base) / sub / e
-                    if cand.is_file():
-                        return str(cand)
-                except OSError:
-                    pass
-    return ""
 
 
 def scan_plugins(fresh: bool = False) -> dict:
@@ -4145,51 +4342,6 @@ def pack_archive(inputs: list, out: Path, fmt: str = "7z", password: str = "") -
 _ANYTXT_CACHE: str | None = None
 
 
-def find_anytxt(fresh: bool = False) -> str:
-    """找 AnyTXT Searcher 的可执行文件（装在哪个盘、哪个目录都认）。"""
-    global _ANYTXT_CACHE
-    if _ANYTXT_CACHE is not None and not fresh:
-        return _ANYTXT_CACHE
-    p = _first_exe(("atgui", "atgui.exe"), ())
-    if p:
-        _ANYTXT_CACHE = p
-        return p
-    dirs = (_installed_dirs("Anytxt Searcher", "AnyTXT Searcher", "AnytxtSearcher", "Anytxt")
-            + _reg_app_paths(r"SOFTWARE\Anytxt", r"SOFTWARE\WOW6432Node\Anytxt",
-                             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Anytxt Searcher",
-                             r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Anytxt Searcher"))
-    hit = _exe_from(dirs, ("atgui.exe", "AnyTXT.exe", "Anytxt.exe"))
-    if not hit:
-        # 名字不固定的绿色版：在找到的目录里翻一遍 exe，认名字带 atgui / anytxt 的
-        for d in dirs:
-            try:
-                for f in sorted(Path(d).glob("*.exe")):
-                    low = f.name.lower()
-                    if "atgui" in low or "anytxt" in low or "anytxt" in low:
-                        hit = str(f)
-                        break
-            except OSError:
-                continue
-            if hit:
-                break
-    _ANYTXT_CACHE = hit
-    return _ANYTXT_CACHE
-
-
-def anytxt_search(q: str, drive: str = "", ext: str = "") -> bool:
-    """调 AnyTXT 自己的界面去搜（全格式全文，索引过就是秒出）。"""
-    exe = find_anytxt()
-    if not exe:
-        return False
-    argv = [exe, "/s", q]
-    if drive:
-        argv += ["/d", drive.rstrip("\\/:").rstrip("\\/") + ":"]
-    if ext:
-        argv += ["/e", ext.lstrip(".")]
-    subprocess.Popen(argv, close_fds=True)
-    return True
-
-
 def system_tar() -> str:
     """系统自带的 tar。
 
@@ -4286,18 +4438,6 @@ def _zip_all_files(inputs: list) -> list[tuple[Path, str]]:
     return rows
 
 
-def _zip_stream(zf, src: Path, arc: str, on_bytes=None) -> None:
-    """分块写进压缩包，写完一块就回报字节数（大文件也能看到进度）。"""
-    with open(src, "rb") as fin, zf.open(arc, "w", force_zip64=True) as fout:
-        while True:
-            buf = fin.read(1024 * 1024)
-            if not buf:
-                break
-            fout.write(buf)
-            if on_bytes:
-                on_bytes(len(buf))
-
-
 # --------------- 纯 Python AES-256 ZIP（WinZip AE-2 标准） ----------------
 # 算法照 7-Zip / WinZip 的做法：PBKDF2-HMAC-SHA1(1000 轮) 派生密钥，AES-256-CTR 加密数据，
 # HMAC-SHA1 校验 10 字节。生成的 .zip 用 7-Zip / WinRAR / Bandizip 都能直接输入密码打开。
@@ -4349,7 +4489,7 @@ def _aes_ecb_bulk(key: bytes, data: bytes) -> bytes:
                 eng.close()
         except Exception as exc:
             globals()["_LAST_ECB_ERR"] = f"BCrypt：{str(exc)[:70]}"
-    with tempfile.TemporaryDirectory() as td:
+    with _tmp_cm("ftaes_") as td:
         src = Path(td) / "in.bin"
         dst = Path(td) / "out.bin"
         src.write_bytes(data)
@@ -4431,66 +4571,6 @@ class _ZipAesCtr:
             self._ks = self._ks[take:]
             pos += take
         return bytes(out)
-
-
-def zipaes_write(rows: list, out_zip: Path, password, tick=None, compress: bool = True) -> Path:
-    """rows=[(源文件, 压缩包内名字)]。
-
-    password 为空 → 只压缩，不加密（谁都能打开）
-    compress=False → 只加密不压缩（打包但不缩小体积，速度快）
-    """
-    if out_zip.exists():
-        out_zip = unique_path(out_zip)
-    part = _atomic_target(out_zip)
-    if not password:
-        # 只要压缩：普通 ZIP，别的电脑解压不需要密码
-        with zipfile.ZipFile(part, "w",
-                             zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED) as zf:
-            for src, arc in rows:
-                zf.write(src, arc.replace(os.sep, "/"))
-                if tick:
-                    with contextlib.suppress(OSError):
-                        tick(src.stat().st_size)
-        _commit(part, out_zip)
-        return out_zip
-    body = bytearray()
-    central = bytearray()
-    for src, arc in rows:
-        data = src.read_bytes()
-        if compress:
-            co = zlib.compressobj(9, zlib.DEFLATED, -15)
-            comp = co.compress(data) + co.flush()
-            method = 8
-            if len(comp) >= len(data):
-                method, comp = 0, data
-        else:
-            method, comp = 0, data
-        salt = os.urandom(16)
-        enc_key, auth_key, verify = _zipaes_derive(password, salt, 3)
-        ct = _ZipAesCtrFast(enc_key).xor(comp)
-        mac = hmac.new(auth_key, ct, hashlib.sha1).digest()[:10]
-        payload = salt + verify + ct + mac
-        name_b = arc.replace(os.sep, "/").encode("utf-8")
-        extra = struct.pack("<HHH2sBH", _ZIPAES_EXTRA, 7, 2, b"AE", 3, method)
-        flag = 0x0001 | 0x0800
-        size = len(payload)
-        plain_size = len(data)
-        offset = len(body)
-        body += struct.pack("<IHHHHHIIIHH", 0x04034B50, 51, flag, 99, 0, 0x21,
-                            0, size, plain_size, len(name_b), len(extra))
-        body += name_b + extra + payload
-        central += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 51, 51, flag, 99, 0, 0x21,
-                               0, size, plain_size, len(name_b), len(extra), 0, 0, 0,
-                               0o100644 << 16, offset)
-        central += name_b + extra
-        if tick:
-            tick(len(data))
-    cd_off = len(body)
-    eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, len(rows), len(rows),
-                       len(central), cd_off, 0)
-    part.write_bytes(bytes(body) + bytes(central) + eocd)
-    _commit(part, out_zip)
-    return out_zip
 
 
 class _ZipAesStream:
@@ -4859,7 +4939,7 @@ def _settle_single_top(stage: Path, parent: Path) -> Path | None:
     only = entries[0]
     dst = unique_path(parent / only.name)
     try:
-        shutil.move(str(only), str(dst))
+        _mv(str(only), str(dst))
     except OSError:
         return None
     # 唯一条目已移走，清掉 TEMP 里的空壳（顺带处理可能的隐藏占位文件）。
@@ -4879,38 +4959,6 @@ def zip_decrypt(src: Path, out_dir: Path, password: str) -> None:
     _progress_end()
     if not members:
         raise ValueError("压缩包里没有文件")
-
-
-def seven_encrypt(inputs: list, out_7z: Path, password: str, seven: str) -> Path:
-    if out_7z.exists():
-        out_7z = unique_path(out_7z)
-    part = _atomic_target(out_7z)
-    cmd = [seven, "a", "-t7z", "-mhe=on", f"-p{password}", "-mx=5", str(part)] + [str(p) for p in inputs]
-    _log_ext(cmd)
-    import subprocess
-
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"7-Zip 失败：{proc.stderr.strip() or proc.stdout.strip()}")
-        if not part.exists() or part.stat().st_size == 0:
-            raise RuntimeError("7-Zip 没有生成文件")
-        _commit(part, out_7z)
-    except BaseException:
-        _abort(part)
-        raise
-    ok(f"已生成 7z 加密包（含文件名加密）：{out_7z.name}")
-    return out_7z
-
-
-def seven_decrypt(src: Path, out_dir: Path, password: str, seven: str) -> None:
-    import subprocess
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [seven, "x", f"-p{password}", f"-o{out_dir}", "-y", str(src)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"7-Zip 解压失败（多半是密码不对）：{proc.stderr.strip() or proc.stdout.strip()}")
 
 
 def _read_password(prompt: str) -> str:
@@ -5610,25 +5658,23 @@ LOCK_SUFFIX = ".lock"
 _OBF_SHIFT = 7
 
 
-def _obf_code(s: str) -> str:
-    """口令混淆成 "数字,数字,..."，只是不把口令明文写在文件里（形式锁，不算加密）。"""
-    return ",".join(str(ord(ch) + _OBF_SHIFT) for ch in s)
+def _check_out_dir(raw, action: str = "输出"):
+    """把 --out 解析成输出目录。
 
-
-def _read_shell_paths(shell: Path) -> tuple[Path, Path] | None:
-    """从壳脚本里读回 原件路径 和 锁文件路径。"""
-    try:
-        if shell.suffix.lower() == ".vbs":
-            txt = shell.read_bytes().decode("utf-16-le", "ignore")
-        else:
-            txt = shell.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
+    这里要的是「输出到哪个文件夹」，不是「输出叫什么名字」。用户很容易填成
+    a.bin / 结果.zip 这种文件名，旧版会静默建一个同名文件夹、产物跑进去，
+    人还以为文件没生成。宁可当场说清楚。
+    """
+    if not raw:
         return None
-    m1 = re.search(r'origin\s*=\s*"([^"]*)"', txt)
-    m2 = re.search(r'locked\s*=\s*"([^"]*)"', txt)
-    if not (m1 and m2):
-        return None
-    return Path(m1.group(1)), Path(m2.group(1))
+    p = Path(str(raw)).expanduser().resolve()
+    if p.exists() and p.is_file():
+        die(f"--out 要填文件夹，不是文件：{p}\n"
+            f"   想去这个目录里，就填它所在的文件夹：{p.parent}")
+    if (not p.exists()) and p.suffix.lower() in (".zip", ".7z", ".rar", ".toolenc", ".enc", ".bin"):
+        die(f"--out 要填文件夹，你填的看起来是个文件名：{p.name}\n"
+            f"   去掉文件名试试：--out {p.parent}")
+    return p
 
 
 def cmd_encrypt(args) -> None:
@@ -5666,7 +5712,7 @@ def cmd_encrypt(args) -> None:
         info("只压缩：不设密码，任何电脑解压都不用输密码。")
     elif mode == "enc":
         info("只加密不压缩：适合图片、PDF 这类本来就压不动的文件，速度快、体积不变。")
-    out_dir = Path(args.out).expanduser().resolve() if args.out else None
+    out_dir = _check_out_dir(args.out, "加密")
     produced: list[Path] = []
     done: list[tuple[Path, Path]] = []
 
@@ -5677,7 +5723,7 @@ def cmd_encrypt(args) -> None:
             t_item = time.time()
             if backend == "toolenc":
                 if item.is_dir():
-                    with tempfile.TemporaryDirectory() as td:
+                    with _tmp_cm("ftzip_") as td:
                         tmp_zip = Path(td) / f"{item.name}.zip"
                         with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
                             _zip_dir_into(zf, item, show_progress=True)
@@ -5708,12 +5754,13 @@ def cmd_encrypt(args) -> None:
             continue
 
     keep = getattr(args, "keep", False)
-    if keep:
-        for item, _out in done:
-            info(f"  保留了原文件：{item}")
-        if done:
-            warn("因为加了 --keep，原文件还在 —— 它是明文，别人能直接打开")
-    for item, out_path in done if not keep else []:
+    # 默认保留原文件：加密是有风险的操作，原文件一旦删了就找不回来。
+    # 确实想删的，加 --remove 明确表态才删。
+    remove_after = bool(getattr(args, "remove", False)) and not keep
+    if done and not remove_after:
+        info("原文件保留着（它还是明文）。确认密文能正常打开后再自己删，"
+             "或者加 --remove 让工具删。")
+    for item, out_path in done if remove_after else []:
         if not item.exists():
             continue
         try:
@@ -5731,7 +5778,7 @@ def cmd_encrypt(args) -> None:
     if produced:
         open_out(produced[0])
     if backend == "7z" and produced:
-        info(f"  这个包是用 {archiver_label()} 打的加密包，Windows 自带解压可能打不开，"
+        info(f"  这个包是用 {archiver_label()} 打的加密包，Windows 自带解压可能解不出来，"
              "用任意压缩软件（或本工具菜单 [5]）解。")
 
 
@@ -5816,7 +5863,7 @@ def cmd_decrypt(args) -> None:
             raise NeedPassword([i.name for i in locked], kind=kind)
         if not getattr(args, "force", False):
             password = _ask_password(args, "输入", confirm=False)
-    out_dir = Path(args.out).expanduser().resolve() if args.out else None
+    out_dir = _check_out_dir(args.out, "解密")
 
     for item in inputs:
         target = out_dir if out_dir else item.parent
@@ -5864,7 +5911,7 @@ def cmd_decrypt(args) -> None:
                 # Windows 上“.”开头的文件夹并不会自动隐藏，放桌面会在解压时
                 # 闪一下临时文件夹；密码错/取消时还会留下空壳。解压全程只写 TEMP，
                 # 成功后才一次性搬到目标位置，桌面不会出现“先建后删/改名”的过程。
-                stage = Path(tempfile.mkdtemp(prefix="ft_extract_"))
+                stage = _tmpdir("ft_extract_")
                 used = ""
                 try:
                     if find_archivers():
@@ -5894,7 +5941,7 @@ def cmd_decrypt(args) -> None:
                             safe = Path(unique_path(safe))
                         # TEMP 与目标可能不在同一盘（如 TEMP 在 C:、桌面在 E:），
                         # 不能用 rename（跨卷会 EXDEV）；move 同盘原子改名、跨盘复制后删源。
-                        shutil.move(str(stage), str(safe))
+                        _mv(str(stage), str(safe))
                         target = safe
                 except BaseException:
                     shutil.rmtree(stage, ignore_errors=True)
@@ -5905,8 +5952,12 @@ def cmd_decrypt(args) -> None:
                             ".doc", ".xls", ".ppt", ".odt", ".ods", ".odp"):
                 # 未加密的 Office 文档本身就是 zip，但不能当压缩包解出一堆 XML
                 warn(f"{item.name} 是 Office 文档、不是压缩包，未解压；它没有打开密码。")
+            elif item.is_dir():
+                # 拖进来的是文件夹：说清它是文件夹，别让人以为文件格式不认
+                warn(f"{item.name} 是文件夹，解密只收 .toolenc / .zip / .7z 文件；"
+                     "要解压文件夹请用「解压」那一项。")
             else:
-                warn(f"跳过不认识的文件：{item.name}")
+                warn(f"跳过不认识的文件：{item.name}（只收 .toolenc / .zip / .7z）")
             # 没勾「解完保留压缩包」：解压成功后删掉原包；失败/跳过/Office 去密码不删。
             if extracted and remove_source and not getattr(args, "keep_archive", False):
                 try:
@@ -5993,6 +6044,21 @@ for _p, _u in (
         pass
 
 
+def _dedup_ns(decls) -> list:
+    """同一前缀在源文档里可能被声明多次（Word 常见），必须只留第一条，
+    否则注入到同一个标签上会变成 duplicate attribute，整份 XML 直接非法。"""
+    seen: dict[str, str] = {}
+    out: list = []
+    for prefix, uri in decls or []:
+        if not prefix or prefix in ("xml", "xmlns"):
+            continue
+        if prefix in seen:
+            continue
+        seen[prefix] = uri
+        out.append((prefix, uri))
+    return out
+
+
 def _inject_ns(xml_text: str, decls: list) -> str:
     """把缺失的 xmlns 声明补到根元素上，防止 mc:Ignorable 里的前缀找不到。"""
     if not decls or not xml_text.startswith("<"):
@@ -6002,7 +6068,7 @@ def _inject_ns(xml_text: str, decls: list) -> str:
         return xml_text
     head = xml_text[:first_end]
     add = ""
-    for prefix, uri in decls:
+    for prefix, uri in _dedup_ns(decls):
         if f"xmlns:{prefix}=" not in head:
             add += f' xmlns:{prefix}="{uri}"'
     if not add:
@@ -6051,11 +6117,21 @@ def _used_rel_ids(elements) -> set:
     return used
 
 
-def _remap_rel_attr(el, mapping: dict) -> None:
+def _fix_rel_attrs(el, mapping: dict) -> None:
+    """一步到位：能映射的换成新 rId，映射不了的摘掉。
+
+    必须一次判断原始值：先 remap 再判空会把刚换上的新 ID 当成"没映射"删掉，
+    结果就是第二份文档的图片整张消失。
+    """
     for node in el.iter():
         for key, val in list(node.attrib.items()):
-            if key.startswith(f"{{{R_NS}}}") and val in mapping:
-                node.set(key, mapping[val])
+            if not key.startswith(f"{{{R_NS}}}"):
+                continue
+            new = mapping.get(val)
+            if new:
+                node.set(key, new)
+            else:
+                del node.attrib[key]
 
 
 
@@ -6081,6 +6157,20 @@ def _verify_docx(path: Path) -> None:
 
 def _merge_docx_files(paths: list, out_path: Path) -> str:
     """对外统一入口：优先 docxcompose（样式最完整），否则用内置合并。"""
+    # 第一份要当模板用，它坏了整个合并就开不了工：先把原因说清楚，
+    # 否则只能看到一句「BadZipFile」，用户不知道是哪个文件、该怎么救。
+    first = Path(paths[0])
+    try:
+        size0 = first.stat().st_size
+    except OSError:
+        size0 = -1
+    if size0 == 0:
+        die(f"排在第一位的那个文件是空的（0 字节）：{first.name}\n"
+            "   它可能没拷完整。重新拷一份，或者把它从列表里去掉再合。")
+    if size0 > 0 and not zipfile.is_zipfile(first):
+        die(f"排在第一位的那个文件不是有效的 Word：{first.name}\n"
+            "   可能是 .doc 或网页文件只改了后缀，也可能已经损坏。\n"
+            "   用 Word 打开它、另存为 .docx 再试；或者把它从列表里去掉再合。")
     try:
         from docxcompose.composer import Composer  # type: ignore
         from docx import Document  # type: ignore
@@ -6090,29 +6180,83 @@ def _merge_docx_files(paths: list, out_path: Path) -> str:
         for p in paths[1:]:
             composer.append(Document(str(p)))
         composer.save(str(out_path))
+        _verify_docx(out_path)
         return "docxcompose（样式/编号/图片最完整）"
     except ImportError:
         pass
     except Exception as exc:
-        warn(f"docxcompose 合并失败（{exc}），改用内置合并引擎")
-    return _merge_raw_v2(paths, out_path)
+        # 这里不能说“失败”：前端一看到这个词就把整件事标成没做成，
+        # 可实际上已经换成内置引擎继续做了。用中性的说法，别误报。
+        warn(f"docxcompose 这次没用上，已改用内置合并引擎继续做（{_explain_error(exc)}）")
+    return _merge_raw_v3(paths, out_path)
 
 
-def _merge_raw_v2(paths: list, out_path: Path) -> str:
-    """标准库 docx 合并（正文/表格/图片/分页），样式沿用第一份文档。"""
+def _uniq_part(part: str, existing: set) -> str:
+    """同名部件换一个不撞的名字，循环到真不撞为止（原来的 m{len}_ 前缀可能再次撞车）。"""
+    if part not in existing:
+        return part
+    d, b = posixpath_split(part)
+    stem, dot, ext = b.rpartition(".")
+    if not dot:
+        stem, ext = b, ""
+    n = 1
+    while True:
+        cand = f"{d}/{stem}_{n}.{ext}" if dot else f"{d}/{stem}_{n}"
+        if cand not in existing:
+            return cand
+        n += 1
+
+
+def posixpath_split(part: str) -> tuple[str, str]:
+    i = part.rfind("/")
+    return (part[:i], part[i + 1:]) if i >= 0 else ("", part)
+
+
+def _add_ct_override(out_parts: dict, src_ct: str, old_part: str, new_part: str) -> None:
+    """非图片部件（嵌入对象、图表等）要在 [Content_Types].xml 里有自己的 Override，
+    否则 Word 打开会说内容有问题。"""
+    if not src_ct:
+        return
+    old_name = "/" + old_part.lstrip("/")
+    new_name = "/" + new_part.lstrip("/")
+    if f'PartName="{new_name}"' in out_parts["[Content_Types].xml"].decode("utf-8", "ignore"):
+        return
+    i = src_ct.find(f'PartName="{old_name}"')
+    if i < 0:
+        return
+    s = src_ct.rfind("<Override", 0, i)
+    e = src_ct.find("/>", i)
+    if s < 0 or e < 0:
+        return
+    block = src_ct[s:e + 2].replace(f'PartName="{old_name}"', f'PartName="{new_name}"')
+    ct = out_parts["[Content_Types].xml"].decode("utf-8", "ignore")
+    ct = ct.replace("</Types>", block + "</Types>")
+    out_parts["[Content_Types].xml"] = ct.encode("utf-8")
+
+
+def _merge_raw_v3(paths: list, out_path: Path) -> str:
+    """标准库 docx 合并：正文/表格/图片/嵌入对象/分节属性，按给的顺序拼。
+
+    相比旧版修掉四件事：
+      1) 命名空间重复声明不再被重复注入（旧版会产出 duplicate attribute 的坏文件）
+      2) 每份文档的节属性（纸张方向、页边距、纸张大小）保留，不再一律套第一份
+      3) 同名部件/图片改名循环到真不撞，不再互相覆盖
+      4) 先自检通过再落盘，失败不留坏文件
+    """
     import posixpath
     import xml.etree.ElementTree as ET
+
+    W = f"{{{W_NS}}}"
+    SECT = W + "sectPr"
+    HDR = W + "headerReference"
+    FTR = W + "footerReference"
 
     with zipfile.ZipFile(paths[0]) as z:
         out_parts: dict[str, bytes] = {n: z.read(n) for n in z.namelist()}
         base_raw = out_parts["word/document.xml"].decode("utf-8", "replace")
-        base_decls = _NS_DECL_RE.findall(base_raw)
+        base_decls = _dedup_ns(_NS_DECL_RE.findall(base_raw))
         body, _ = _docx_body_and_rels(z)
         base_children = list(body)
-
-    base_sect = None
-    if base_children and base_children[-1].tag == f"{{{W_NS}}}sectPr":
-        base_sect = base_children.pop()
 
     rels_name = "word/_rels/document.xml.rels"
     if rels_name in out_parts:
@@ -6137,17 +6281,42 @@ def _merge_raw_v2(paths: list, out_path: Path) -> str:
         return rid
 
     existing_parts = set(out_parts)
-    blocks: list[list[str]] = []
-    blocks.append([_inject_ns(ET.tostring(el, encoding="unicode"), base_decls) for el in base_children])
+    stats = {"images": 0, "links": 0, "skipped": 0, "sections": 1, "skipped_detail": []}
+    blocks: list[dict] = []
 
-    stats = {"images": 0, "links": 0, "skipped": 0}
+    def take_sect(children: list, keep_headers: bool):
+        """把 body 末尾的 sectPr 摘出来；非首份文档的页眉页脚引用要摘掉，
+        因为那些部件没跟着搬过来，留着 r:id 悬空会让 Word 报内容有问题。"""
+        sect = None
+        rest = []
+        for el in children:
+            if el.tag == SECT:
+                sect = el
+            else:
+                rest.append(el)
+        if sect is not None and not keep_headers:
+            for child in list(sect):
+                if child.tag in (HDR, FTR):
+                    sect.remove(child)
+        return rest, sect
+
+    b_children, b_sect = take_sect(base_children, True)
+    blocks.append({
+        "children": [_inject_ns(ET.tostring(el, encoding="unicode"), base_decls) for el in b_children],
+        "sect": _inject_ns(ET.tostring(b_sect, encoding="unicode"), base_decls) if b_sect is not None else None,
+    })
+
     for src in paths[1:]:
         try:
             with zipfile.ZipFile(src) as zsrc:
                 s_body, s_rels = _docx_body_and_rels(zsrc)
                 s_raw = zsrc.read("word/document.xml").decode("utf-8", "replace")
-                children = [el for el in list(s_body) if el.tag != f"{{{W_NS}}}sectPr"]
+                s_ct = zsrc.read("[Content_Types].xml").decode("utf-8", "ignore") \
+                    if "[Content_Types].xml" in zsrc.namelist() else ""
+                children, s_sect = take_sect(list(s_body), False)
                 used = _used_rel_ids(children)
+                if s_sect is not None:
+                    used |= _used_rel_ids([s_sect])
                 mapping: dict[str, str] = {}
                 for old_id in used:
                     if old_id not in s_rels:
@@ -6162,20 +6331,29 @@ def _merge_raw_v2(paths: list, out_path: Path) -> str:
                         mapping[old_id] = rid
                         stats["links"] += 1
                         continue
-                    part = (
+                    old_part = (
                         target.lstrip("/")
                         if target.startswith("/")
                         else posixpath.normpath(posixpath.join("word", target))
                     )
-                    if part not in zsrc.namelist():
+                    if old_part not in zsrc.namelist():
                         continue
-                    data = zsrc.read(part)
-                    ext = part.rsplit(".", 1)[-1].lower() if "." in part else ""
-                    new_part = f"word/media/{posixpath.basename(part)}"
-                    if new_part in existing_parts:
-                        new_part = f"word/media/m{len(existing_parts)}_{posixpath.basename(part)}"
+                    data = zsrc.read(old_part)
+                    new_part = _uniq_part(old_part, existing_parts)
                     out_parts[new_part] = data
                     existing_parts.add(new_part)
+                    ext = old_part.rsplit(".", 1)[-1].lower() if "." in old_part else ""
+                    if ext in _IMAGE_CT:
+                        stats["images"] += 1
+                        ct = out_parts["[Content_Types].xml"].decode("utf-8", "ignore")
+                        if not _has_default_ext(ct, ext):
+                            ct = ct.replace(
+                                "</Types>",
+                                f'<Default Extension="{ext}" ContentType="{_IMAGE_CT[ext]}"/></Types>',
+                            )
+                            out_parts["[Content_Types].xml"] = ct.encode("utf-8")
+                    else:
+                        _add_ct_override(out_parts, s_ct, old_part, new_part)
                     rid = new_rid()
                     ET.SubElement(
                         rels_root, f"{{{PKG_REL_NS}}}Relationship",
@@ -6183,35 +6361,52 @@ def _merge_raw_v2(paths: list, out_path: Path) -> str:
                          "Target": posixpath.relpath(new_part, "word").replace("\\", "/")},
                     )
                     mapping[old_id] = rid
-                    if ext in _IMAGE_CT:
-                        stats["images"] += 1
-                        ct = out_parts["[Content_Types].xml"].decode("utf-8")
-                        if ext and f'Extension="{ext}"' not in ct:
-                            ct = ct.replace(
-                                "</Types>",
-                                f'<Default Extension="{ext}" ContentType="{_IMAGE_CT[ext]}"/></Types>',
-                            )
-                            out_parts["[Content_Types].xml"] = ct.encode("utf-8")
-                decls = _NS_DECL_RE.findall(s_raw)
-                blocks.append(
-                    [_inject_ns(ET.tostring(el, encoding="unicode"), decls) for el in children]
-                )
+                decls = _dedup_ns(_NS_DECL_RE.findall(s_raw))
+                fixed = []
+                for el in children:
+                    # 关系 ID 必须换成新包里的 ID：子文档的 rId1 和第一份的 rId1 通常
+                    # 指向完全不同的图片，不换就会张冠李戴；目标部件没搬过来的直接摘掉。
+                    _fix_rel_attrs(el, mapping)
+                    fixed.append(_inject_ns(ET.tostring(el, encoding="unicode"), decls))
+                sect_xml = None
+                if s_sect is not None:
+                    _fix_rel_attrs(s_sect, mapping)
+                    sect_xml = _inject_ns(ET.tostring(s_sect, encoding="unicode"), decls)
+                blocks.append({"children": fixed, "sect": sect_xml})
+                stats["sections"] += 1
         except Exception as exc:
-            warn(f"跳过无法解析的文件：{src.name}（{exc}）")
+            # 空文件和「不是 Word 文件」要分开说，用户才知道是重拷一遍还是另存一遍
+            why = ("这个文件是空的（0 字节），可能没拷完整。"
+                   if src.exists() and src.stat().st_size == 0 else _explain_error(exc))
+            note(f"这一份没合进来：{src.name} —— {why}")
             stats["skipped"] += 1
+            stats["skipped_detail"].append((src.name, why))
 
-    seq: list[str] = []
+    if not blocks:
+        detail = "；".join(f"{n}（{w}）" for n, w in stats["skipped_detail"]) or "原因不明"
+        die("一个文件都没合进来，所以没有生成任何东西。\n   " + detail.replace("；", "\n   "))
+
     break_xml = f'<w:p xmlns:w="{W_NS}"><w:r><w:br w:type="page"/></w:r></w:p>'
+    seq: list[str] = []
+    final_sect = None
     for i, block in enumerate(blocks):
-        if i > 0 and seq:
-            seq.append(break_xml)
-        seq.extend(block)
-    if base_sect is not None:
-        seq.append(_inject_ns(ET.tostring(base_sect, encoding="unicode"), base_decls))
+        sect = block["sect"]
+        if i > 0:
+            # 前一块带了 nextPage 节属性就已经换页了，再加分页符会多出空白页
+            if not blocks[i - 1]["sect"]:
+                seq.append(break_xml)
+        seq.extend(block["children"])
+        if sect is not None:
+            if i == len(blocks) - 1:
+                final_sect = sect
+            else:
+                seq.append(f'<w:p><w:pPr>{sect}</w:pPr></w:p>')
+    if final_sect is None and blocks and blocks[0]["sect"]:
+        final_sect = blocks[0]["sect"]
+    if final_sect is not None:
+        seq.append(final_sect)
 
-    decl_str = "".join(
-        f' xmlns:{p}="{u}"' for p, u in base_decls if p not in ("xml", "xmlns")
-    )
+    decl_str = "".join(f' xmlns:{p}="{u}"' for p, u in base_decls)
     doc_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         f"<w:document{decl_str}><w:body>{''.join(seq)}</w:body></w:document>"
@@ -6226,17 +6421,27 @@ def _merge_raw_v2(paths: list, out_path: Path) -> str:
         with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zout:
             for name, data in out_parts.items():
                 zout.writestr(name, data)
+        # 先验临时文件，通过了才改成正式名，避免留下一个打不开的产物
+        _verify_docx(part)
         _commit(part, out_path)
     except BaseException:
         _abort(part)
         raise
 
-    _verify_docx(out_path)
-    note = f"（复制图片 {stats['images']} 张、超链接 {stats['links']} 个"
+    pic_total = sum(1 for n in out_parts if n.startswith("word/media/"))
+    pic_part = f"图片共 {pic_total} 张（其中新复制 {stats['images']} 张）、" if pic_total else ""
+    tail = (f"（{pic_part}超链接 {stats['links']} 个、分节 {stats['sections']} 个")
     if stats["skipped"]:
-        note += f"，跳过 {stats['skipped']} 个损坏文件"
-    note += "）"
-    return "内置合并引擎" + note
+        tail += f"，跳过 {stats['skipped']} 个没合进来的文件"
+    tail += "）"
+    return "内置合并引擎" + tail
+
+
+def _has_default_ext(ct: str, ext: str) -> bool:
+    return f'Extension="{ext}"' in ct or f'Extension="{ext.upper()}"' in ct
+
+
+
 
 
 # ---------- 中转站（排序） ----------
@@ -6351,19 +6556,6 @@ def _load_order(path: Path) -> list[Path]:
     return out
 
 
-def _save_order(path: Path, items: list[Path]) -> None:
-    if not items:
-        # 清空后不留下空文件
-        if path.exists():
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(str(p) for p in items) + "\n", encoding="utf-8")
-
-
 def _parse_positions(text: str, total: int) -> list[int]:
     """解析 '2 3 5' / '2,3' / '4-6' / '1 3-5' → 1-based 序号列表（去重、递增）。"""
     text = (text or "").replace("，", " ").replace(",", " ").replace("、", " ").strip()
@@ -6390,23 +6582,12 @@ def _parse_positions(text: str, total: int) -> list[int]:
     return sorted(out)
 
 
-def _print_order(items: list[Path]) -> None:
-    if not items:
-        print("  中转站是空的。")
-        return
-    for i, p in enumerate(items, start=1):
-        flag = "" if p.exists() else "  [文件已不存在]"
-        print(f"  {i:>2}. {p.name}{flag}")
-        print(f"      {p}")
-
-
-
 # =============================================================================
 # Word 拆分三种模式
 # =============================================================================
 
 _VOLUME_RE = re.compile(r"^第[一二三四五六七八九十百千零〇两0-9]+[卷部篇册]")
-# 「北漠篇《水光之断》」「极地篇《天堂之匙》」这种不带序号的篇名。
+# 「上篇 / 中篇 / 番外篇」这种不带序号的篇名。
 # 只认整行：1-8 个汉字 + 篇/卷/部/册 + 可选的《书名》/【书名】。
 # 故意不收「章」——正文里「本章」「这一章」太多，收了会到处误切。
 # 正文里「这一篇说了…」后面还有话，整行匹配不上，也不会被当成标题。
@@ -6524,16 +6705,86 @@ def _docx_pieces(xml: str) -> tuple[str, list[str], str]:
     return xml[:m.end()], _scan_top_level(xml[m.end():body_end]), xml[body_end:]
 
 
-def _chunk_text(chunk: str) -> str:
+def _indent_sig(chunk: str) -> str:
+    """段落属性签名（缩进 / 对齐 / 整段加粗）。
+
+    纯文本读不到这些属性，单独抽出来参与比对；末尾经 _attr_cn() 转成中文再给人看，
+    不再把 center、630 这种原始值塞进报告。
+    """
+    def attr(name: str) -> str:
+        m = re.search(rf'<w:ind\b[^>]*w:{name}="([^"]*)"', chunk)
+        return m.group(1) if m else ""
+    fl, lf, flc, lch = attr("firstLine"), attr("left"), attr("firstLineChars"), attr("leftChars")
+    jc_m = re.search(r'<w:jc\b[^>]*w:val="([^"]*)"', chunk)
+    jc = jc_m.group(1) if jc_m else ""
+
+    # 整段加粗：只统计真有文字的那些 run，全加粗才记，部分加粗不算（太吵）
+    runs = re.findall(r"<w:r\b[^>]*>(.*?)</w:r>", chunk, re.S)
+    tot = nb = 0
+    for body in runs:
+        if not _chunk_text(body).strip():
+            continue
+        tot += 1
+        bm = re.search(r"<w:b\b([^>]*)/>", body)
+        if bm and 'w:val="0"' not in bm.group(1) and 'w:val="false"' not in bm.group(1):
+            nb += 1
+    bold = "1" if tot and nb == tot else ""
+
+    if not any((fl, lf, flc, lch, jc, bold)):
+        return ""
+    return f"〔ind:{fl}|{lf}|{flc}|{lch}|{jc}|{bold}〕"
+
+
+_TWIP_CM = 2.54 / 1440
+
+
+def _attr_tuple_cn(t) -> str:
+    """(首行|左|首行字符|左字符|对齐|加粗) → 中文短语，用｜连起来。"""
+    fl, lf, flc, lch, jc, bold = (list(t) + [""] * 6)[:6]
+    parts: list[str] = []
+    jc_cn = {"center": "居中", "right": "右对齐", "both": "两端对齐",
+             "distribute": "分散对齐", "left": "左对齐",
+             "start": "左对齐", "end": "右对齐"}.get(jc or "", jc or "")
+    if jc_cn:
+        parts.append(jc_cn)
+
+    def num(v, scale):
+        try:
+            return float(v) * scale
+        except (TypeError, ValueError):
+            return 0.0
+
+    n = num(flc, 0.01)
+    if n:
+        parts.append(f"首行缩进 {n:g} 字符")
+    elif num(fl, _TWIP_CM) >= 0.01:
+        parts.append(f"首行缩进 {num(fl, _TWIP_CM):.2f} 厘米")
+    n = num(lch, 0.01)
+    if n:
+        parts.append(f"左缩进 {n:g} 字符")
+    elif num(lf, _TWIP_CM) >= 0.01:
+        parts.append(f"左缩进 {num(lf, _TWIP_CM):.2f} 厘米")
+    if str(bold) in ("1", "True", "true"):
+        parts.append("整段加粗")
+    return "｜".join(parts)
+
+
+def _attr_cn(sig: str) -> str:
+    """把 〔ind:首行|左|首行字符|左字符|对齐|加粗〕 翻成人话：〔属性：居中｜首行缩进 2 字符〕。"""
+    m = re.search(r"〔ind:([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|?([^〕]*)〕",
+                  sig or "")
+    if not m:
+        return sig or ""
+    cn = _attr_tuple_cn(m.groups())
+    return "〔属性：" + cn + "〕" if cn else ""
+
+
+def _chunk_text(chunk: str, strip: bool = True) -> str:
     # 注意：必须限定标签名边界，否则 <w:tbl>/<w:tblPr> 也会被误当成 <w:t>
     raw = "".join(re.findall(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", chunk, re.S))
     raw = (raw.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
            .replace("&quot;", '"').replace("&apos;", "'"))
-    return raw.strip()
-
-
-def _chunk_pages(chunk: str) -> int:
-    return chunk.count('w:type="page"') + chunk.count("<w:lastRenderedPageBreak")
+    return raw.strip() if strip else raw
 
 
 def _table_header_text(chunk: str) -> str:
@@ -6965,7 +7216,7 @@ def cmd_word_split(args) -> None:
             die("没找到可用的拆分点。\n"
                 "  自动模式认这几种开头：\n"
                 "    · 每份开头的大号字标题行 / 用了「标题1、标题2」样式的行\n"
-                "    · 「第一卷 / 第二章 / 第三部」这类卷号，或「北漠篇《水光之断》」这类篇名\n"
+                "    · 「第一卷 / 第二章 / 第三部」这类卷号，或「上篇 / 中篇 / 番外篇」这类篇名\n"
                 "    · 「附件1 / 附件二」这类附件抬头\n"
                 "    · 页码重新从 1 开始编号的地方\n"
                 "    · 反复出现的同结构表格表头\n"
@@ -7066,6 +7317,17 @@ def _same_path(a: Path, b: Path) -> bool:
         return a.resolve() == b.resolve()
     except Exception:
         return str(a) == str(b)
+
+
+def _save_xlsx(wb, out: Path) -> None:
+    """保存成 xlsx；被 Excel 占着（PermissionError）时给一句能看懂的提示，而不是抛堆栈。"""
+    try:
+        wb.save(out)
+    except PermissionError:
+        die(f"存不进去：{out.name} 正被别的程序占着（多半是 Excel 开着它）。\n"
+            "   先关掉这个文件再合并，或者换个输出名。")
+    except OSError as exc:
+        die(f"存不进去：{_explain_error(exc)}\n   换个输出位置试试（比如放到桌面或别的盘）。")
 
 
 def _merge_output_path(first: Path, out_arg, ext: str) -> Path:
@@ -7248,16 +7510,24 @@ def cmd_word(args) -> None:
             ok("合并完成")
             info(f"输出：{out}")
             info(f"大小：{human_size(out.stat().st_size)}，段落：{paras} 个，耗时 {time.time() - t0:.2f} 秒")
+            info(f"用的是：{backend}")     # 里面写明了复制几张图、跳过几个文件
+            if "跳过 " in str(backend):
+                note("上面有文件没合进去，产物里没有它们的内容；要全都要，按上面的原因逐个处理好再合一次。")
             open_out(out)
             warn("样式/页眉页脚沿用第一份文档；如需 100% 保留各自样式，执行 pip install docxcompose 后重试")
         except Exception as exc:
+            # out 是本次新起的名字（重名已自动加 (1)），删它不会碰到用户的旧文件。
+            # 旧版只删小于 4KB 的产物，结果几十 KB 的坏文件留在原地，提示却说"已删掉"。
+            removed = False
             try:
-                if out.exists() and out.stat().st_size < 4096:
+                if out.exists():
                     out.unlink()
+                    removed = True
             except OSError:
                 pass
-            die(f"生成的文件自检失败：{_explain_error(exc)}（{exc}）\n"
-                "  （这份坏文件已删掉，免得后面拿它去拆分又报错。换个输出名或缩短文件名再试）")
+            tail = "（这份坏文件已删掉）" if removed else "（坏文件删不掉，请手动删掉它）"
+            die(f"生成的文件自检失败：{_explain_error(exc)}（{exc}）{tail}\n"
+                "  常见原因：源文件里有 Word 本身也认不全的结构。可以先用 Word 逐个打开另存一遍再合并。")
 
     elif action == "split":
         cmd_word_split(args)
@@ -7366,7 +7636,7 @@ def cmd_doctor(args) -> None:
     print(f" 系统：{pf.platform()}  |  Python {pf.python_version()}  |  {sys.executable}")
     print("-" * 70)
 
-    tmp = Path(tempfile.mkdtemp(prefix="filetool_doctor_"))
+    tmp = _tmpdir("filetool_doctor_")
     try:
         # 1 版本
         def t_version():
@@ -7375,6 +7645,26 @@ def cmd_doctor(args) -> None:
             return f"Python {pf.python_version()}"
 
         check("Python 版本 ≥ 3.8", t_version)
+
+        # 源码自查：同一层不许有两个同名函数/类。
+        # 后一个会安静地顶掉前一个，调用方按哪个语义写的都不一定 ——
+        # 中文数字丢"拾佰仟"、列号三套兜底，都是这么来的，所以做成常驻体检项。
+        def t_dupdef():
+            import ast as _ast
+            from collections import Counter as _Counter
+            try:
+                src_text = Path(__file__).read_text(encoding="utf-8")
+            except Exception:
+                return "跳过（读不到源码，压缩包内运行）"
+            tree = _ast.parse(src_text)
+            kinds = (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)
+            names = _Counter(n.name for n in tree.body if isinstance(n, kinds))
+            dup = sorted(k for k, v in names.items() if v > 1)
+            if dup:
+                raise RuntimeError("同名定义被覆盖：" + "、".join(dup))
+            return f"{sum(names.values())} 个顶层定义，没有重名"
+
+        check("源码无同名覆盖", t_dupdef)
 
         # 2 中文文件名 + 读写权限
         def t_chinese():
@@ -8143,18 +8433,6 @@ _SOFTWARE = [
 ]
 
 
-def _soft_installed(exe: str | None, paths: list[str]) -> str:
-    if exe:
-        for name in (exe, exe + ".exe"):
-            p = shutil.which(name)
-            if p:
-                return p
-    for p in paths:
-        if os.path.exists(p):
-            return p
-    return ""
-
-
 def _win_ocr_state() -> tuple[bool, str]:
     if not IS_WIN:
         return False, ""
@@ -8246,18 +8524,18 @@ def _env_rows() -> list[tuple[str, str, str, str, str, str]]:
         import ctypes as _ct
         d = _a.lib()
         writable = []
-        for fmt, code in _a.FORMATS.items():
-            info = _a.SF_INFO(0, 44100, 1, 0, 0, 0)
-            info.format = code
-            tmp = tempfile.mktemp(suffix="." + fmt)
-            h = d.sf_open(tmp.encode(), 0x20, _ct.byref(info))
-            if h:
-                d.sf_close(h)
-                writable.append(fmt)
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
+        # 探测时 libsndfile 会真的建文件。以前用 tempfile.mktemp 在 Temp 根下生成
+        # tmpXXXX.wav，写完再删 —— 只要删那一下失败（文件还被占着），Temp 里就
+        # 留下一个认不出是什么的 .wav。改成独占目录， pretende 完整个目录一起没。
+        with _tmp_cm("ftprobe_") as probe_dir:
+            for fmt, code in _a.FORMATS.items():
+                info = _a.SF_INFO(0, 44100, 1, 0, 0, 0)
+                info.format = code
+                probe = Path(probe_dir) / f"probe.{fmt}"
+                h = d.sf_open(str(probe).encode(), 0x20, _ct.byref(info))
+                if h:
+                    d.sf_close(h)
+                    writable.append(fmt)
         if writable:
             add("音频内核", "音乐换格式", "正常",
                 "可写 " + " / ".join(f.upper() for x in writable for f in [x]))
@@ -8433,14 +8711,22 @@ def _tess_data_dir() -> str:
     return ""
 
 
+_TESS_LANGS_CACHE: dict = {}
+
+
 def _tess_langs(t: str) -> list[str]:
     """包里自带的 Tesseract 能认哪些语言。
 
     只带了中文数据的时候，--list-langs 会先往 stderr 吐一串 "Error opening eng.traineddata"，
     所以不能按行号取，得把报错行滤掉、只认像语言代码的那些行。
     """
-    argv = [t, "--list-langs"]
     d = _tess_data_dir()
+    # 这个探测一次要起进程，而界面每次刷新引擎状态都会问一遍，
+    # 不打缓存日志里就一直是 "tesseract --list-langs" 刷屏。按进程记住结果即可
+    _key = (t, d)
+    if _key in _TESS_LANGS_CACHE:
+        return list(_TESS_LANGS_CACHE[_key])
+    argv = [t, "--list-langs"]
     if d:
         argv += ["--tessdata-dir", d]
     _okk, txt = _run_tool(argv, timeout=25)
@@ -8452,6 +8738,7 @@ def _tess_langs(t: str) -> list[str]:
             continue
         if re.fullmatch(r"[A-Za-z][A-Za-z0-9_+~-]{1,19}", ln):
             out.append(ln)
+    _TESS_LANGS_CACHE[_key] = list(out)
     return out
 
 
@@ -8507,6 +8794,9 @@ _MG_TO = {"webp": ".webp", "avif": ".avif", "psd": ".psd", "tga": ".tga",
           "dds": ".dds", "ico": ".ico", "exr": ".exr", "hdr": ".hdr",
           "ppm": ".ppm", "pdf": ".pdf"}
 _VID_EXT = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".m4v", ".ts", ".mpg", ".mpeg"}
+
+# 图片分组能吃的：常见图片 + 专业格式 + PDF（PDF 按页渲成图再比版式）
+_IMG_GROUP_EXT = _IMG_EXT | _IMG_EXTRA_IN | {".pdf"}
 
 
 def _ask_dir(prompt: str, default_cwd: bool = True) -> str:
@@ -8769,7 +9059,8 @@ def _pil_convert(src: Path, dst: Path, side: int = 0, quality: int = 88) -> None
 
     跟 Windows 那条 .NET 路径做的事一样：摆正方向、按最长边缩、按质量重编码。
     """
-    from PIL import Image, ImageOps   # type: ignore
+    from PIL import ImageOps   # type: ignore
+    Image = pil_image()
 
     fmt = _PIL_FMT.get(dst.suffix.lower())
     if not fmt:
@@ -8902,7 +9193,7 @@ foreach ($row in $lines) {
         elif line.startswith("FAIL|"):
             fail += 1
             parts = line.split("|")
-            warn(f"转换失败：{Path(parts[1]).name if len(parts) > 1 else '?'}"
+            warn(f"这个没转成：{Path(parts[1]).name if len(parts) > 1 else '?'}"
                  + (f"（{parts[2]}）" if len(parts) > 2 else ""))
 
     # 一张都没成、也没报失败：说明 PowerShell 那段压根没跑起来，把原因说出来
@@ -8966,19 +9257,6 @@ def _input_files(raw: str, exts: set[str]) -> tuple[list[Path], Path]:
     die(f"路径不存在：{target}")
 
 
-def _mirror_target(src: Path, folder: Path, outdir: Path, ext: str) -> Path:
-    """输出路径：在 outdir 下照着原目录结构放，别把各子文件夹的东西摊平。
-
-    摊平的后果是「一月/a.jpg」和「二月/a.jpg」都变成 a.png，第二个只能叫 a_1.png，
-    看名字根本分不出是谁的。
-    """
-    try:
-        rel = src.relative_to(folder)
-    except ValueError:
-        rel = Path(src.name)
-    return outdir / rel.with_suffix(ext)
-
-
 def cmd_imgconv(args) -> None:
     """图片格式转换：不装软件也能用（Windows 内置 .NET / 纯 Python）。"""
     mg = ext_state().get("magick", "")
@@ -9028,7 +9306,7 @@ def cmd_imgconv(args) -> None:
 
     if IS_WIN and not mg:
         rows = [(src, _dst_for(src)) for src in imgs]
-        with tempfile.TemporaryDirectory(prefix="ftimg_") as _td:
+        with _tmp_cm("ftimg_") as _td:
             done, fail = _ps_convert(rows, Path(_td), to, side, quality)
     else:
         done = fail = 0
@@ -9057,27 +9335,28 @@ def cmd_imgconv(args) -> None:
                 done += 1
             except Exception as exc:
                 fail += 1
-                warn(f"跳过 {src.name}：{exc}")
-    ok(f"转换完成：成功 {done} 张，失败 {fail} 张")
+                warn(f"这张没转成：{src.name}（{exc}）")
+    ok(f"转换完成：成功 {done} 张" + (f"，{fail} 张没转成" if fail else ""))
     open_out(folder)
 
 
 def cmd_imgzip(args) -> None:
-    """ImageMagick：图片批量压缩（长边限制 + 质量）。"""
+    """图片批量压缩（长边限制 + 质量）：有 ImageMagick 就用它，没有就用内置 Pillow。"""
     mg = getattr(args, "magick", None) or ext_state()["magick"]
-    if not mg:
-        die("没检测到 ImageMagick。装了才能用这个功能：https://imagemagick.org/script/download.php")
     raw = getattr(args, "dir", None) or _ask_dir(" 图片文件或文件夹（回车=当前目录）：")
     imgs, folder = _input_files(raw, _IMG_EXT)
     if not imgs:
         die(f"这里没有图片：{folder}")
     side = int(getattr(args, "side", None) or 1600)
     quality = int(getattr(args, "quality", None) or 82)
-    print(f" 共 {len(imgs)} 张，长边压到 {side}px、质量 {quality}，压好的放原图旁边（不套文件夹）")
     done = fail = 0
     before = after = 0
     pil_ok = (not mg) and _has_module("PIL")
     gdk_ok = (not mg) and (not pil_ok) and _gdk_ok()
+    if not (mg or pil_ok or gdk_ok):
+        die("这台机器上没有能压图的引擎（ImageMagick / Pillow / gdk-pixbuf 都没有）")
+    print(f" 共 {len(imgs)} 张，长边压到 {side}px、质量 {quality}，压好的放原图旁边（不套文件夹）"
+          f"　引擎：{'ImageMagick' if mg else ('内置 Pillow' if pil_ok else '系统 gdk-pixbuf')}")
     for i, src in enumerate(imgs, start=1):
         _d = src.with_suffix(".jpg")
         dst = unique_path(_d) if _d.exists() else _d
@@ -9101,9 +9380,9 @@ def cmd_imgzip(args) -> None:
             after += dst.stat().st_size
         else:
             fail += 1
-            warn(f"跳过 {src.name}：{msg.splitlines()[-1] if msg else '处理失败'}")
+            warn(f"这张没压成：{src.name}（{msg.splitlines()[-1] if msg else '原因不明'}）")
         _prog_count(i, len(imgs), note=src.name[:20])
-    ok(f"压缩完成：成功 {done} 张，失败 {fail} 张")
+    ok(f"压缩完成：成功 {done} 张" + (f"，{fail} 张没压成" if fail else ""))
     if before and after:
         info(f"体积 {human_size(before)} → {human_size(after)}"
              f"（省了 {(1 - after / before) * 100:.0f}%）")
@@ -9412,7 +9691,7 @@ try {
 
 def _run_ps(script: str, params: dict) -> tuple[bool, str]:
     """把一段 PowerShell 写成临时文件再跑（绕开命令行长度和引号地狱）。"""
-    with tempfile.TemporaryDirectory() as td:
+    with _tmp_cm() as td:
         f = Path(td) / "task.ps1"
         f.write_text(script, encoding="utf-8-sig")
         cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(f)]
@@ -9423,7 +9702,7 @@ def _run_ps(script: str, params: dict) -> tuple[bool, str]:
 
 def _run_ps3(script: str, params: dict, timeout: int = 1800) -> tuple[int, str, str]:
     """同 _run_ps，但分开返回 (退出码, 正常输出, 报错)。供 OCR 这类需要精确判断的地方用。"""
-    with tempfile.TemporaryDirectory() as td:
+    with _tmp_cm() as td:
         f = Path(td) / "task.ps1"
         f.write_text(script, encoding="utf-8-sig")
         cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(f)]
@@ -9622,16 +9901,6 @@ def _tidy_ocr(text: str) -> str:
     return s.strip() + "\n" if s.strip() else ""
 
 
-def _ocr_one_pic(text: str, n: int) -> str:
-    """只认一张的时候没必要在开头挂文件名，直接给文字。"""
-    if n != 1:
-        return text
-    lines = text.splitlines()
-    if lines and lines[0].strip().startswith("=====") and lines[0].strip().endswith("====="):
-        lines = lines[1:]
-    return "\n".join(lines).strip() + "\n"
-
-
 def _pdf_chunks(pdf: Path, tmpd: Path, tag: str) -> list[tuple[str, object]]:
     """PDF → [(标题, 文本或待OCR图片路径)]。
 
@@ -9666,7 +9935,7 @@ def _pdf_chunks(pdf: Path, tmpd: Path, tag: str) -> list[tuple[str, object]]:
                 raw.write_bytes(im.data)
                 png = raw.with_suffix(".png")
                 try:
-                    from PIL import Image
+                    Image = pil_image()
                     with Image.open(raw) as _im:
                         (_im if _im.mode in ("RGB", "L") else _im.convert("RGB")).save(png)
                     if png != raw:
@@ -9736,7 +10005,7 @@ def ocr_text(paths, lang=None, save_to=None):
     if not imgs and not pdfs:
         raise ValueError("没找到能识别的东西（图片 JPG/PNG/BMP/TIF/WEBP，或者 PDF）")
 
-    tmpd = Path(tempfile.mkdtemp(prefix="ftocr_"))
+    tmpd = _tmpdir("ftocr_")
     try:
         pieces: list[tuple[str, object]] = []
         for k, pdf in enumerate(pdfs, start=1):
@@ -9749,11 +10018,11 @@ def ocr_text(paths, lang=None, save_to=None):
             dst.parent.mkdir(parents=True, exist_ok=True)
             if src.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"):
                 dst = dst.with_suffix(src.suffix.lower())
-                shutil.copy2(src, dst)
+                _cp(src, dst)
             else:
                 # webp / gif 这些识别脚本不认，先转成 png
                 try:
-                    from PIL import Image
+                    Image = pil_image()
                     with Image.open(src) as _im:
                         (_im if _im.mode in ("RGB", "L") else _im.convert("RGB")).save(dst)
                 except Exception:
@@ -9922,7 +10191,7 @@ def _win_words_batch(imgs: list[Path], tmpd: Path) -> dict[str, list[tuple]]:
     sub.mkdir(parents=True, exist_ok=True)
     for f in imgs:
         try:
-            shutil.copy2(f, sub / f.name)
+            _cp(f, sub / f.name)
         except OSError:
             continue
     out = tmpd / "winbatch_out.txt"
@@ -10049,7 +10318,7 @@ def ocr_table(paths, save_to=None):
     import tempfile
 
     items: list[tuple[str, Path]] = []
-    tmpd = Path(tempfile.mkdtemp(prefix="fttbl_"))
+    tmpd = _tmpdir("fttbl_")
     engine = "包内 Tesseract"
     try:
         from pypdf import PdfReader
@@ -10151,6 +10420,50 @@ _COM_KIND = {".doc": "word", ".docx": "word", ".wps": "word",
              ".ppt": "ppt", ".pptx": "ppt", ".dps": "ppt"}
 
 
+_COM_MODERN_PS = r"""param([string]$In,[string]$Out,[string]$Kind)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$app = $null
+if ($Kind -eq 'word') { $names = @('Word.Application', 'KWps.Application', 'Kwps.Application') }
+else { $names = @('Excel.Application', 'Ket.Application', 'ket.Application') }
+foreach ($n in $names) {
+    try { $app = New-Object -ComObject $n; break } catch { $app = $null }
+}
+if ($app -eq $null) { Write-Error 'NO_OFFICE'; exit 4 }
+try {
+    if ($Kind -eq 'word') {
+        $app.Visible = $false
+        $app.DisplayAlerts = 0
+        $doc = $app.Documents.Open($In, $false, $true)
+        $doc.SaveAs2($Out, 16)
+        $doc.Close(0)
+    } else {
+        $app.Visible = $false
+        $app.DisplayAlerts = $false
+        $wb = $app.Workbooks.Open($In, 0, $true)
+        $wb.SaveAs($Out, 51)
+        $wb.Close($false)
+    }
+} finally {
+    try { $app.Quit() } catch { }
+}
+Write-Output 'OK'
+"""
+
+
+def com_to_modern(src: Path, out: Path, want: str) -> tuple[bool, str]:
+    """用本机 WPS / Office 把老格式另存成 docx / xlsx（16=docx，51=xlsx）。"""
+    kind = "word" if want == "word" else "excel"
+    try:
+        good, msg = _run_ps(_COM_MODERN_PS, {"In": str(src), "Out": str(out), "Kind": kind})
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    if good and out.exists() and out.stat().st_size > 0:
+        return True, "ok"
+    tail = (msg or "").strip().splitlines()
+    return False, (tail[-1] if tail else "未知原因")
+
+
 def com_to_pdf(src: Path, out: Path) -> tuple[bool, str]:
     kind = _COM_KIND.get(src.suffix.lower())
     if not kind:
@@ -10178,14 +10491,14 @@ def cmd_ocr(args) -> None:
             # 只给了一张图：拷到临时目录里识别，免得把同目录其他图一起扫了
             import shutil
             import tempfile
-            tmpd = Path(tempfile.mkdtemp(prefix="ftocr_"))
-            shutil.copy2(imgs[0], tmpd / imgs[0].name)
+            tmpd = _tmpdir("ftocr_")
+            _cp(imgs[0], tmpd / imgs[0].name)
             scan_dir = tmpd
         print(f" 共 {len(imgs)} 张，用系统自带的识别引擎，请稍等…")
-        rc, pout, perr = win_ocr_folder(scan_dir, out)
-        if tmpd is not None:
-            import shutil
-            shutil.rmtree(tmpd, ignore_errors=True)
+        try:
+            rc, pout, perr = win_ocr_folder(scan_dir, out)
+        finally:
+            _drop_tmp(tmpd)                      # 识别报错也得把这个临时目录收掉
 
         # 先认脚本自己给出的 OCRERR，其次才算成功；最后才用英文报错兜底
         why_line = ""
@@ -10266,7 +10579,7 @@ def cmd_ocr(args) -> None:
             merged.append(txt_file.read_text(encoding="utf-8", errors="ignore").strip())
             merged.append("")
         else:
-            warn(f"识别失败：{src.name}（{msg.splitlines()[-1] if msg else '未知原因'}）")
+            warn(f"这一张没认出来：{src.name}（{msg.splitlines()[-1] if msg else '未知原因'}）")
         if _is_tty() and i % 5 == 0:
             print(f"   …… {i}/{len(imgs)}")
     if not merged:
@@ -10275,6 +10588,760 @@ def cmd_ocr(args) -> None:
     out.write_text("\n".join(merged) + "\n", encoding="utf-8-sig")
     ok(f"识别完成，已合并成一个文本：{out.name}")
     open_out(out, open_file=True)
+
+
+# =============================================================================
+# 6.5 图片分组：Word 导出的整页图片，按「哪张是表头」切成一组一组
+# =============================================================================
+
+
+
+
+
+_PAGE_W = 160
+_PAGE_H = 240
+
+
+_HEIF_READY = None
+
+
+def pil_image():
+    """取 PIL.Image，顺手把 HEIC / HEIF 挂上去。
+
+    手机拍的照片默认是 HEIC，PIL 自己解不了，得靠随包带的 pillow_heif。
+    没带也只是少认一种格式，不能让别的图片功能跟着挂 —— 所以失败就当没这回事。
+    """
+    from PIL import Image  # type: ignore
+    global _HEIF_READY
+    if _HEIF_READY is None:
+        _HEIF_READY = False
+        try:
+            import pillow_heif  # type: ignore
+            pillow_heif.register_heif_opener()
+            _HEIF_READY = True
+        except Exception:
+            pass
+    return Image
+
+
+def _img_layout(img: Path) -> dict:
+    """量一张图的版面骨架，不认字。
+
+    为什么不能只看字：每组的标题、栏目名往往一模一样（都写着「期限 永久」
+    「共 3 卷第 2 卷」），文字上根本分不出哪张是新一组的头。
+    但版式骗不了人 —— 续页图第一行就是表格框线，紧贴页顶；
+    组首图顶部先是一块标题字，框线明显往下退。
+    """
+    try:
+        Image = pil_image()
+        with Image.open(img) as im:
+            w, h = im.size
+            if not w or not h:
+                return {}
+            # 关键：只压宽度，不压高度。一缩高，两三个像素的表格框线就被插值冲淡，
+            # 后面找「第一条长横线」全乱套。宽度压到 200 不影响「横贯整行」的判断。
+            g = im.convert("L").resize((200, h))
+    except Exception:
+        return {}
+    px = g.load()
+    stride = max(1, h // 1600)          # 特别高的扫描页隔行取，线厚够，不会丢
+    rows: list[float] = []
+    ys: list[int] = []
+    for y in range(0, h, stride):
+        dark = 0
+        for x in range(200):
+            if px[x, y] < 140:
+                dark += 1
+        rows.append(dark / 200)
+        ys.append(y)
+
+    # 长横线 = 几乎横贯整行的一大片暗像素（表格框线）。
+    # 最外 1.5% 的行不算：扫描件、手机拍的纸边常是一道黑边，会被误当成表格线，
+    # 一误判整批的「第一条线位置」就都变成 0，后面的分堆全跟着废掉。
+    edge = max(2, int(h * 0.015))
+    lines = [(ys[i] / h) for i in range(2, len(rows) - 2)
+             if rows[i] > 0.55 and edge <= ys[i] <= h - edge]
+    first = lines[0] if lines else 1.0
+    # 标题区取「第一条线以上，最多往上 20%」：没有表格的文档第一条线会算成满页，
+    # 直接拿它当上界会把整页正文都算进标题区，标题和正文就分不开了。
+    band_top = min(first, 0.20)
+    band = rows[:int(max(1, band_top * len(rows)))]
+    head_ink = sum(1 for v in band if v > 0.02) / max(1, len(band))
+    return {"first_line": first, "head_ink": head_ink,
+            "n_lines": len(lines), "ink": sum(rows) / max(1, len(rows))}
+
+
+
+
+
+
+
+
+def _img_sig(img: Path):
+    """顶部那一带的「横向墨迹分布」，也就是这张图的版式骨架。
+
+    为什么只看顶部：组首和续页的差别全压在上头 —— 组首是一块标题字，
+    续页从第一根表格线就开始。往下半页全是格线，看它只会把差别淹掉。
+    为什么用「每行有多少墨」而不是像素：格子里的字、表格行数各页都不同，
+    直接比像素连同类之间都差一大截；行分布只认「墨在哪几行」，同类就稳了。
+    """
+    try:
+        Image = pil_image()
+        with Image.open(img) as im:
+            g = im.convert("L")
+            w, h = g.size
+            if not w or not h:
+                return None
+            band = g.crop((0, 0, w, max(1, int(h * 0.35)))).resize((64, 96))
+    except Exception:
+        return None
+    px = band.load()
+    out = []
+    for y in range(96):
+        dark = 0
+        for x in range(64):
+            if px[x, y] < 170:
+                dark += 1
+        out.append(dark / 64)
+    return out
+
+
+def _sig_sim_matrix(sigs: list):
+    """n×n 相似度矩阵（0–1）：1 减去平均每维差值，尺度有实际意义。"""
+    n = len(sigs)
+    try:
+        import numpy as np  # type: ignore
+        a = np.array(sigs, dtype=np.float32)
+        sim = np.empty((n, n), dtype=np.float32)
+        step = 64                      # 分块算，几百张也不吃内存
+        for i in range(0, n, step):
+            blk = a[i:i + step]
+            d = np.abs(blk[:, None, :] - a[None, :, :]).mean(axis=2)
+            sim[i:i + step] = 1.0 - d
+        return sim.astype(float)
+    except Exception:
+        pass
+    m = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        ai = sigs[i]
+        for j in range(i, n):
+            bj = sigs[j]
+            d = sum(abs(x - y) for x, y in zip(ai, bj)) / max(1, len(ai))
+            m[i][j] = m[j][i] = 1.0 - d
+    return m
+
+
+def _kmeans2(sim: list):
+    """按相似度分两堆，返回 (labels, 两堆差异度 sep)。"""
+    n = len(sim)
+    lo, pair = 2.0, (0, min(1, n - 1))
+    for i in range(n):
+        for j in range(i + 1, n):
+            if sim[i][j] < lo:
+                lo, pair = sim[i][j], (i, j)
+    centers = [pair[0], pair[1]]
+    labels = [0] * n
+    for _ in range(12):
+        for i in range(n):
+            labels[i] = 0 if sim[i][centers[0]] >= sim[i][centers[1]] else 1
+        fresh = []
+        for k in (0, 1):
+            idx = [i for i in range(n) if labels[i] == k]
+            if not idx:
+                fresh.append(centers[k])
+                continue
+            # 中心取「跟本堆所有人平均最像」的那张，比取平均图更稳
+            best, pick = -1.0, idx[0]
+            for i in idx:
+                s = sum(sim[i][j] for j in idx) / len(idx)
+                if s > best:
+                    best, pick = s, i
+            fresh.append(pick)
+        if fresh == centers:
+            break
+        centers = fresh
+    return labels, 1.0 - sim[centers[0]][centers[1]]
+
+
+def _img_photo_ratio(img: Path) -> float:
+    """顶部有没有压着一张图：照片区满是中间调灰，纯文字+表格只有黑白两极。
+
+    组首常带着一张插图（红头、印章、照片、扫描图块），续页是清一色表格线。
+    所以「中间调像素占多少」是个很硬的旁证，而且比认字便宜几十倍。
+    """
+    try:
+        Image = pil_image()
+        with Image.open(img) as im:
+            g = im.convert("L")
+            w, h = g.size
+            band = g.crop((0, 0, w, max(1, int(h * 0.45))))
+            nw = 160
+            band = band.resize((nw, max(1, int(band.size[1] * nw / max(1, w)))))
+    except Exception:
+        return 0.0
+    px = band.load()
+    W, H = band.size
+    mid = tot = 0
+    for y in range(H):
+        for x in range(W):
+            v = px[x, y]
+            tot += 1
+            if 70 <= v <= 205:          # 中间调：只有照片/灰度图才有
+                mid += 1
+    return mid / max(1, tot)
+
+
+def _img_evidence(img: Path) -> dict:
+    """一张图「像不像某组的头」的旁证，不认字。
+
+    四条都是老百姓能肉眼确认的现象：
+      · 顶上先有一块标题字   → head_ink 高
+      · 表格框线被标题压低   → first_line 大
+      · 标题字粗、字号大     → head_ink 更重（加粗会让墨迹比例往上走）
+      · 顶上压着一张图       → photo 高
+    单看某一条都可能被「每页都有标题」骗到，几条一起看就稳得多。
+    """
+    lay = _img_layout(img) or {}
+    ph = _img_photo_ratio(img)
+    fl = float(lay.get("first_line") or 0.0)
+    ink = float(lay.get("head_ink") or 0.0)
+    lines = int(lay.get("n_lines") or 0)
+    score = 0
+    if fl >= 0.14:
+        score += 2
+    elif fl >= 0.10:
+        score += 1
+    if ink >= 0.10:
+        score += 2
+    elif ink >= 0.04:
+        score += 1
+    if ph >= 0.06:
+        score += 2
+    elif ph >= 0.02:
+        score += 1
+    if lines and lines <= 6:
+        score += 1
+    return {"score": score, "first_line": fl, "head_ink": ink,
+            "photo": ph, "n_lines": lines, "ok": bool(lay)}
+
+
+def _ev_vec(ev: dict) -> list:
+    """把旁证摊成固定长度的向量，好跟像素指纹一起算相似度。
+
+    长度是刻意配的：像素占 96 维、旁证占 26 维，约四分之一的话语权 ——
+    足够把「标题加粗 / 带插图」这种差别放大，又不至于让旁证盖掉像素。
+    """
+    ink = max(0.0, min(1.0, float(ev.get("head_ink") or 0.0)))
+    fl = max(0.0, min(0.5, float(ev.get("first_line") or 0.0)))
+    ph = max(0.0, min(1.0, float(ev.get("photo") or 0.0)))
+    return [ink * 2.5] * 10 + [fl * 2.0] * 6 + [ph * 2.5] * 10
+
+
+def _head_flags(raw: list) -> list:
+    """把「哪张是组首」的初判收拾成人能接受的样子：首张必是组首，组首不连号。"""
+    flags = [bool(v) for v in raw]
+    if not flags:
+        return flags
+    # 连着的几张一律留着：那是「一页就是一份」的批次 —— 证书、票据、单页
+    # 通知常常张张都有抬头，内容就一页。谁也不许替用户把组删掉。
+    # 只兜一件事：第一张按规矩总是组的开头。
+    flags[0] = True
+    return flags
+
+
+def _split_gap(vals: list, min_gap: float, min_ratio: float):
+    """一维数值里找最大断层，把整批分成「低的一堆 / 高的一堆」。
+
+    返回 (flags, gap, ratio) 或 None。ratio 是断层幅度除以高堆均值 ——
+    用它判断「这一刀是不是真分开」，而不是比某个写死的绝对阈值。
+    卷内目录那类：首页 0.17、续页 0.05，ratio 就有 0.7，明摆着的两堆。
+    """
+    n = len(vals)
+    if n < 3:
+        return None
+    u = sorted(set(round(float(v), 4) for v in vals))
+    if len(u) < 2:
+        return None
+    gap, cut = 0.0, 0.0
+    for a, b in zip(u, u[1:]):
+        if b - a > gap:
+            gap, cut = b - a, (a + b) / 2.0
+    low = [v for v in vals if v < cut]
+    high = [v for v in vals if v >= cut]
+    if not low or not high:
+        return None
+    hi_mean = sum(high) / len(high)
+    ratio = gap / max(hi_mean, 1e-6)
+    if gap < min_gap or ratio < min_ratio:
+        return None
+    if len(high) > n * 0.6:          # 组首不会占大半，占了说明这不是组首页的特征
+        return None
+    return [v >= cut for v in vals], gap, ratio
+
+
+def _clue_table(evs: list):
+    """线索一：第一条长横线落在页高的百分之几（表格类文档最硬的差别）。
+
+    卷内目录、报表、账页：组首顶上压着标题，框线往下退；续页框线贴页顶。
+    """
+    fl = [float(e.get("first_line") or 0.0) for e in evs]
+    fl = [1.0 if v <= 0.01 else v for v in fl]     # 一条线都没找到的按满页算
+    r = _split_gap(fl, 0.02, 0.30)
+    if not r:
+        return None
+    flags, gap, ratio = r
+    return {"name": "表格线位置", "flags": _head_flags(flags),
+            "conf": min(1.0, 0.25 + ratio), "gap": gap}
+
+
+def _clue_headink(evs: list):
+    """线索二：第一条线以上那块地方的墨迹密度（公文、报告、合同类）。
+
+    组首顶部有一行标题字，那块地方是有墨的；续页往上全是空白或只有页码。
+    这项不受表格有没有影响，专治「没有表格线可比」的那类文档。
+    """
+    ink = [float(e.get("head_ink") or 0.0) for e in evs]
+    r = _split_gap(ink, 0.02, 0.80)
+    if not r:
+        return None
+    flags, gap, ratio = r
+    return {"name": "顶部标题墨迹", "flags": _head_flags(flags),
+            "conf": min(1.0, 0.25 + ratio * 0.75), "gap": gap}
+
+
+def _clue_cluster(imgs: list):
+    """线索三：整批图的骨架自己会不会分成两簇（通用，不挑文档类型）。
+
+    横竖版混排、有没有插图、页边空白宽度不同，这些都能被它抓到。
+    """
+    res = _similarity_groups(imgs)
+    if not res:
+        return None
+    sep = float(res.get("sep") or 0.0)
+    return {"name": "整体版式", "flags": _head_flags(res["flags"]),
+            "conf": min(1.0, 0.25 + (sep - 0.06) * 2.2), "sep": sep}
+
+
+# 三条线索的可信度权重。表格线最物理（框线在哪就是哪），
+# 顶部墨迹次之（标题墨迹会受字体粗细影响），整体版式最后（它只看骨架轮廓）。
+_CLUE_WEIGHT = {"表格线位置": 1.0, "顶部标题墨迹": 0.88, "整体版式": 0.92}
+
+
+def _decide_groups(imgs: list, evs: list):
+    """三条线索各自给一套切法，按「可信度 × 权重」排出胜负，取赢的那套。
+
+    两路以上给出同样的切法时加分 —— 不同角度看都一致，基本就是对的。
+    全都不成立时，退回「每张都是独立一份」或如实报「分不开」，不硬切。
+    """
+    n = len(evs)
+    clues = [c for c in (_clue_table(evs), _clue_headink(evs), _clue_cluster(imgs)) if c]
+    if clues:
+        for c in clues:
+            c["score"] = c["conf"] * _CLUE_WEIGHT.get(c["name"], 0.8)
+        clues.sort(key=lambda c: -c["score"])
+        best = clues[0]
+        agree = [c for c in clues[1:]
+                 if sum(1 for a, b in zip(c["flags"], best["flags"]) if a == b) >= n * 0.9]
+        conf = best["score"] + (0.08 if agree else 0.0)
+        if conf >= 0.55:
+            mode = best["name"] + ("（两路判断一致）" if agree else "")
+            return {"flags": best["flags"], "mode": mode, "allhead": False}
+
+    # 整批每张都像一份的开头：宁可「一张一组」，也不硬凑成一份长文档。
+    if n and sum(1 for e in evs if e["score"] >= 3) >= n * 0.9:
+        return {"flags": [True] * n, "mode": "每张都像独立的一份（按每组一张分）", "allhead": True}
+    return None
+
+
+def _similarity_groups(imgs: list):
+    """先只看图长什么样：每组的头像一个模子刻的，续页是另一个样。
+
+    分得出来就返回 {"flags": [...], "sep", "tight"}；分不出来返回 None，
+    上层再改用认字那条路。这一步不认字，几百张也就十几秒。
+    """
+    sigs = []
+    for p in imgs:
+        s = _img_sig(p)
+        if s is None:
+            return None
+        sigs.append(s + _ev_vec(_img_evidence(p)))
+    n = len(sigs)
+    if n < 4:
+        return None
+    sim = _sig_sim_matrix(sigs)
+    labels, sep = _kmeans2(sim)
+    if sep < 0.06:
+        return None                     # 两堆几乎是同一张脸，别硬分
+
+    best = None
+    for k in (0, 1):
+        idx = [i for i in range(n) if labels[i] == k]
+        if len(idx) < 2:
+            continue
+        tight, cnt = 0.0, 0
+        for a in range(len(idx)):
+            for b in range(a + 1, len(idx)):
+                tight += sim[idx[a]][idx[b]]
+                cnt += 1
+        tight = tight / cnt if cnt else 0.0
+        # 组首不会连着出现两张——连着来的一定是续页堆
+        long_run, run = 1, 1
+        for i in range(1, n):
+            if labels[i] == k and labels[i - 1] == k:
+                run += 1
+                long_run = max(long_run, run)
+            else:
+                run = 1
+        share = len(idx) / n
+        score = tight - 0.35 * (long_run - 1) - (0.2 if share > 0.6 else 0.0)
+        if best is None or score > best[0]:
+            best = (score, k, tight, long_run)
+    if not best or best[0] < 0.5:
+        return None
+    _, k, tight, long_run = best
+    flags = [labels[i] == k for i in range(n)]
+    if sum(flags) < 2:
+        return None
+    flags[0] = True
+    return {"flags": flags, "sep": sep, "tight": tight, "long_run": long_run,
+            "mode": "图片相似度 + 版式旁证"}
+
+
+def pdf_page_to_png(pdf: Path, outdir: Path, dpi: int = 96) -> Path:
+    """把「单页 PDF」渲成一张 PNG，当成一张整页图来比版式。原 PDF 不动。
+
+    图片分组只认单页 PDF —— 一页 PDF 就等于一张整页扫描图，改名也是改这个
+    PDF 自己的文件名。多页 PDF 是「一份文档」，那属于拆分的事，不在这儿做。
+    """
+    try:
+        import pypdfium2 as pdfium  # type: ignore
+    except Exception as exc:
+        raise RuntimeError(
+            f"这台机器上的程序没带 PDF 渲染组件（{type(exc).__name__}），单页 PDF 加不进来。\n"
+            "   要么先用「拆分文件」把 PDF 转成图片，要么用 Windows / Linux x86_64 版。")
+    outdir.mkdir(parents=True, exist_ok=True)
+    doc = None
+    try:
+        doc = pdfium.PdfDocument(str(pdf))
+        total = len(doc)
+        if total <= 0:
+            raise RuntimeError(f"这份 PDF 一页都没有：{pdf.name}")
+        if total > 1:
+            raise RuntimeError(
+                f"{pdf.name} 有 {total} 页。图片分组只认单页 PDF（一页 = 一张整页图）。\n"
+                "   多页的先到「拆分文件 → PDF」按页拆成一页一份，再来分组。")
+        page = doc[0]
+        img = page.render(scale=dpi / 72).to_pil()
+        if img.mode not in ("L", "RGB"):
+            img = img.convert("RGB")
+        out = outdir / f"{pdf.stem}.png"
+        img.save(out)
+        return out
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"这份 PDF 渲不开（可能加密或已损坏）：{pdf.name}（{exc}）")
+    finally:
+        try:
+            if doc is not None:
+                doc.close()
+        except Exception:
+            pass
+
+
+def img_group_scan(imgs: list, progress=None) -> dict:
+    """算出「哪些图是新一组的头」，只读不写，一个字都不认。
+
+    三条线索各算一套切法，按可信度排优先级抢答，谁更可靠用谁：
+      1. 表格线位置 —— 组首顶上压标题、框线往下退；续页框线贴页顶。表格类最硬。
+      2. 顶部标题墨迹 —— 组首顶部有标题字，续页往上空白。公文、合同、报告类靠它。
+      3. 整体版式轮廓 —— 整批骨架能不能分成两簇。横竖版混排、有无插图这类靠它。
+    三路都不成立时退回「每张都是独立一份」，还不行就如实说分不开，绝不硬切。
+    """
+    warns: list[str] = []
+    texts: list[str] = [""] * len(imgs)
+
+    if progress:
+        progress(0, len(imgs), "比版式")
+
+    # 每张只读一次：后面三条线索共用这份特征，几百张也不会读三遍
+    evs = [_img_evidence(p) for p in imgs]
+
+    dec = _decide_groups(imgs, evs)
+    if not dec:
+        fl = [float(e.get("first_line") or 0.0) for e in evs]
+        ink = [float(e.get("head_ink") or 0.0) for e in evs]
+        fl_mid = sorted(fl)[len(fl) // 2] if fl else 0.0
+        ink_mid = sorted(ink)[len(ink) // 2] if ink else 0.0
+        raise RuntimeError(
+            "这些图分不开 —— 三条线索都没找到「这里换了一份」的证据：\n"
+            f"   · 表格线：整批第一条横线都落在页高 {fl_mid * 100:.0f}% 附近，各组之间差不到 2%\n"
+            f"   · 顶部墨迹：标题那块地方的墨迹占比，整批中位数都是 {ink_mid:.2f}\n"
+            "   · 整体版式：骨架也分不成两簇\n"
+            "   这批可能就是同一份文档的连续页，那它本来就 1 组、不用分；\n"
+            "   若确实混着好几份、只是每页长得太像，改用「拆分文件 → 每 N 页一份」按页数切。")
+    # 打不开的图（HEIC 照片、下载断了的文件、超大图）先剔出去再判断：
+    # 它们量出来全是 0，会在「第一条线位置」上自成一段，凭空多切一组、还带偏别组。
+    bad = [i for i, e in enumerate(evs) if not e.get("ok")]
+    good = [i for i, e in enumerate(evs) if e.get("ok")]
+    if bad and len(good) >= 2:
+        sub_dec = _decide_groups([imgs[i] for i in good], [evs[i] for i in good])
+        if sub_dec:
+            dec = {"flags": [sub_dec["flags"][k] for k in range(len(good))],
+                   "mode": sub_dec["mode"], "allhead": sub_dec.get("allhead"),
+                   "_sub": good}
+    if dec:
+        if dec.get("_sub"):
+            raw = [False] * len(imgs)
+            for k, i in enumerate(dec["_sub"]):
+                raw[i] = dec["flags"][k]
+            dec = {"flags": raw, "mode": dec["mode"], "allhead": dec.get("allhead")}
+    if not dec:
+        raise RuntimeError(
+            f"这批 {len(imgs)} 张里只有 {len(good)} 张能打开，判断不出分组。\n"
+            "   先确认图片本身能打开（HEIC 手机照片要先转成 JPG）。")
+    flags = list(dec["flags"])
+    mode = dec["mode"]
+
+    if bad:
+        # 打不开的那几张不立组，跟着前一组走；万一是第一张，只好自己开头
+        if 0 in bad:
+            flags[0] = True
+        head = "、".join(imgs[i].name for i in bad[:3])
+        more = f" 等 {len(bad)} 张" if len(bad) > 3 else ""
+        warns.append(
+            f"有 {len(bad)} 张读不开（{head}{more}），已跳过、归到前一组。\n"
+            "   多半是手机拍的 HEIC 照片，或者没下载完的图。HEIC 先在手机上导成 JPG 再加进来。")
+
+    if dec.get("allhead"):
+        warns.append("每一张都像一组自己的开头（顶上都有标题、大多还带图），已按「每组一张」分。"
+                     "原文件一个字没动，结果不对直接忽略就行。")
+
+    starts = [i for i, v in enumerate(flags) if v]
+    groups: list[dict] = []
+    for k, s in enumerate(starts):
+        e = (starts[k + 1] - 1) if k + 1 < len(starts) else len(imgs) - 1
+        groups.append({
+            "no": len(groups) + 1, "start": s, "end": e, "count": e - s + 1,
+            "start_name": imgs[s].name, "end_name": imgs[e].name,
+            "head": "",
+        })
+
+    # ---------- 结果自检：别把明显不对的当成品交出去 ----------
+    if len(groups) == 1 and len(imgs) > 3:
+        warns.append("只切出 1 组。若实际不止一组，说明这批图版式太一致，程序分不开 —— "
+                     "先按下面清单核对张数。")
+    big = [g for g in groups if g["count"] > 20]
+    if big:
+        warns.append("这些组特别大，可能漏切了边界：" +
+                     "、".join(f"第 {g['no']} 组 {g['count']} 张" for g in big[:5]))
+
+    return {"groups": groups, "mode": mode, "texts": texts, "warns": warns}
+
+
+def img_group_csv(imgs: list, res: dict, out: Path | None = None) -> Path:
+    """把分组结果写成 CSV，一行一组。命令行和界面共用。"""
+    folder = imgs[0].parent if imgs else Path.cwd()
+    out = Path(out) if out else (folder / "图片分组清单.csv")
+    if out.is_dir():
+        out = out / "图片分组清单.csv"
+    lines = ["组号,起始图,结束图,张数,表头首行,图片列表"]
+    for g in res["groups"]:
+        names = " ".join(p.name for p in imgs[g["start"]:g["end"] + 1])
+        head = g["head"].replace(chr(34), chr(39))
+        lines.append(f'{g["no"]},"{g["start_name"]}","{g["end_name"]}",{g["count"]},'
+                     f'"{head[:80]}","{names}"')
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    return out
+
+
+def _safe_stem(name: str) -> str:
+    """用户填的组名：把 Windows 不允许的字符换掉，别让改名直接失败。"""
+    bad = '\\/:*?"<>|'
+    out = "".join("_" if ch in bad else ch for ch in str(name or "")).strip().strip(".")
+    return out[:80]
+
+
+def img_group_plan(imgs: list, res: dict, names: dict | None = None, alias: dict | None = None) -> list:
+    """改名计划：按用户在每组后面填的名字改。
+
+    一组 4 张都填「合同」，改完就是 合同 / 合同_1 / 合同_2 / 合同_3 ——
+    后缀各自保留原图的。
+    分隔符必须是下划线，不能是「合同 (1)」那种空格加括号：排文件名时空格比
+    点号小，资源管理器会把「1 (1).jpg」排到「1.jpg」前面，改完名顺序就乱了。
+    下划线比点号大，主名永远在前，续页按数字往后排。
+    组内超过 9 张时序号补零（合同_01…合同_10），纯字符串排序也不会把 10 排到 2 前。
+    没填名字的组保持原样，不动。
+
+    alias：临时渲出来的 png → 它代表的真实文件（单页 PDF）。这些成员的
+    新名字要落在 PDF 自己的目录、用 .pdf 后缀，别拿临时的名字去改。
+    """
+    names = names or {}
+    alias = alias or {}
+
+    def real(p):
+        return Path(alias.get(str(p), p))
+    plan = []
+    taken = set()          # 这一批里已经预定出去的文件名，避免组和组撞车
+    used = set()           # 已经用掉的组名
+    for g in res["groups"]:
+        raw = names.get(str(g["no"])) or names.get(g["no"]) or ""
+        base = _safe_stem(raw)
+        if not base:
+            continue
+        # 两组都叫「合同」的话：第二组叫「合同1」，第三组「合同2」——
+        # 名字本身要能分开组，不然改完还是一堆合同 (4)(5)(6)，白分。
+        head = real(imgs[g["start"]])
+        cand, n = base, 0
+        while True:
+            probe = head.with_name(cand + head.suffix)
+            free = cand.lower() not in used and not (probe.exists() and probe != head)
+            if free:
+                break
+            n += 1
+            cand = f"{base}{n}"
+        used.add(cand.lower())
+        width = len(str(max(g["end"] - g["start"], 1)))   # 张数过 9 才补零
+        for k, idx in enumerate(range(g["start"], g["end"] + 1)):
+            src = real(imgs[idx])
+            stem = cand if k == 0 else f"{cand}_{str(k).zfill(width)}"
+            m = k
+            dst = src.with_name(stem + src.suffix)
+            # 撞到就别硬上 —— rename 会直接覆盖，那是丢文件。一路往后找空位。
+            while str(dst).lower() in taken or (dst.exists() and dst != src):
+                m += 1
+                dst = src.with_name(f"{cand}_{str(m).zfill(width)}{src.suffix}")
+            taken.add(str(dst).lower())
+            if src.name != dst.name:
+                plan.append((src, dst))
+    return plan
+
+
+def cmd_img_group(args) -> None:
+    """把一堆整页图片按「每组第一张是表头」切成组，并给出每组几张。
+
+    只看版式：像素相似度打底，标题位置、标题墨迹、顶上有没有图当旁证。不认字。
+    默认只读不改，加 --rename 预览改名，再加 --apply 才真改。
+    """
+    with _tmp_scope() as _mk:
+        _img_group_work(args, _mk)
+
+
+def _img_group_work(args, _mk) -> None:
+    raw = getattr(args, "dir", None) or _ask_dir(" 图片文件夹（Word 导出的整页图片，或 PDF）：")
+    imgs, folder = _input_files(raw, _IMG_GROUP_EXT)
+    if not imgs:
+        die(f"这里没有图片或 PDF：{folder}")
+
+    # 单页 PDF 当一张整页图：渲一张 png 参与比版式，改名仍改 PDF 自己
+    alias: dict = {}
+    if any(p.suffix.lower() == ".pdf" for p in imgs):
+        tmp_dir = _mk("ftb_ig_")
+        expanded: list[Path] = []
+        for p in imgs:
+            if p.suffix.lower() == ".pdf":
+                try:
+                    png = pdf_page_to_png(p, tmp_dir)
+                except RuntimeError as exc:
+                    die(str(exc))
+                alias[str(png)] = str(p)
+                expanded.append(png)
+            else:
+                expanded.append(p)
+        imgs = expanded
+
+    imgs = sorted(imgs, key=lambda p: _nat_key(p.name))   # 图片1、图片2、图片10 顺序要对
+
+    print(f" 共 {len(imgs)} 张（图片 + PDF 页）。只看版式：像素相似度 + 标题位置 + 标题墨迹 + 顶上有没有图。不认字。")
+
+    def _prog(done, total, name):
+        _prog_count(done, total, note=str(name)[:18])
+
+    try:
+        res = img_group_scan(imgs, progress=_prog)
+    except RuntimeError as exc:
+        die(str(exc))
+
+    texts = res["texts"]
+    mode = res["mode"]
+    for w in res["warns"]:
+        warn(w)
+    groups = [(g["start"], g["end"]) for g in res["groups"]]
+
+    def _nice(pth):
+        return Path(alias.get(str(pth), pth)).name
+
+    for g in res["groups"]:
+        g["start_name"] = _nice(imgs[g["start"]])
+        g["end_name"] = _nice(imgs[g["end"]])
+    if alias:
+        warn(f"里面有 {len(alias)} 个单页 PDF，当成整页图一起分组；改名改的是 PDF 文件名。")
+
+    print()
+    ok(f"分组结束：一共 {len(groups)} 组（{len(imgs)} 张）")
+    info(f"判据：{mode}")
+    for g in res["groups"]:
+        info(f"第 {g['no']:>3} 组：{g['start_name']} → {g['end_name']}   共 {g['count']} 张"
+             + (f"   ｜表头：{g['head'][:24]}" if g["head"] else ""))
+
+    # 清单只有明说要才写，平时不往人家文件夹里丢东西
+    if getattr(args, "out", None):
+        try:
+            out_csv = img_group_csv(imgs, res, Path(args.out))
+            ok(f"清单已导出：{out_csv.name}（用 Excel 打开就能看每组几张）")
+        except OSError as exc:
+            warn(f"清单没写成：{_explain_error(exc)}")
+
+    if getattr(args, "rename", False):
+        names = {}
+        for part in str(getattr(args, "names", None) or "").replace("，", ",").split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() and v.strip():
+                    names[k.strip()] = v.strip()
+        if not names:
+            warn("没说每组叫什么名。用 --names \"1=合同,2=发票\" 给组名，例：一组 4 张就是 合同 / 合同 (1) / 合同 (2) / 合同 (3)")
+            return
+        plan = img_group_plan(imgs, res, names, alias)
+        print()
+        info(f"改名计划：{len(plan)} 个（按组名，重名自动加 (1)(2)）")
+        for src, dst in plan[:5]:
+            info(f"  {src.name} → {dst.name}")
+        if len(plan) > 5:
+            info(f"  …… 还有 {len(plan) - 5} 个")
+        if getattr(args, "apply", False):
+            bad = 0
+            for src, dst in plan:
+                try:
+                    src.rename(dst)
+                except OSError as exc:
+                    bad += 1
+                    warn(f"  {src.name} 没改成：{_explain_error(exc)}")
+            ok(f"改名完成：成功 {len(plan) - bad} 个" + (f"，{bad} 个没改成" if bad else ""))
+        else:
+            note("这是预览。确认没问题后加 --apply 才会真改名。")
+
+    copy_to = getattr(args, "copy_to", None)
+    if copy_to:
+        import shutil
+
+        dest = Path(copy_to).expanduser().resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        done = 0
+        for gi, (s, e) in enumerate(groups, start=1):
+            sub = dest / f"组{gi:03d}"
+            sub.mkdir(parents=True, exist_ok=True)
+            for k, idx in enumerate(range(s, e + 1), start=1):
+                src = imgs[idx]
+                try:
+                    _cp(src, unique_path(sub / f"{gi:03d}-{k:02d}{src.suffix.lower()}"))
+                    done += 1
+                except OSError as exc:
+                    warn(f"  {src.name} 没拷成：{_explain_error(exc)}")
+        ok(f"已按组拷到 {dest}：{len(groups)} 个文件夹、{done} 张")
+
+    if getattr(args, "out", None):
+        open_out(Path(args.out))
 
 
 # =============================================================================
@@ -10296,7 +11363,9 @@ def _pick_files(raw_paths: list, exts: tuple, label: str, soft: bool = False) ->
             # 但要把本工具之前生成的结果排除掉，否则反复合并会越滚越大
             found = [q for q in p.rglob("*")
                      if q.is_file() and q.suffix.lower() in exts and not _is_our_output(q)]
-            got.extend(sorted(found, key=lambda q: _nat_key(Path(q.relative_to(p)))))
+            # 排序要按「相对完整路径」而不是文件名：案卷常是 第1卷/xx.docx、第2卷/xx.docx，
+            # 只比文件名会把不同卷的文件混在一起，合出来顺序就是乱的。
+            got.extend(sorted(found, key=lambda q: _nat_key(q.relative_to(p).as_posix())))
         elif p.is_file():
             if p.suffix.lower() in exts:
                 got.append(p)
@@ -10309,67 +11378,167 @@ def _pick_files(raw_paths: list, exts: tuple, label: str, soft: bool = False) ->
     return got
 
 
-_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
-              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
-_CN_CHARS = "".join(list(_CN_DIGITS) + list(_CN_UNITS))
-
-
-def _cn_to_int(s: str):
-    """把「一 / 十二 / 二十三 / 一百零五」翻成数字；不是纯中文数字就返回 None。"""
-    if not s or any(ch not in _CN_CHARS for ch in s):
-        return None
-    total = cur = 0
-    for ch in s:
-        if ch in _CN_DIGITS:
-            cur = _CN_DIGITS[ch]
-        else:                       # 十、百、千
-            unit = _CN_UNITS[ch]
-            total += (cur or 1) * unit
-            cur = 0
-    return total + cur
-
-
 def _nat_key(p):
     """自然排序键：数字按数值比（10 排在 9 后面），中文数字也认（第二卷在第十卷前）。
 
-    返回 (类别, 值) 元组：0=数字 1=中文数字 2=普通文本，类别不同不比大小。
+    规则跟资源管理器对齐，重点是「合同 / 合同 (1) / 合同1」这一串的先后：
+        合同 < 合同 (1) < 合同 (2) < 合同1 < 合同1 (1)
+    做法：
+      · 先把扩展名摘掉单独比，免得 ".png" 里的点干扰；
+      · 结尾的 " (n)" 换成 \x01 + 零填充序号，\x01 比任何字符都小，
+        于是它紧跟在同名基名之后；
+      · 其它数字换成 \x7e + 零填充序号（\x7e 比空格大、比字母小），等宽后
+        逐字比就等于按数值比。
+    用「元组分段比较」会把数字抽走，"合同 (" 与 "合同" 就比反了，
+    改完名再分组会切错组 —— 这是之前埋下的坑。
     """
     name = p.name if isinstance(p, Path) else str(p)
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = ext, ""
+    low = stem.lower()
+
+    def _num(v):
+        return "\x7e%012d\x7e" % v
+
+    # 结尾的 (n)：紧贴基名
+    tail = re.search(r" \((\d+)\)$", low)
+    hold = ""
+    if tail:
+        hold = "\x01%012d\x01" % int(tail.group(1))
+        low = low[:tail.start()]
     out = []
-    for chunk in re.split(r"(\d+)", name):
+    for chunk in re.split(r"(\d+)", low):
         if not chunk:
             continue
         if chunk.isdigit():
-            out.append((0, int(chunk)))
+            out.append(_num(int(chunk)))
             continue
-        for part in re.split(f"([{_CN_CHARS}]+)", chunk):
+        for part in re.split("([%s]+)" % _CN_CHARS, chunk):
             if not part:
                 continue
             if all(ch in _CN_CHARS for ch in part):
                 v = _cn_to_int(part)
                 if v is not None:
-                    out.append((1, v))
+                    out.append(_num(v))
                     continue
-            out.append((2, part.lower()))
+            out.append(part)
+    return ("".join(out) + hold, ext.lower())
+
+
+def _norm_head(s) -> str:
+    """列名比对用的归一化：去空白和换行、全角括号转半角、去尾部冒号、统一小写。
+
+    WPS、网页导出的表头常带看不见的空格、全角括号（列名写成「金额（元）」和「金额(元)」），
+    逐字比对会认成两个不同的列，合并时整列数据按空值处理 —— 归一化以后才对得上。
+    """
+    t = re.sub(r"\s+", "", str(s or ""))
+    for a, b in (("（", "("), ("）", ")"), ("　", "")):
+        t = t.replace(a, b)
+    t = t.rstrip(":：")
+    return t.lower()
+
+
+# 「员工姓名」和「姓名」是一回事，「金额（元）」和「金额」也是一回事。
+# 但只在去掉这些之后仍唯一命中时才认，免得把「金额」和「金额明细」混成一个。
+_HEAD_PREFIX = ("员工", "本人", "个人", "所属", "本表", "该")
+_HEAD_UNIT = re.compile(r"[\(（][^\)）]{0,6}[\)）]")
+
+
+def _strip_head_prefix(t: str) -> str:
+    for p in _HEAD_PREFIX:
+        if t.startswith(p) and len(t) > len(p) + 1:
+            return t[len(p):]
+    return t
+
+
+def _head_core(s) -> str:
+    """再退一步的名字：去掉括号里的单位、去掉「员工/本人」这类前缀。
+
+    两行表头拼出来的是「基本信息-员工姓名」，得逐段去前缀才追得上「基本信息-姓名」；
+    只在名字里真有分隔符时才分段，免得把「2024-01」这种正常列名拆坏。
+    """
+    t = _HEAD_UNIT.sub("", _norm_head(s)).strip()
+    t = _strip_head_prefix(t)
+    if "-" in t:
+        t = "-".join(_strip_head_prefix(x) or x for x in t.split("-"))
+    return t or _norm_head(s)
+
+
+def _head_index(header: list, heads: list) -> list:
+    """把「总表的列」逐一对到「这份文件的列」上，返回下标表（-1 = 这份没有）。
+
+    分三层找，前一层找到就不往下走：
+      1. 归一化后完全一样（去了空格、全角括号）
+      2. 再去掉括号单位和「员工/本人」前缀后一样
+      3. 都找不到 → -1，按空值处理，并且上层会提示少了哪些列
+    同名列按出现顺序一对一配：第 2 个「备注」配第 2 个「备注」，
+    不能全塞进第一列 —— 那样第二列的数据整列丢掉。
+    """
+    def build(fn):
+        pool: dict = {}
+        for k, h in enumerate(heads):
+            pool.setdefault(fn(h), []).append(k)
+        return pool
+
+    pool1, pool2 = build(_norm_head), build(_head_core)
+    left1 = {k: list(v) for k, v in pool1.items()}
+    left2 = {k: list(v) for k, v in pool2.items()}
+    out = []
+    for h in header:
+        got = -1
+        k1 = _norm_head(h)
+        if left1.get(k1):
+            got = left1[k1].pop(0)
+        else:
+            k2 = _head_core(h)
+            # 只在唯一命中时才用宽松匹配，避免把两列近似名混掉
+            if left2.get(k2) and len(left2[k2]) == 1:
+                got = left2[k2].pop(0)
+        out.append(got)
     return out
 
 
+_TOTAL_WORDS = {"合计", "小计", "总计", "共计", "总额", "总合计", "累计",
+                "total", "subtotal", "sum"}
+
+
+def _is_total_row(vals: list) -> bool:
+    """这行是不是「合计/小计/总计」那种汇总行。
+
+    判据两条同时成立才算：前两格里有一格写着合计类字样，且整行非空的格子不超过 3 个。
+    汇总行本来就只有「合计」「金额」两三格有字，卡住这个数就不会把正常数据行误杀；
+    每份表末尾都带一行合计，混进总表会夹在数据中间，跟着一起算还重复计数。
+    """
+    nz = [v for v in vals if v is not None and str(v).strip() != ""]
+    if not nz or len(nz) > 3:
+        return False
+    for v in nz[:2]:
+        t = str(v).strip().lower().rstrip(":：:.")
+        if t in _TOTAL_WORDS or t.replace(" ", "") in _TOTAL_WORDS:
+            return True
+    return False
+
+
 def _sheet_head_and_rows(ws, scan: int = 20):
-    """找出真正的表头行（首行常是大标题/空行），返回 (表头列表, 数据迭代器)。
-    判据：前 scan 行里非空单元格最多的一行；并列取最靠上的；不足 2 格就退回第一行。"""
+    """找出真正的表头行（首行常是大标题/空行），返回 (表头列表, 数据行迭代器, 表头行号)。
+
+    行里返回的是单元格对象而不是纯值：合并时要连 number_format 一起搬，
+    否则百分比会变成 0.856、日期会变成一串数字、身份证号会变科学计数。
+    判据：前 scan 行里非空单元格最多的一行；并列取最靠上的；不足 2 格就退回第一行。
+    """
     import itertools
     head_rows = []
-    it = ws.iter_rows(values_only=True)
+    it = ws.iter_rows()
     for row in it:
         head_rows.append(row)
         if len(head_rows) >= scan:
             break
     if not head_rows:
-        return None, None
+        return None, None, 0
 
     def nz(r):
-        return sum(1 for c in r if c is not None and str(c).strip() != "")
+        return sum(1 for c in r if c.value is not None and str(c.value).strip() != "")
 
     best_i, best_n = 0, -1
     for i, r in enumerate(head_rows):
@@ -10378,17 +11547,98 @@ def _sheet_head_and_rows(ws, scan: int = 20):
             best_i, best_n = i, n
     if best_n < 2:
         best_i = 0
-    heads = [str(c).strip() if c is not None else "" for c in head_rows[best_i]]
+    heads = [str(c.value).strip() if c.value is not None else "" for c in head_rows[best_i]]
     while heads and heads[-1] == "":          # 去掉尾部空列
         heads.pop()
+
+    # 表头上方还有一行、且那行有跨列合并 → 这是两行表头：上行是分组名（如「基本信息」
+    # 横跨三列），下行是「姓名 性别 年龄」。只取下面一行的话，分组名就丢了，
+    # 而且两个文件的下行写法稍不一样（姓名 / 员工姓名）就整列对不上。
+    if best_i >= 1 and heads:
+        try:
+            spans = [m for m in ws.merged_cells.ranges
+                     if m.min_row <= best_i <= m.max_row and (m.max_col - m.min_col) >= 1]
+        except Exception:
+            spans = []
+        parent: dict = {}
+        for m in spans:
+            try:
+                val = ws.cell(row=m.min_row, column=m.min_col).value
+            except Exception:
+                val = None
+            if val is None or str(val).strip() == "":
+                continue
+            for c in range(m.min_col, m.max_col + 1):
+                parent[c - 1] = str(val).strip()
+        if parent:
+            for k in range(len(heads)):
+                pk = parent.get(k)
+                if not pk:
+                    continue
+                heads[k] = f"{pk}-{heads[k]}" if heads[k] else pk
     if not heads:
-        return None, None
+        return None, None, 0
     # 补一个占位名给中间的空列，避免列错位
     for k, h in enumerate(heads):
         if h == "":
             heads[k] = f"未命名列{k + 1}"
     data_it = itertools.chain(head_rows[best_i + 1:], it)
-    return heads, data_it
+    return heads, data_it, best_i + 1
+
+
+def _xlsx_has_merge(path) -> bool:
+    """表里有没有合并单元格。两行表头、跨列大标题都靠合并做的。
+
+    只读模式（流式读大表）拿不到合并信息，两行表头的分组名就拼不出来。
+    所以先用这个扫一遍 XML：有合并就退回普通模式打开，把表头看全。
+    """
+    try:
+        with zipfile.ZipFile(path) as z:
+            for n in z.namelist():
+                if not (n.startswith("xl/worksheets/sheet") and n.endswith(".xml")):
+                    continue
+                with z.open(n) as fh:
+                    tail = b""
+                    while True:
+                        chunk = fh.read(1 << 20)
+                        if not chunk:
+                            break
+                        if b"<mergeCell" in tail + chunk:
+                            return True
+                        tail = chunk[-64:]
+    except Exception:
+        return False
+    return False
+
+
+def _xlsx_has_media(path) -> bool:
+    """文件里有没有图片/嵌入对象。有就得按普通模式打开，只读模式拿不到图片。"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            return any(n.startswith("xl/media/") for n in z.namelist())
+    except Exception:
+        return False
+
+
+_NO_CACHE_RE = re.compile(
+    rb"<c[^>]*>\s*<f[^>]*>[^<]*</f>\s*(?:<v\s*/>|<v>\s*</v>)?\s*</c>"
+)
+
+
+def _xlsx_formula_no_cache(path) -> int:
+    """数一下「有公式但没有算好结果」的格子。
+
+    data_only 读这种格子只能拿到空值，合并后就是一片空白，得提前告诉用户。
+    """
+    try:
+        n = 0
+        with zipfile.ZipFile(path) as z:
+            for name in z.namelist():
+                if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"):
+                    n += len(_NO_CACHE_RE.findall(z.read(name)))
+        return n
+    except Exception:
+        return 0
 
 
 def _xlsx_image_rows(src: Path, sheet_name: str) -> list[int]:
@@ -10447,6 +11697,10 @@ def cmd_xlsx_split(args) -> None:
         wb0 = openpyxl.load_workbook(src, read_only=True, data_only=True)
     except Exception as exc:
         die(f"打不开这个表格：{exc}")
+    _fml = _xlsx_formula_no_cache(src)
+    if _fml:
+        warn(f"这份表里有 {_fml} 个公式格子没算好值，按列/按行拆时它们会被当成空。\n"
+             "     用 Excel 打开保存一次再来拆就正常。")
     sheet_name = (getattr(args, "sheet", None) or "").strip() or wb0.sheetnames[0]
     if sheet_name not in wb0.sheetnames:
         die(f"没有这张工作表：{sheet_name}（有：{'、'.join(wb0.sheetnames)}）")
@@ -10457,7 +11711,7 @@ def cmd_xlsx_split(args) -> None:
     if mode == "sheet":
         for name in wb0.sheetnames:
             dst = unique_path(out_dir / f"{_safe_name(src.stem, '表')}_{_safe_name(name, 'sheet')}.xlsx")
-            shutil.copy2(src, dst)
+            _cp(src, dst)
             wb = openpyxl.load_workbook(dst)
             for other in list(wb.sheetnames):
                 if other != name:
@@ -10731,7 +11985,7 @@ def cmd_xlsx_split(args) -> None:
             dels.append((run_start, total_rows))
 
         dst = unique_path(out_dir / f"{_safe_name(src.stem, '表')}_{_safe_name(label, '分组')}.xlsx")
-        shutil.copy2(src, dst)
+        _cp(src, dst)
         wb = openpyxl.load_workbook(dst)
         ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb[wb.sheetnames[0]]
         for a, b in reversed(dels):
@@ -10766,13 +12020,20 @@ def cmd_xlsx_merge(args) -> None:
     files = [f for f in files if f.resolve() != out]      # 别把输出文件自己又读回去
 
     if mode == "sheets":
+        from io import BytesIO
+        try:
+            from openpyxl.drawing.image import Image as XLImage
+        except Exception:
+            XLImage = None
         wb_out = openpyxl.Workbook()
         wb_out.remove(wb_out.active)
         used: set[str] = set()
+        sh_img = sh_img_miss = 0
         for i, f in enumerate(files, start=1):
             _prog_count(i - 1, len(files), note=f.name[:24])
+            has_media = _xlsx_has_media(f)
             try:
-                wb_in = openpyxl.load_workbook(f, data_only=True)
+                wb_in = openpyxl.load_workbook(f, data_only=True, read_only=not has_media)
             except Exception as exc:
                 warn(f"跳过 {f.name}：{_explain_error(exc)}")
                 continue
@@ -10784,24 +12045,64 @@ def cmd_xlsx_merge(args) -> None:
                     name = f"{base[:28]}_{n}"
                 used.add(name)
                 ws_out = wb_out.create_sheet(name)
-                for row in ws_in.iter_rows(values_only=True):
-                    if any(c is not None and str(c) != "" for c in row):
-                        ws_out.append(list(row))
+                row_map: dict[int, int] = {}
+                for n_src, row in enumerate(ws_in.iter_rows(), start=1):
+                    if any(c.value is not None and str(c.value) != "" for c in row):
+                        ws_out.append([c.value for c in row])
+                        r_out = ws_out.max_row
+                        row_map[n_src] = r_out
+                        for ci, c in enumerate(row, start=1):
+                            fmt = getattr(c, "number_format", None)
+                            if fmt and fmt != "General":
+                                ws_out.cell(row=r_out, column=ci).number_format = fmt
+                if has_media and XLImage is not None:
+                    for im in (getattr(ws_in, "_images", None) or []):
+                        fr = getattr(getattr(im, "anchor", None), "_from", None)
+                        if fr is None:
+                            sh_img_miss += 1
+                            continue
+                        r_t = row_map.get(int(fr.row) + 1)
+                        if r_t is None:
+                            sh_img_miss += 1
+                            continue
+                        try:
+                            new_img = XLImage(BytesIO(im._data()))
+                            new_img.width = im.width
+                            new_img.height = im.height
+                            ws_out.add_image(new_img, f"{get_column_letter(int(fr.col) + 1)}{r_t}")
+                            sh_img += 1
+                        except Exception:
+                            sh_img_miss += 1
+            try:
+                wb_in.close()
+            except Exception:
+                pass
         if not wb_out.worksheets:
             die("一个表都没读进来，检查文件是不是真的 .xlsx")
-        wb_out.save(out)
+        _save_xlsx(wb_out, out)
         ok(f"已合并 {len(files)} 个文件 → {out.name}（{len(wb_out.worksheets)} 个工作表）")
+        if sh_img or sh_img_miss:
+            info(f"图片：带过来 {sh_img} 张" + (f"，{sh_img_miss} 张没定位到所在行" if sh_img_miss else ""))
         open_out(out)
         return
 
     # append：自动找表头 → 按列名对齐 → 纵向追加（多工作表一起合）
+    from io import BytesIO
+    try:
+        from openpyxl.drawing.image import Image as XLImage
+    except Exception:                      # 图片支持缺了也不该让合并整个失败
+        XLImage = None
     only_first = bool(getattr(args, "first_sheet", False))
     header: list[str] = []
     idx_map: list[int] = []
-    rows_all: list[list] = []
+    rows_all: list[tuple] = []             # (值列表, 格式列表)
+    total_skipped = 0                      # 每份表末尾的合计行，不搬进总表
     skipped: list[str] = []
     used_files: set = set()
     multi_sheet = False
+    img_jobs: list[tuple] = []
+    img_miss = 0
+    formula_empty = 0
 
     if not only_first:                        # 先看有没有多工作表的文件，决定要不要加"来源工作表"列
         for f in files:
@@ -10819,51 +12120,91 @@ def cmd_xlsx_merge(args) -> None:
 
     for i, f in enumerate(files, start=1):
         _prog_count(i - 1, len(files), note=f.name[:24])
+        # 带图片的文件只读模式读不到图片，得按普通模式打开
+        has_media = _xlsx_has_media(f)
+        # 有合并单元格就得普通模式打开：只读模式看不到合并，两行表头的分组名会丢。
+        # 但超大文件（>20MB）宁可丢分组名，也不能整本载进内存。
+        has_merge = (not has_media) and f.stat().st_size < 20 * 1024 * 1024 and _xlsx_has_merge(f)
+        formula_empty += _xlsx_formula_no_cache(f)
         try:
-            wb_in = openpyxl.load_workbook(f, data_only=True, read_only=True)
+            wb_in = openpyxl.load_workbook(f, data_only=True, read_only=not (has_media or has_merge))
         except Exception as exc:
             skipped.append(f"{f.name}（{_explain_error(exc)}）")
             continue
-        sheets = wb_in.worksheets[:1] if only_first else wb_in.worksheets
-        for ws_in in sheets:
-            try:
-                heads, data_it = _sheet_head_and_rows(ws_in)
-            except Exception as exc:
-                warn(f"跳过 {f.name}/{ws_in.title}：{_explain_error(exc)}")
-                continue
-            if heads is None:
-                continue
-            sheet_name = ws_in.title if multi_sheet else ""
-            if header:
-                if len(heads) < 2:
-                    continue                  # 只有一列的说明页 / 标题页，静默跳过
-                if not any(h in heads for h in header):
-                    where = f"{f.name}/{ws_in.title}" if multi_sheet else f.name
-                    warn(f"{where} 的列跟前面的表完全不一样（{'、'.join(heads[:3])}…），已跳过")
+        try:
+            sheets = wb_in.worksheets[:1] if only_first else wb_in.worksheets
+            for ws_in in sheets:
+                try:
+                    heads, data_it, head_no = _sheet_head_and_rows(ws_in)
+                except Exception as exc:
+                    warn(f"跳过 {f.name}/{ws_in.title}：{_explain_error(exc)}")
                     continue
-            if not header:
-                header = list(heads)
-                idx_map = list(range(len(heads)))
-            else:
-                idx_map = [heads.index(h) if h in heads else -1 for h in header]
-                missing = [h for h, k in zip(header, idx_map) if k < 0]
-                if missing and len(heads) > 1:
-                    where = f"{f.name}/{ws_in.title}" if multi_sheet else f.name
-                    warn(f"{where} 少了这些列，按空值处理：{'、'.join(missing[:5])}"
-                         + ("…" if len(missing) > 5 else ""))
-            for row in data_it:
-                vals = [row[k] if (0 <= k < len(row)) else None for k in idx_map]
-                if any(v is not None and str(v) != "" for v in vals):
-                    tail = [f.name] if add_src else []
-                    if multi_sheet:
-                        tail.append(sheet_name)
-                    rows_all.append(vals + tail)
-                    used_files.add(f.name)
-        wb_in.close()
+                if heads is None:
+                    continue
+                sheet_name = ws_in.title if multi_sheet else ""
+                _hnorm = {_norm_head(h) for h in heads}
+                if header:
+                    if len(heads) < 2:
+                        continue                  # 只有一列的说明页 / 标题页，静默跳过
+                    if not any(_norm_head(h) in _hnorm for h in header):
+                        where = f"{f.name}/{ws_in.title}" if multi_sheet else f.name
+                        warn(f"{where} 的列跟前面的表完全不一样（{'、'.join(heads[:3])}…），已跳过")
+                        continue
+                if not header:
+                    header = list(heads)
+                    idx_map = list(range(len(heads)))
+                else:
+                    idx_map = _head_index(header, heads)
+                    missing = [h for h, k in zip(header, idx_map) if k < 0]
+                    if missing and len(heads) > 1:
+                        where = f"{f.name}/{ws_in.title}" if multi_sheet else f.name
+                        warn(f"{where} 少了这些列，按空值处理：{'、'.join(missing[:5])}"
+                             + ("…" if len(missing) > 5 else ""))
+                row_map: dict[int, int] = {}
+                for n_src, row in enumerate(data_it, start=1):
+                    vals: list = []
+                    fmts: list = []
+                    for k in idx_map:
+                        cell = row[k] if (0 <= k < len(row)) else None
+                        if cell is None:
+                            vals.append(None)
+                            fmts.append(None)
+                            continue
+                        vals.append(cell.value)
+                        fmts.append(cell.number_format)
+                    if vals and _is_total_row(vals):
+                        total_skipped += 1
+                        continue
+                    if any(v is not None and str(v) != "" for v in vals):
+                        tail = [f.name] if add_src else []
+                        if multi_sheet:
+                            tail.append(sheet_name)
+                        rows_all.append((vals + tail, fmts + [None] * len(tail)))
+                        used_files.add(f.name)
+                        row_map[head_no + n_src] = len(rows_all)     # 源行号 → 数据序号
+                if has_media and XLImage is not None:
+                    for im in (getattr(ws_in, "_images", None) or []):
+                        fr = getattr(getattr(im, "anchor", None), "_from", None)
+                        if fr is None:
+                            img_miss += 1
+                            continue
+                        out_idx = row_map.get(int(fr.row) + 1)
+                        if out_idx is None:              # 图片挂在一行没被搬过去的空行上
+                            img_miss += 1
+                            continue
+                        img_jobs.append((im, out_idx + 1, int(fr.col) + 1))
+        finally:
+            try:
+                wb_in.close()
+            except Exception:
+                pass
         if i % 20 == 0 and _is_tty():
             print(f"   …… 已读 {i}/{len(files)}")
 
     if not header:
+        if skipped:
+            die("这些表一个都没读进来：" + "；".join(skipped[:3]) +
+                "\n   文件可能带密码、正被 Excel 占着，或者根本不是真正的 xlsx。")
         die("这些表都是空的，没东西可合并")
     if not rows_all:
         die("这些表都没有可合并的数据行（只有表头或全空）")
@@ -10878,16 +12219,46 @@ def cmd_xlsx_merge(args) -> None:
         cell = ws.cell(row=1, column=c)
         cell.font = Font(bold=True)
         cell.alignment = Alignment(horizontal="center", vertical="center")
-    for row in rows_all:
-        ws.append(row)
+    for vals, fmts in rows_all:
+        ws.append(vals)
+        r_out = ws.max_row
+        for c, fmt in enumerate(fmts, start=1):
+            if fmt and fmt != "General":            # 百分比/日期/金额/文本编码原样带过来
+                try:
+                    ws.cell(row=r_out, column=c).number_format = fmt
+                except Exception:
+                    pass
+    img_done = 0
+    for im, r_t, c_t in img_jobs:
+        try:
+            new_img = XLImage(BytesIO(im._data()))
+            new_img.width = im.width
+            new_img.height = im.height
+            ws.add_image(new_img, f"{get_column_letter(c_t)}{r_t}")
+            img_done += 1
+        except Exception:
+            img_miss += 1
     ws.freeze_panes = "A2"
     for c, h in enumerate(head, start=1):
-        widest = max([len(str(h))] + [len(str(r[c - 1])) for r in rows_all[:200] if r[c - 1] is not None] or [8])
+        widest = max([len(str(h))] + [len(str(v[c - 1])) for v, _f in rows_all[:200] if v[c - 1] is not None] or [8])
         ws.column_dimensions[get_column_letter(c)].width = min(max(8, widest + 2), 42)
-    wb_out.save(out)
-    ok(f"已合并 {len(used_files)} 个文件、{len(rows_all)} 行 → {out.name}")
+    _save_xlsx(wb_out, out)
     if skipped:
-        warn("这些没读进来：" + "；".join(skipped[:3]))
+        ok(f"已合并 {len(used_files)} 个文件、{len(rows_all)} 行 → {out.name}（另有 {len(skipped)} 个没读进来）")
+    else:
+        ok(f"已合并 {len(used_files)} 个文件、{len(rows_all)} 行 → {out.name}")
+    if img_done or img_miss:
+        info(f"图片：带过来 {img_done} 张" + (f"，{img_miss} 张没定位到所在行" if img_miss else ""))
+    if total_skipped:
+        info(f"跳过 {total_skipped} 行合计/小计（每份表末尾那种汇总行，混进总表会让总数翻倍）")
+    if formula_empty:
+        warn(f"有 {formula_empty} 个公式格子没有算好的值（这份表没被 Excel 保存过），合并后是空的。\n"
+             "     用 Excel 打开一次、保存，再来合并就能带上数值。")
+    if skipped:
+        shown = "；".join(skipped[:3])
+        more = f"，还有 {len(skipped) - 3} 个" if len(skipped) > 3 else ""
+        note(f"这些表没读进来：{shown}{more}")
+        note("它们的内容不在产物里。按上面的原因处理（多半是损坏、加密或不是真 xlsx）后再合一次。")
     open_out(out)
 
 
@@ -11413,7 +12784,7 @@ def _pick_settle(out_dir: Path, n: int, beside_if_one: bool):
     src = files[0]
     dst = unique_path(out_dir.parent / src.name)
     try:
-        shutil.move(str(src), str(dst))
+        _mv(str(src), str(dst))
     except Exception:
         return n, out_dir
     for d in sorted((p for p in out_dir.rglob("*") if p.is_dir()),
@@ -11429,158 +12800,370 @@ def _pick_settle(out_dir: Path, n: int, beside_if_one: bool):
     return n, dst
 
 
-def _parse_page_sel(text: str, total: int) -> list[int]:
-    """'1-3,5,8-10' → [1,2,3,5,8,9,10]，超出范围的丢掉。空 = 全部。"""
-    t = str(text or "").replace("，", ",").replace("－", "-").replace("–", "-").strip()
-    if not t:
-        return list(range(1, total + 1))
-    want: list[int] = []
-    for part in t.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            a = int(a) if a.strip() else 1
-            b = int(b) if b.strip() else total
-            want.extend(range(a, b + 1))
-        else:
-            want.append(int(part))
-    out, seen = [], set()
-    for p in want:
-        if 1 <= p <= total and p not in seen:
-            seen.add(p); out.append(p)
+# ============================================================
+# 统一格式转换：丢进来什么，就按它能去的方向转
+# ============================================================
+_CV_IMG = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
+_CV_DOC = {".doc", ".docx", ".docm", ".dot", ".dotx", ".dotm", ".wps", ".wpt", ".rtf", ".odt",
+           ".xls", ".xlsx", ".xlsm", ".xlt", ".xltx", ".xltm", ".et", ".ett", ".ods",
+           ".ppt", ".pptx", ".pptm", ".pps", ".ppsx", ".dps", ".dpt"}
+_CV_PDF_IMG = {"png", "jpg", "jpeg"}
+_CV_TARGETS = {
+    "image": ["pdf", "jpg", "png", "bmp", "tif", "webp", "gif"],
+    "pdf": ["png", "jpg", "txt", "docx", "xlsx"],
+    "word": ["pdf", "txt"],
+    "excel": ["pdf", "csv"],
+    "ppt": ["pdf"],
+    "text": ["pdf", "docx"],
+}
+
+_CV_LABEL = {"image": "图片", "pdf": "PDF", "word": "Word", "excel": "表格",
+             "ppt": "PPT", "text": "纯文本"}
+
+
+def cv_kind_of(p: Path) -> str:
+    ext = p.suffix.lower()
+    if ext in _CV_IMG:
+        return "image"
+    if ext == ".pdf":
+        return "pdf"
+    if ext in (".doc", ".docx", ".docm", ".dot", ".dotx", ".dotm",
+               ".wps", ".wpt", ".rtf", ".odt"):
+        return "word"
+    if ext in (".xls", ".xlsx", ".xlsm", ".xlt", ".xltx", ".xltm",
+               ".et", ".ett", ".ods", ".csv"):
+        return "excel"
+    if ext in (".ppt", ".pptx", ".pptm", ".pps", ".ppsx", ".dps", ".dpt"):
+        return "ppt"
+    if ext in (".txt", ".md", ".log"):
+        return "text"
+    return ""
+
+
+def cv_targets(kind: str) -> list[str]:
+    return _CV_TARGETS.get(kind, [])
+
+
+def _cv_pdfium():
+    import pypdfium2 as pdfium  # type: ignore
+    return pdfium
+
+
+def _cv_pdf_reader(src: Path):
+    from pypdf import PdfReader
+    return PdfReader(str(src))
+
+
+def _cv_img_to_pdf(srcs: list[Path], target: Path, quality: int = 92) -> None:
+    """一张或多张图片合成一个 PDF：多张按列表顺序一页一张。"""
+    Image = pil_image()
+    frames = []
+    for p in srcs:
+        im = Image.open(p)
+        im.load()
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        frames.append(im)
+    if not frames:
+        raise RuntimeError("没有可用的图片")
+    frames[0].save(target, "PDF", resolution=150.0, save_all=len(frames) > 1,
+                   append_images=frames[1:])
+
+
+def _cv_pdf_to_images(src: Path, out_dir: Path, fmt: str, dpi: int = 150) -> list[Path]:
+    """每页渲成一张图，一页一个文件，放同名子文件夹里。"""
+    pdfium = _cv_pdfium()
+    sub = out_dir / src.stem
+    sub.mkdir(parents=True, exist_ok=True)
+    Image = pil_image()
+    made: list[Path] = []
+    doc = pdfium.PdfDocument(str(src))
+    try:
+        for i in range(len(doc)):
+            page = doc[i]
+            img = page.render(scale=dpi / 72.0).to_pil()
+            if fmt in ("jpg", "jpeg"):
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                fp = sub / f"{src.stem}_{i + 1:03d}.jpg"
+                img.save(fp, "JPEG", quality=90)
+            else:
+                fp = sub / f"{src.stem}_{i + 1:03d}.png"
+                img.save(fp, "PNG")
+            made.append(fp)
+    finally:
+        doc.close()
+    return made
+
+
+def _cv_pdf_pages_text(src: Path) -> list[str]:
+    rd = _cv_pdf_reader(src)
+    out = []
+    for pg in rd.pages:
+        try:
+            out.append(pg.extract_text() or "")
+        except Exception:
+            out.append("")
     return out
 
 
-def _parse_rotate(text: str) -> tuple[int, dict]:
-    """'90' 是整份都转；'1:90,3:180' 是挑页转。角度按顺时针算。"""
-    t = str(text or "").replace("，", ",").strip()
-    if not t:
-        return 0, {}
-    if ":" not in t:
-        try:
-            return int(t) % 360, {}
-        except ValueError:
-            return 0, {}
-    per: dict[int, int] = {}
-    for part in t.split(","):
-        if ":" not in part:
+def _cv_pdf_to_txt(src: Path, target: Path) -> int:
+    pages = _cv_pdf_pages_text(src)
+    target.write_text("\n\n".join(p.strip() for p in pages), encoding="utf-8")
+    return sum(1 for p in pages if p.strip())
+
+
+def _cv_pdf_to_docx(src: Path, target: Path) -> int:
+    """只搬文字：一段一行，页与页之间空一行。版式还原不了，这是 PDF 的先天限制。"""
+    pages = _cv_pdf_pages_text(src)
+    body: list[str] = []
+    body.append(_cmp_para(src.stem, bold=True, size=30, space_after=120))
+    n = 0
+    for i, pg in enumerate(pages, 1):
+        if not pg.strip():
             continue
-        a, b = part.split(":", 1)
-        try:
-            per[int(a)] = int(b) % 360
-        except ValueError:
-            continue
-    return 0, per
+        body.append(_cmp_para(f"第 {i} 页", size=18, color="8C8C8C", space_after=60))
+        for line in pg.splitlines():
+            if line.strip():
+                body.append(_cmp_para(line.rstrip(), size=21, space_after=40))
+                n += 1
+    _write_docx_with_body(target, "".join(body))
+    return n
 
 
-def cmd_pdf_pages(args) -> None:
-    """挑页 + 旋转，存成新 PDF：不想要的页直接不选，想倒过来的给个角度。"""
-    try:
-        from pypdf import PdfReader, PdfWriter
-    except ImportError:
-        die("这台机器没带 PDF 引擎（pypdf）。重新解压一次程序就有。")
-    path = Path(args.file).expanduser().resolve()
-    if not path.is_file():
-        die(f"找不到这个 PDF：{path}")
-    try:
-        reader = PdfReader(str(path))
-        if reader.is_encrypted:
-            pw = getattr(args, "password", None) or ""
-            if not reader.decrypt(pw):
-                die("这个 PDF 有打开密码，先在「解密」里放开再处理。")
-        total = len(reader.pages)
-    except Exception as exc:
-        die(f"打不开这个 PDF：{_explain_error(exc)}")
-    if not total:
-        die("这个 PDF 一页都没有")
-    keep = _parse_page_sel(getattr(args, "keep", "") or "", total)
-    if not keep:
-        die(f"选的页都不在这份 PDF 里（一共 {total} 页）")
-    all_ang, per = _parse_rotate(getattr(args, "rotate", "") or "")
-
-    out = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else \
-        unique_path(path.parent / f"{path.stem}_整理.pdf")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    w = PdfWriter()
-    for pno in keep:
-        page = reader.pages[pno - 1]
-        ang = per.get(pno, all_ang)
-        if ang:
-            page = page.rotate(ang)
-        w.add_page(page)
-    with open(out, "wb") as fh:
-        w.write(fh)
-    ok(f"从 {total} 页里留下 {len(keep)} 页"
-       + (f"（转了 {sum(1 for x in keep if per.get(x, all_ang))} 页）" if (all_ang or per) else "")
-       + f" → {out.name}（{human_size(out.stat().st_size)}）")
-    open_out(out)
+def _cv_pdf_to_xlsx(src: Path, target: Path) -> int:
+    """PDF 里每行文字写进一格（A 列），按页分表。表格结构认不出来，只能这样。"""
+    import openpyxl
+    pages = _cv_pdf_pages_text(src)
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    n = 0
+    for i, pg in enumerate(pages, 1):
+        ws = wb.create_sheet(f"第{i}页"[:31])
+        r = 0
+        for line in pg.splitlines():
+            if line.strip():
+                r += 1
+                ws.cell(row=r, column=1, value=line.rstrip())
+                n += 1
+    if not wb.sheetnames:
+        wb.create_sheet("空")
+    wb.save(target)
+    return n
 
 
-def cmd_pdf_images(args) -> None:
-    """把 PDF 里嵌的图片抠出来（扫描件拆图、合同里扒印章都用得上）。"""
-    try:
-        from pypdf import PdfReader
-    except ImportError:
-        die("这台机器没带 PDF 引擎（pypdf）。重新解压一次程序就有。")
-    path = Path(args.file).expanduser().resolve()
-    if not path.is_file():
-        die(f"找不到这个 PDF：{path}")
-    out_raw = getattr(args, "out", None)
-    if out_raw:
-        outdir = Path(out_raw).expanduser().resolve()
-        if outdir.is_file():
-            outdir = outdir.parent / (outdir.stem + _on("_图片", "_images"))
-        elif outdir.suffix and not outdir.is_dir():
-            outdir = outdir.parent / outdir.stem
-    else:
-        outdir = path.parent / f"{path.stem}_图片"
-    try:
-        reader = PdfReader(str(path))
-        if reader.is_encrypted and not reader.decrypt(getattr(args, "password", "") or ""):
-            die("这个 PDF 有打开密码，先解开再抽图。")
-    except Exception as exc:
-        die(f"打不开这个 PDF：{_explain_error(exc)}")
-    pairs: list[tuple[str, bytes]] = []
-    empty = 0
-    for pno, page in enumerate(reader.pages, start=1):
-        try:
-            imgs = list(page.images)
-        except Exception:
-            imgs = []
-        if not imgs:
-            empty += 1
-            continue
-        for idx, im in enumerate(imgs, start=1):
-            try:
-                data = im.data
-            except Exception:
-                continue
-            name = Path(getattr(im, "name", "") or f"img{idx}.png").name
-            stem, ext = os.path.splitext(name)
-            if not ext:
-                ext = ".png"
-            pairs.append((f"p{pno:03d}_{idx}{ext}", data))
-    if not pairs:
-        die("这份 PDF 里没有能直接抠出来的图片（多半是矢量图或整页扫描的压缩流）")
-    if len(pairs) == 1 and not out_raw:
-        # 只有一张就不套文件夹，直接放 PDF 旁边
-        name, data = pairs[0]
-        one = unique_path(path.parent / name)
-        one.write_bytes(data)
-        ok(f"抠出 1 张图 → {one.name}")
-        if empty:
-            warn(f"{empty} 页里没有独立图片（正文是矢量或整页图，抠不出来）")
-        open_out(path.parent)
+def cmd_convert(args) -> None:
+    """统一转换入口：按每个文件自己的类型挑目标格式，不支持的当场说清楚。"""
+    to = str(getattr(args, "to", "") or "").strip().lower().lstrip(".")
+    raw = getattr(args, "files", None) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    srcs = [Path(str(x).strip().strip('"')).expanduser().resolve() for x in raw if str(x).strip()]
+    srcs = [p for p in srcs if p.is_file()]
+    if not srcs:
+        die("先给要转的文件")
+    if not to:
+        die("没说转成什么（比如 --to pdf）")
+    out_raw = getattr(args, "out", "") or ""
+    out_dir = (Path(str(out_raw).strip().strip('"')).expanduser().resolve()
+               if out_raw else srcs[0].parent)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dpi = int(getattr(args, "dpi", 150) or 150)
+
+    # 图片合成一个 PDF：多张一起才算一份
+    kinds = {cv_kind_of(p) for p in srcs}
+    if to == "pdf" and kinds == {"image"}:
+        target = unique_path(out_dir / ((srcs[0].stem if len(srcs) == 1 else
+                                         f"{srcs[0].stem}_等{len(srcs)}张") + ".pdf"))
+        _cv_img_to_pdf(srcs, target)
+        ok(f"合成 PDF：{target.name}（{len(srcs)} 页）")
+        open_out(target)
         return
-    outdir.mkdir(parents=True, exist_ok=True)
-    for name, data in pairs:
-        (outdir / name).write_bytes(data)
-    ok(f"抠出 {len(pairs)} 张图 → {outdir}")
-    if empty:
-        warn(f"{empty} 页里没有独立图片（正文是矢量或整页图，抠不出来）")
-    open_out(outdir)
+
+    done = 0
+    skipped: list[str] = []
+    for src in srcs:
+        kind = cv_kind_of(src)
+        if not kind:
+            skipped.append(f"{src.name}（认不出是什么格式）")
+            continue
+        if to not in cv_targets(kind):
+            skipped.append(f"{src.name}（{_CV_LABEL.get(kind, kind)} 转不了 {to.upper()}）")
+            continue
+        try:
+            if to == "pdf" and kind == "image":
+                t = unique_path(out_dir / (src.stem + ".pdf"))
+                _cv_img_to_pdf([src], t)
+                done += 1
+                print(f"  {src.name} → {t.name}")
+            elif to == "pdf" and kind in ("word", "excel", "ppt"):
+                if src.suffix.lower() == ".csv":
+                    # CSV 先排成 xlsx 再导 PDF，直接丢给 Office 它不认
+                    with _tmp_cm("ftcv_") as td:
+                        tdx = Path(td) / (src.stem + ".xlsx")
+                        _csv_to_xlsx(src, tdx)
+                        _cv_one_to_pdf(tdx, out_dir)
+                else:
+                    _cv_one_to_pdf(src, out_dir)
+                done += 1
+            elif kind == "pdf":
+                base = unique_path(out_dir / src.stem) if to in _CV_PDF_IMG else None
+                if to in _CV_PDF_IMG:
+                    made = _cv_pdf_to_images(src, out_dir, to, dpi)
+                    done += 1
+                    print(f"  {src.name} → {len(made)} 张图（{made[0].parent.name} 文件夹）")
+                elif to == "txt":
+                    t = unique_path(out_dir / (src.stem + ".txt"))
+                    pg = _cv_pdf_to_txt(src, t)
+                    done += 1
+                    print(f"  {src.name} → {t.name}（{pg} 页有文字）")
+                elif to == "docx":
+                    t = unique_path(out_dir / (src.stem + ".docx"))
+                    n = _cv_pdf_to_docx(src, t)
+                    done += 1
+                    print(f"  {src.name} → {t.name}（{n} 段文字，版式不还原）")
+                elif to == "xlsx":
+                    t = unique_path(out_dir / (src.stem + ".xlsx"))
+                    n = _cv_pdf_to_xlsx(src, t)
+                    done += 1
+                    print(f"  {src.name} → {t.name}（{n} 行）")
+                else:
+                    skipped.append(f"{src.name}（不支持 {to}）")
+            elif kind == "image":
+                _cv_img_one(src, out_dir, to)
+                done += 1
+            elif kind == "text" and to == "pdf":
+                # 纯文本先排成 docx，再让 Office/LibreOffice 出 PDF
+                with _tmp_cm("ftcv_") as td:
+                    dx = Path(td) / (src.stem + ".docx")
+                    txt, _enc = read_text_auto(src)
+                    body = [_cmp_para(ln, size=21, space_after=40)
+                            for ln in txt.replace("\r\n", "\n").split("\n")]
+                    _write_docx_with_body(dx, "".join(body) or "<w:p/>")
+                    _cv_one_to_pdf(dx, out_dir)
+                done += 1
+                print(f"  {src.name} → {src.stem}.pdf")
+            elif kind == "text" and to == "docx":
+                t = unique_path(out_dir / (src.stem + ".docx"))
+                txt, _enc = read_text_auto(src)
+                body = [_cmp_para(ln, size=21, space_after=40)
+                        for ln in txt.replace("\r\n", "\n").split("\n")]
+                _write_docx_with_body(t, "".join(body) or "<w:p/>")
+                done += 1
+                print(f"  {src.name} → {t.name}")
+            elif kind == "excel" and to == "csv":
+                _cv_xlsx_to_csv(src, out_dir)
+                done += 1
+            elif kind == "word" and to == "txt":
+                t = unique_path(out_dir / (src.stem + ".txt"))
+                with _tmp_cm("ftcv_") as td:
+                    lines = _cmp_word_lines(src, Path(td))
+                t.write_text("\n".join(lines), encoding="utf-8")
+                done += 1
+                print(f"  {src.name} → {t.name}")
+            else:
+                skipped.append(f"{src.name}（{_CV_LABEL.get(kind, kind)} 转 {to.upper()} 还没做）")
+        except Exception as exc:
+            skipped.append(f"{src.name}（{type(exc).__name__}: {str(exc)[:60]}）")
+
+    ok(f"转换完成：{done} 个") if done else die("一个都没转成")
+    if skipped:
+        warn(f" 有 {len(skipped)} 个没转：")
+        for x in skipped[:10]:
+            print(f"      · {x}")
+    open_out(out_dir)
+
+
+def _cv_one_to_pdf(src: Path, out_dir: Path) -> None:
+    """Word / Excel / PPT → PDF，走本机 Office 或 LibreOffice。
+
+    cmd_topdf 习惯把 PDF 放在源文件旁边；统一转换里要听 out_dir，
+    所以转完把新冒出来的 PDF 挪过去。
+    """
+    before = {p.name for p in src.parent.glob("*.pdf")}
+    class _A:
+        pass
+    a = _A()
+    a.dir = [str(src)]
+    cmd_topdf(a)
+    if out_dir.resolve() == src.parent.resolve():
+        return
+    import shutil
+    for p in src.parent.glob("*.pdf"):
+        if p.name not in before:
+            target = out_dir / (src.stem + ".pdf")
+            if target.exists():
+                # 同一批里有同名不同型的（base.docx / base.xlsx），
+                # 撞名时把原格式缀上，别让人对着 base(2).pdf 猜
+                target = out_dir / f"{src.stem}（{src.suffix.lstrip('.')}）.pdf"
+            _mv(p, unique_path(target))
+
+
+def _cv_img_one(src: Path, out_dir: Path, to: str) -> None:
+    Image = pil_image()
+    im = Image.open(src)
+    im.load()
+    fmt = {"jpg": "JPEG", "jpeg": "JPEG", "tif": "TIFF", "tiff": "TIFF"}.get(to.lower(), to.upper())
+    if fmt in ("JPEG",) and im.mode not in ("RGB", "L"):
+        im = im.convert("RGB")
+    target = unique_path(out_dir / (src.stem + "." + ("jpg" if fmt == "JPEG" else to)))
+    kw = {"quality": 90} if fmt == "JPEG" else {}
+    im.save(target, fmt, **kw)
+
+
+def _cv_xlsx_to_csv(src: Path, out_dir: Path) -> None:
+    import csv as _csv
+    import openpyxl
+    real = src
+    if src.suffix.lower() not in (".xlsx", ".xlsm", ".xltx", ".xltm"):
+        # .xls / .et / .ods 这类 openpyxl 打不开，先让 WPS/Office 或 LibreOffice 转一份
+        with _tmp_cm("ftcv_") as td:
+            tmpd = Path(td)
+            cand = tmpd / (src.stem + ".xlsx")
+            done = False
+            if IS_WIN:
+                done, _m = com_to_modern(src, cand, "excel")
+            so = ext_state()["office"]
+            if not done and so:
+                _run_tool([so, "--headless", "--norestore", "--convert-to", "xlsx",
+                           "--outdir", str(tmpd), str(src)], timeout=600)
+                done = cand.exists() and cand.stat().st_size > 0
+            if not done:
+                raise RuntimeError(f"{src.suffix} 转 CSV 得先转成 .xlsx，这一步没成"
+                                   "（装个 WPS / LibreOffice 就行）")
+            _cv_xlsx_to_csv_into(cand, out_dir, src.stem)
+        return
+    _cv_xlsx_to_csv_into(src, out_dir, src.stem)
+
+
+def _cv_xlsx_to_csv_into(src: Path, out_dir: Path, stem: str) -> None:
+    import csv as _csv
+    import openpyxl
+    wb = openpyxl.load_workbook(src, read_only=True, data_only=True)
+    for name in wb.sheetnames[:5]:
+        ws = wb[name]
+        target = unique_path(out_dir / (f"{stem}_{name}.csv" if len(wb.sheetnames) > 1
+                                        else f"{stem}.csv"))
+        with open(target, "w", newline="", encoding="utf-8-sig") as fh:
+            wr = _csv.writer(fh)
+            for row in ws.iter_rows(values_only=True):
+                if any(v is not None and str(v).strip() for v in row):
+                    wr.writerow(["" if v is None else v for v in row])
+    wb.close()
+
+
+def _csv_to_xlsx(src: Path, target: Path) -> None:
+    """CSV 排成一张表再走 Office，不然转 PDF 无从下手。"""
+    import csv as _csv
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = src.stem[:28] or "Sheet1"
+    txt, _enc = read_text_auto(src)
+    for row in _csv.reader(io.StringIO(txt)):
+        ws.append([c for c in row])
+    wb.save(target)
+    wb.close()
 
 
 def cmd_topdf(args) -> None:
@@ -11589,7 +13172,9 @@ def cmd_topdf(args) -> None:
     if not IS_WIN and not so:
         die("转 PDF 需要本机已装 WPS / Office / LibreOffice 之一。\n"
             "        Windows 上只要装了 WPS 或 Office 就能直接用，不用另装东西。")
-    exts = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".wps", ".et", ".dps"}
+    exts = {".doc", ".docx", ".docm", ".dot", ".dotx", ".dotm", ".wps", ".wpt", ".rtf", ".odt",
+            ".xls", ".xlsx", ".xlsm", ".xlt", ".xltx", ".xltm", ".et", ".ett", ".ods",
+            ".ppt", ".pptx", ".pptm", ".pps", ".ppsx", ".dps", ".dpt"}
     raw = getattr(args, "dir", None)
     if isinstance(raw, (list, tuple)):
         entries = [str(x) for x in raw if str(x).strip()]
@@ -11625,14 +13210,14 @@ def cmd_topdf(args) -> None:
                 print("      WPS/Office 没转成，改用 LibreOffice")
         if not okk and so:
             # LibreOffice 只会按原文件名往 --outdir 里吐，先收进临时目录再搬到正确位置
-            tmpdir = Path(tempfile.mkdtemp(prefix="ftpdf_"))
+            tmpdir = _tmpdir("ftpdf_")
             try:
                 okk2, msg2 = _run_tool([so, "--headless", "--norestore", "--convert-to", "pdf",
                                         "--outdir", str(tmpdir), str(src)], timeout=600)
                 made = tmpdir / (src.stem + ".pdf")
                 if okk2 and made.exists():
                     try:
-                        shutil.move(str(made), str(target))
+                        _mv(made, target)
                         okk = True
                     except Exception:
                         okk = False
@@ -11647,7 +13232,7 @@ def cmd_topdf(args) -> None:
                 first_out = target
         else:
             skipped.append(f"{src.name}（{(msg or '未知原因').splitlines()[-1][:80]}）")
-            warn(f"      失败：{(msg or '未知原因').splitlines()[-1]}")
+            warn(f"      这一份没转成：{(msg or '未知原因').splitlines()[-1]}")
     if done == 0:
         die("一个都没转成。多半是本机既没有 WPS/Office，也没有 LibreOffice ——\n"
             "   · 最省事的办法：在 WPS 里打开，点「输出为 PDF」\n"
@@ -11889,7 +13474,7 @@ def _hide_one(src: Path, to_dir: Path | None = None, name: str | None = None) ->
     if same_drive:
         os.rename(src, dst)              # 同盘 = 只改目录项，数据一个字节都不动
     else:
-        shutil.move(str(src), str(dst))  # 换盘才真拷，这时慢是盘的上限
+        _mv(str(src), str(dst))  # 换盘才真拷，这时慢是盘的上限
     used = round(time.time() - t0, 3)
     _hide_attr(dst, True)
     return {"src": str(src), "dst": str(dst),
@@ -11949,7 +13534,7 @@ def cmd_show(args) -> None:
             continue
         dst, src = Path(it["dst"]), Path(it["src"])
         if not dst.exists():
-            warn(f"第 {k} 项的现名找不到：{dst}（被删了或又被改了名），先留在清单里")
+            warn(f"第 {k} 项的现名没找到：{dst}（被删了或又被改了名），先留在清单里")
             continue
         src.parent.mkdir(parents=True, exist_ok=True)
         target = src
@@ -11959,7 +13544,7 @@ def cmd_show(args) -> None:
             target = src.parent / (f"{src.stem}_还原{m}{src.suffix}" if src.suffix
                                    else f"{src.stem}_还原{m}")
         _hide_attr(dst, False)
-        shutil.move(str(dst), str(target))
+        _mv(str(dst), str(target))
         killed.add(id(it))
         ok(f"已还原：{target}")
     _hide_save([it for it in items if id(it) not in killed])
@@ -12964,25 +14549,6 @@ def _vp(prompt: str) -> str | None:
     return raw or ""
 
 
-def _vault_pick_container() -> Path | None:
-    st = _vault_state()
-    cur = st.get("vault")
-    if cur and Path(cur).exists():
-        print(f" 当前保险柜：{cur}")
-        ans = _vp(" 回车=用它，或直接输入另一个保险柜路径（b=放弃）：")
-        if ans is None:
-            return None
-        if ans:
-            _vault_state_set(vault=ans)
-            return Path(ans).expanduser()
-        return Path(cur)
-    ans = _vp(" 保险柜文件路径（例：D:\\我的柜子.fvault，b=回主菜单）：")
-    if not ans:
-        return None
-    _vault_state_set(vault=str(Path(ans).expanduser()))
-    return Path(ans).expanduser()
-
-
 _LOCK_EXT = (".fvault", ".vault")
 
 
@@ -13196,24 +14762,50 @@ def _split_multi(raw: str):
 # =============================================================================
 
 def _docx_tables(path: Path) -> list[list[list[str]]]:
-    """把 .docx 里所有表格读成「表 → 行 → 单元格文本」。"""
-    with zipfile.ZipFile(path) as z:
-        if "word/document.xml" not in z.namelist():
-            raise RuntimeError("这不是有效的 .docx（缺 word/document.xml）")
-        xml = z.read("word/document.xml").decode("utf-8", "ignore")
-    _head, chunks, _tail = _docx_pieces(xml)
+    """把 .docx 里所有表格读成「表 → 行 → 单元格文本」。
+
+    合并单元格按网格还原：横向 gridSpan 把文字铺到跨掉的各列；纵向 vMerge
+    把起始格文字向下回填到续接格。避免拆合并后文字上下分家、丢字错位。
+    """
+    parts, root, raw = _docx_load(path)
+    body = root.find(_wqn("w:body"))
     out: list[list[list[str]]] = []
-    for ch in chunks:
-        if "<w:tbl" not in ch:
-            continue
-        for tbl in re.findall(r"<w:tbl\b.*?</w:tbl>", ch, re.S):
-            rows = []
-            for tr in re.findall(r"<w:tr\b.*?</w:tr>", tbl, re.S):
-                cells = [_chunk_text(tc) for tc in re.findall(r"<w:tc\b.*?</w:tc>", tr, re.S)]
-                if cells:
-                    rows.append(cells)
-            if rows:
-                out.append(rows)
+    if body is None:
+        return out
+    for tbl in body.iter(_wqn("w:tbl")):
+        rows: list[list[str]] = []
+        col_inherit: dict[int, str] = {}  # 纵向合并：每列最近一个 restart 文字
+        for tr in tbl.findall(_wqn("w:tr")):
+            tcs = tr.findall(_wqn("w:tc"))
+            row: list[str] = []
+            col = 0
+            for tc in tcs:
+                tcPr = tc.find(_wqn("w:tcPr"))
+                span = 1
+                vmerge: str | None = None
+                if tcPr is not None:
+                    gs = tcPr.find(_wqn("w:gridSpan"))
+                    if gs is not None:
+                        try:
+                            span = max(1, int(gs.get(_wqn("w:val")) or 1))
+                        except ValueError:
+                            span = 1
+                    vm = tcPr.find(_wqn("w:vMerge"))
+                    if vm is not None:
+                        vmerge = (vm.get(_wqn("w:val")) or "continue").lower()
+                text = "".join(t.text or "" for t in tc.iter(_wqn("w:t"))).strip()
+                for k in range(span):
+                    c = col + k
+                    if vmerge == "continue":
+                        row.append(col_inherit.get(c, ""))
+                    else:
+                        row.append(text)
+                        col_inherit[c] = text
+                col += span
+            if row:
+                rows.append(row)
+        if rows:
+            out.append(rows)
     return out
 
 
@@ -13290,7 +14882,8 @@ def _find_col(cols: list[dict], name: str) -> dict | None:
     return None
 
 
-def _write_docx_with_body(path: Path, body: str) -> None:
+def _write_docx_with_body(path: Path, body: str,
+                          ext_links: "list[tuple[str, str]] | None" = None) -> None:
     ct = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -13309,15 +14902,31 @@ def _write_docx_with_body(path: Path, body: str) -> None:
     )
     doc = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<w:document xmlns:w="{W_NS}"><w:body>{body}'
+        f'<w:document xmlns:w="{W_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>{body}'
         '<w:p/><w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>'
         '<w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>'
         "</w:body></w:document>"
     )
+    # 报告里指向原文件某处的链接，必须挂在 word/_rels/document.xml.rels 上，
+    # 否则 Word 打开只是一段蓝字，点不动。
+    doc_rels = ""
+    if ext_links:
+        rel_items = []
+        for rid, target in ext_links:
+            rel_items.append(
+                f'<Relationship Id="{rid}" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+                f'Target="{_xml_escape(target)}" TargetMode="External"/>')
+        doc_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(rel_items) + "</Relationships>")
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml", ct)
         z.writestr("_rels/.rels", rels)
         z.writestr("word/document.xml", doc)
+        if doc_rels:
+            z.writestr("word/_rels/document.xml.rels", doc_rels)
 
 
 def _write_docx_table(path: Path, headers: list[str], rows: list[list[str]],
@@ -13411,21 +15020,6 @@ def _xlsx_sheet_names(path: Path) -> list[str]:
 def _xml_unescape(s: str) -> str:
     return (s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"')
              .replace("&apos;", "'").replace("&amp;", "&"))
-
-
-def _xml_escape(s: str) -> str:
-    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            .replace('"', "&quot;"))
-
-
-def _col_index(ref: str) -> int:
-    letters = re.match(r"[A-Z]+", (ref or "").upper())
-    if not letters:
-        return 0
-    n = 0
-    for ch in letters.group(0):
-        n = n * 26 + (ord(ch) - 64)
-    return n
 
 
 def _col_name(n: int) -> str:
@@ -14025,9 +15619,9 @@ def cmd_menu(args) -> None:
                                         picked.append(str(new))
                                     print(f"   已转换：{src.name} → {new.name}")
                                 else:
-                                    warn(f"   转换失败：{src.name}")
+                                    warn(f"   这个没转成：{src.name}")
                         else:
-                            warn("旧版 .doc 无法合并（装了 LibreOffice 会自动转）："
+                            warn("旧版 .doc 合不了（装了 LibreOffice 会自动转）："
                                  + "、".join(Path(x).name for x in old_doc))
                     if len(picked) >= 1:
                         print(f" [识别] 拖进来 {len(picked)} 个 Word，先核对顺序：")
@@ -14784,6 +16378,20 @@ def build_parser() -> argparse.ArgumentParser:
                       help="只读每个文件的第一个工作表（默认把所有工作表都合进来）")
     p_xm.set_defaults(func=cmd_xlsx_merge)
 
+    # Excel 拆分以前只有界面能进，命令行没入口，跟 pdf-split 不对称，补上
+    p_xs = sub.add_parser("xlsx-split", help="拆 Excel：按某列的值 / 每 N 行 / 每张工作表")
+    p_xs.add_argument("file", help="要拆的 .xlsx / .xlsm")
+    p_xs.add_argument("--mode", choices=["col", "auto", "rows", "sheet"], default="col",
+                      help="col=按某列的值分组（默认）；auto=自动找分组列；"
+                           "rows=每 N 行一份；sheet=每张工作表一份")
+    p_xs.add_argument("--col", help="按哪一列的值分组，如 A 或 部门")
+    p_xs.add_argument("--sheet", help="按哪张工作表的列分组（默认第一个）")
+    p_xs.add_argument("--header", type=int, default=1, help="表头在第几行（默认 1）")
+    p_xs.add_argument("--every", type=int, default=20, help="rows 模式下每 N 行一份（默认 20）")
+    p_xs.add_argument("-o", "--out", help="输出文件夹（默认 原名_拆分）")
+    p_xs.add_argument("--no-src", action="store_true", help="不要「来源」这一列")
+    p_xs.set_defaults(func=cmd_xlsx_split)
+
     p_pm = sub.add_parser("pdf-merge", help="多个 PDF 合成一个（按给的顺序）")
     p_pm.add_argument("paths", nargs="+", help="文件或文件夹")
     p_pm.add_argument("-o", "--out")
@@ -14864,6 +16472,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_ocr.add_argument("--lang", default=None)
     p_ocr.set_defaults(func=cmd_ocr)
 
+    p_ig = sub.add_parser("img-group",
+                          help="图片分组：Word 导出的整页图，按每组第一张是表头切组，数出每组几张")
+    p_ig.add_argument("dir", nargs="?", help="图片文件夹")
+    p_ig.add_argument("--out", help="分组清单 CSV 存哪（默认图片文件夹里）")
+    p_ig.add_argument("--rename", action="store_true", help="按组名改名（要先给 --names，默认只预览）")
+    p_ig.add_argument("--names", help="每组叫什么：1=合同,2=发票（重名自动加 (1)(2)）")
+    p_ig.add_argument("--apply", action="store_true", help="配合 --rename，真正改名")
+    p_ig.add_argument("--copy-to", dest="copy_to", help="把每组图片拷到「组001、组002…」子文件夹")
+    p_ig.set_defaults(func=cmd_img_group)
+
+    p_cv = sub.add_parser("convert", help="统一格式转换：给文件加 --to 目标格式")
+    p_cv.add_argument("files", nargs="+")
+    p_cv.add_argument("--to", required=True,
+                      help="pdf / png / jpg / txt / docx / xlsx / csv / webp …")
+    p_cv.add_argument("--out", default="", help="导出到哪个文件夹；空=放原文件旁边")
+    p_cv.add_argument("--dpi", type=int, default=150, help="PDF 转图片时的清晰度")
+    p_cv.set_defaults(func=cmd_convert)
+
     p_pdf = sub.add_parser("topdf", help="Word/Excel/PPT 转 PDF（需要 LibreOffice）")
     p_pdf.add_argument("dir", nargs="*")
     p_pdf.set_defaults(func=cmd_topdf)
@@ -14888,6 +16514,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--detail", action="store_true",
                         help="报告末尾附全量明细（每个文件夹每类几个），默认不写")
     p_scan.set_defaults(func=cmd_scan)
+
+    p_clean = sub.add_parser("clean", help="清理维护：空文件夹 / 临时残留（进回收站可还原）")
+    p_clean.add_argument("path", help="要清理的文件夹")
+    p_clean.add_argument("--what", default="junk,empty",
+                          help="清理哪几类：junk=临时残留，empty=空文件夹（逗号分隔）")
+    p_clean.add_argument("--dry-run", action="store_true", help="只预览不删除")
+    p_clean.set_defaults(func=cmd_clean)
 
     p_mf = sub.add_parser("manifest", help="导出文件清单 CSV：路径/大小/时间/校验值")
     p_mf.add_argument("path", help="要导出清单的文件夹")
@@ -14998,17 +16631,21 @@ def build_parser() -> argparse.ArgumentParser:
     wsub = p_wd.add_subparsers(dest="word_action")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--order-file", help="中转站文件（默认=当前目录的 中转站.json）")
-    common.add_argument("--kind", choices=["word", "xlsx", "pdf"], default="word",
-                        help="操作哪个分区：word（默认）/ xlsx / pdf")
 
     w_add = wsub.add_parser("add", parents=[common], help="把文件/文件夹加入中转站")
     w_add.add_argument("files", nargs="+")
+    w_add.add_argument("--kind", choices=["word", "xlsx", "pdf"], default="word",
+                       help="加入哪个分区：word（默认）/ xlsx / pdf")
     w_add.set_defaults(func=cmd_word, pos=None, pos2=None, all=False, out=None, dry_run=False)
 
     w_list = wsub.add_parser("list", parents=[common], help="查看中转站顺序")
+    w_list.add_argument("--kind", choices=["word", "xlsx", "pdf"], default="word",
+                        help="看哪个分区：word（默认）/ xlsx / pdf")
     w_list.set_defaults(func=cmd_word, files=[], pos=None, pos2=None, all=False, out=None, dry_run=False)
 
     w_move = wsub.add_parser("move", parents=[common], help="把某个文件移到指定位置")
+    w_move.add_argument("--kind", choices=["word", "xlsx", "pdf"], default="word",
+                        help="哪个分区：word（默认）/ xlsx / pdf")
     w_move.add_argument("pos", type=int)
     w_move.add_argument("pos2", type=int)
     w_move.set_defaults(func=cmd_word, files=[], all=False, out=None, dry_run=False)
@@ -15019,6 +16656,8 @@ def build_parser() -> argparse.ArgumentParser:
         wu.set_defaults(func=cmd_word, files=[], pos2=None, all=False, out=None, dry_run=False)
 
     w_rm = wsub.add_parser("remove", parents=[common], help="从中转站移除（可一次多个/区间）")
+    w_rm.add_argument("--kind", choices=["word", "xlsx", "pdf"], default="word",
+                      help="哪个分区：word（默认）/ xlsx / pdf")
     w_rm.add_argument("pos", nargs="*", default=None, help="序号，可多个：2 3 4 或 4-6")
     w_rm.add_argument("--all", action="store_true")
     w_rm.set_defaults(func=cmd_word, files=[], pos2=None, out=None, dry_run=False)
@@ -15062,8 +16701,44 @@ def build_parser() -> argparse.ArgumentParser:
                        help="mark=同类型标注文件（默认）；report=差异清单；both=两份都出")
     p_cmp.set_defaults(func=cmd_compare)
 
+    p_pr = sub.add_parser("proofread", help="校对单个文件：标点/序号/空缺/大小写")
+    p_pr.add_argument("file", help="要校对的文件")
+    p_pr.add_argument("--out", help="输出放哪（默认跟文件放一起）")
+    p_pr.add_argument("--checks",
+                       default="punct,seq,space,blank,case,date,neg,missing,consist,unit,pair,typo",
+                       help="逗号分隔：punct,seq,blank,case,space,neg,consist,unit,pair,typo")
+    p_pr.add_argument("--mark-origin", action="store_true",
+                      help="直接标在原文件上（先自动备份一份），点报告就在原件里改")
+    p_pr.add_argument("--no-mark", action="store_true",
+                      help="不生成标黄副本，只出报告（副本里会多一个黄底纹和一对书签）")
+    p_pr.set_defaults(func=cmd_proofread)
+    p_fx = sub.add_parser("fix", help="把校对结果里能自动改的直接替换进文件")
+    p_fx.add_argument("file", help="要改的文件")
+    p_fx.add_argument("--out", help="改完存哪（默认 原名（已校对））")
+    p_fx.add_argument("--picks", help="只改第几条（从 1 数，逗号分隔）；不给就全改")
+    p_fx.set_defaults(func=cmd_fix)
+
+    p_del = sub.add_parser("delete", help="批量删除：文件/文件夹进回收站；Word/Excel 删行删列出副本")
+    p_del.add_argument("--action", choices=["trash", "doc"], default="trash")
+    p_del.add_argument("--files", nargs="*", default=[], help="文件/文件夹（trash 动作）")
+    p_del.add_argument("--file", help="文档（doc 动作）")
+    p_del.add_argument("--target", default="", help="删除目标：表号.序号/区域，如 1.1,3,5；多表 2.3-5;3.1-2；Excel 区域 1.A1:A2,B3:B5")
+    p_del.add_argument("--part", default="body", help="body=正文；table:1=第 1 个表格（旧用法）")
+    p_del.add_argument("--axis", choices=["rows", "cols"], default="rows")
+    p_del.add_argument("--count", type=int, default=0, help="兼容旧用法：删前 N 个")
+    p_del.add_argument("--range", default="", help="序号清单/区间：1,3,5 或 1-5 或混排 1,3,10-15（旧用法）")
+    p_del.add_argument("--cell", default="", help="Excel 单元格区域：A1:Z27（旧用法）")
+    p_del.add_argument("--out", help="副本输出路径")
+    p_del.add_argument("--dry-run", action="store_true", help="只统计不删")
+    p_del.set_defaults(func=cmd_delete)
+
     p_menu = sub.add_parser("menu", help="交互式菜单")
     p_menu.set_defaults(func=cmd_menu)
+
+    p_bf = sub.add_parser("backfill", help="合并格文字补齐：解除合并，首格文字铺满拆开的格子")
+    p_bf.add_argument("file", help="要处理的 .docx 或 .xlsx")
+    p_bf.add_argument("--out", help="副本输出路径")
+    p_bf.set_defaults(func=cmd_backfill)
     return p
 
 
@@ -15082,6 +16757,15 @@ def _explain_error(exc: BaseException) -> str:
         return "这个 PDF 文件损坏了，或者根本不是 PDF（常见于下载没下完、网盘预览另存的文件）。"
     if "password" in str(exc).lower() and "pdf" in name.lower():
         return "这个 PDF 的密码不对。"
+    if isinstance(exc, zipfile.BadZipFile):
+        return ("这不是有效的 Word / Excel 文件。常见原因：文件已损坏、"
+                "拷贝或下载没完成、或者原本是 .doc / 网页文件只把后缀改成了 .docx/.xlsx。"
+                "用 Word / Excel 打开它、另存为一次再试就能确认。")
+    if isinstance(exc, KeyError) and "Content_Types" in str(exc):
+        return ("这个文件缺少 Office 必需的内部结构，多半被改过后缀或已经损坏，"
+                "用 Word / Excel 打开后另存一次再试。")
+    if "PackageNotFound" in type(exc).__name__:
+        return "打不开这个 Office 文件：可能已损坏、设了密码，或者根本不是 Word / Excel 文件。"
     if isinstance(exc, ValueError):
         return str(exc)
     if isinstance(exc, IsADirectoryError):
@@ -15111,8 +16795,14 @@ def _explain_error(exc: BaseException) -> str:
 # ============================================================
 
 _CMP_KIND = {
-    ".docx": "word", ".doc": "word", ".wps": "word",
-    ".xlsx": "excel", ".xlsm": "excel", ".xls": "excel", ".csv": "excel", ".et": "excel",
+    # Word 这一支：模板(.dotx/.dotm/.dot)、带宏(.docm)、老二进制(.doc)、WPS 的 .wps/.wpt
+    ".docx": "word", ".doc": "word", ".wps": "word", ".wpt": "word",
+    ".dotx": "word", ".dotm": "word", ".dot": "word", ".docm": "word",
+    ".rtf": "word", ".odt": "word",
+    # 表格这一支：模板(.xltx/.xltm/.xlt)、带宏(.xlsm)、老二进制(.xls)、WPS 的 .et/.ett
+    ".xlsx": "excel", ".xlsm": "excel", ".xls": "excel", ".csv": "excel",
+    ".et": "excel", ".ett": "excel", ".xltx": "excel", ".xltm": "excel", ".xlt": "excel",
+    ".ods": "excel",
     ".pdf": "pdf",
     ".txt": "text", ".md": "text", ".log": "text", ".text": "text", ".ini": "text",
 }
@@ -15123,26 +16813,62 @@ def _cmp_kind(path: Path) -> str:
     return _CMP_KIND.get(path.suffix.lower(), "")
 
 
+# 这些本来就是 OOXML 包，直接拆开读；只有老二进制格式才需要先转一份
+_CMP_READY_EXT = {".docx", ".docm", ".dotx", ".dotm",
+                  ".xlsx", ".xlsm", ".xltx", ".xltm",
+                  ".csv", ".pdf"}
+
+
 def _cmp_prepare(path: Path, want: str, tmpd: Path) -> Path:
-    """旧格式（.doc / .xls / .wps）先让 LibreOffice 转一份到临时目录，原文件不动。"""
+    """老格式（.doc/.wps/.et/.rtf/.odt…）先转一份到临时目录，原文件一点不动。
+
+    Windows 上优先借本机 WPS / Office 转（大多数人装的是这个，不是 LibreOffice），
+    转不动再退 LibreOffice。
+    """
     ext = path.suffix.lower()
-    if ext in (".docx", ".xlsx", ".xlsm", ".csv", ".pdf"):
+    if ext in _CMP_READY_EXT:
         return path
-    so = ext_state()["office"]
-    if not so:
-        raise RuntimeError(f"{ext} 是老格式，得先另存成 {'.docx' if want == 'word' else '.xlsx'} 才能比"
-                           "（装了 LibreOffice / WPS 的话会自动转）")
     target = "docx" if want == "word" else "xlsx"
-    ok, msg = _run_tool([so, "--headless", "--norestore", "--convert-to", target,
-                         "--outdir", str(tmpd), str(path)], timeout=900)
     cand = tmpd / (path.stem + "." + target)
-    if not (ok and cand.exists()):
-        raise RuntimeError(f"{path.name} 转不过来，先手动另存成 .{target} 再试（{msg.strip()[:80]}）")
-    return cand
+    if cand.exists() and cand.stat().st_size > 0:
+        return cand          # 同一份文件在循环里被问好几次，转过一次就够
+    tried: list[str] = []
+    if IS_WIN:
+        okk, msg = com_to_modern(path, cand, want)
+        if okk:
+            return cand
+        tried.append(f"WPS/Office：{(msg or '没用成').splitlines()[-1][:60]}")
+    so = ext_state()["office"]
+    if so:
+        ok, msg = _run_tool([so, "--headless", "--norestore", "--convert-to", target,
+                             "--outdir", str(tmpd), str(path)], timeout=900)
+        if ok and cand.exists():
+            return cand
+        tried.append(f"LibreOffice：{msg.strip()[:60]}")
+    else:
+        tried.append("这台机器上没找到 LibreOffice")
+    raise RuntimeError(
+        f"{path.name}（{ext}）得先转成 .{target} 才能读，这条路没走通："
+        + "；".join(tried)
+        + "。可以直接在 WPS 里另存为 ." + target + " 再来。")
 
 
-def _cmp_word_lines(path: Path, tmpd: Path) -> list[str]:
-    """Word → 一行一个自然段；表格的每个单元格行也算一行（用 | 隔开各格）。"""
+def _split_attr(text: str) -> tuple[str, str]:
+    """把行尾的〔属性：…〕拆出来，返回 (正文, 属性串)。"""
+    m = re.search(r"〔属性：[^〕]*〕", text or "")
+    if not m:
+        return (text or ""), ""
+    body = (text[:m.start()] + text[m.end():]).rstrip()
+    return body, m.group(0)
+
+
+def _cmp_word_lines(path: Path, tmpd: Path, meta: list | None = None) -> list[str]:
+    """Word → 一行一个自然段；表格的每个单元格行也算一行（用 | 隔开各格）。
+
+    meta 传一个空列表进来，会按行同步填：段落行是 None，表格行是
+    {"cells":[…], "head":[…]}，对比面板靠它把表格行画成真表格，
+    而不是把八列拼成一串 " | "。
+    """
     src = _cmp_prepare(path, "word", tmpd)
     with zipfile.ZipFile(src) as z:
         if "word/document.xml" not in z.namelist():
@@ -15153,71 +16879,29 @@ def _cmp_word_lines(path: Path, tmpd: Path) -> list[str]:
     for ch in chunks:
         if "<w:tbl" in ch:
             for tbl in re.findall(r"<w:tbl\b.*?</w:tbl>", ch, re.S):
+                parsed: list[list[str]] = []
                 for tr in re.findall(r"<w:tr\b.*?</w:tr>", tbl, re.S):
                     cells = [_chunk_text(tc) for tc in
                              re.findall(r"<w:tc\b.*?</w:tc>", tr, re.S)]
                     if any(cells):
-                        lines.append(" | ".join(cells))
+                        parsed.append(cells)
+                head = list(parsed[0]) if parsed else []
+                for k, cells in enumerate(parsed):
+                    lines.append(" | ".join(cells))
+                    if meta is not None:
+                        # rows 整张表都带上：对比面板右栏要像校对预览那样画全表
+                        meta.append({"cells": cells, "head": head,
+                                     "rows": parsed, "row": k})
             continue
-        txt = _chunk_text(ch)
+        txt = _chunk_text(ch, strip=False)
         if txt:
-            lines.append(" ".join(txt.split()))
+            # 保留前导/多个空格：缩进、空格增减本身就算差异，不再 split() 压平
+            lines.append(txt + _attr_cn(_indent_sig(ch)))
+            if meta is not None:
+                meta.append(None)
     return lines
 
 
-def _col_index(letters: str) -> int:
-    """列字母转 1-based 列号。
-
-    只吃字母，碰到数字/符号就停。入参有两种：纯字母（'A'、'AB'），
-    也有整格坐标（'A1'、'B2'）。以前没做这个过滤，'A1' 里的 '1'
-    被算成 ord('1')-64 = -15，于是 A1 变成 1*26-15 = 11、B1 变成 37，
-    读出来的列全部错位。
-    """
-    n = 0
-    for ch in letters.upper():
-        if "A" <= ch <= "Z":
-            n = n * 26 + (ord(ch) - 64)
-        else:
-            break
-    return n
-
-
-def _cmp_cell_key(item) -> tuple:
-    sheet, coord = item
-    m = re.fullmatch(r"([A-Za-z]+)(\d+)", coord or "")
-    if not m:
-        return (sheet, 0, 0, coord)
-    return (sheet, int(m.group(2)), _col_index(m.group(1)), coord)
-
-
-def _cmp_excel_cells(path: Path, tmpd: Path) -> dict:
-    """Excel → {(工作表, 单元格): 文本}，空的格子不算。"""
-    src = _cmp_prepare(path, "excel", tmpd)
-    cells: dict = {}
-    if src.suffix.lower() == ".csv":
-        rows = read_table_auto(src)
-        for ri, row in enumerate(rows, start=1):
-            for ci, val in enumerate(row):
-                txt = str(val).strip()
-                if txt:
-                    cells[("CSV", f"{_col_letters(ci + 1)}{ri}")] = txt
-        return cells
-    import openpyxl
-    wb = openpyxl.load_workbook(str(src), data_only=True)
-    for ws in wb.worksheets:
-        for row in ws.iter_rows():
-            for c in row:
-                v = c.value
-                if v is None:
-                    continue
-                txt = str(v).strip()
-                if txt and txt.lower() != "none":
-                    cells[(ws.title, c.coordinate)] = txt
-    try:
-        wb.close()
-    except Exception:
-        pass
-    return cells
 
 
 def _col_letters(n: int) -> str:
@@ -15460,6 +17144,143 @@ def _w_run(text: str, rpr=None, color: str | None = None,
     return r
 
 
+_WS_LABEL = {" ": "空格", "\u3000": "空格", "\t": "制表符"}
+
+
+def _w_space_run(label: str, base, deleted: bool):
+    import copy
+    r = _et("w:r")
+    rp = copy.deepcopy(base) if base is not None else _et("w:rPr")
+    for old in rp.findall(_wqn("w:color")):
+        rp.remove(old)
+    c = _et("w:color")
+    c.set(_wqn("w:val"), _MK_GREY)
+    rp.append(c)
+    for old in rp.findall(_wqn("w:shd")):
+        rp.remove(old)
+    t = _et("w:delText" if deleted else "w:t")
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t.text = label
+    r.append(rp)
+    r.append(t)
+    return r
+
+
+def _w_runs_mark(text: str, base, color, kind: str,
+                 deleted: bool = False, underline: bool = False,
+                 strike: bool = False, ws_label: bool = True) -> list:
+    """改动段拆成 run；空格/制表符单独成灰色「空格」字样，和 Excel 规则一致。
+
+    kind: missing=原稿有改后无(红) / extra=改后新增(绿)。
+    ws_label=False 时不动空格：说明性文字（如"格式变：…"）里把空格摊成"空格"
+    两个字反而更难读。
+    """
+    runs: list = []
+    buf = ""
+
+    def _flush():
+        nonlocal buf
+        if buf:
+            runs.append(_w_run(buf, base, color=color, strike=strike,
+                               deleted=deleted, underline=underline))
+            buf = ""
+
+    for ch in text:
+        if ws_label and ch in _WS_LABEL:
+            _flush()
+            runs.append(_w_space_run(_WS_LABEL[ch], base, deleted))
+        else:
+            buf += ch
+    _flush()
+    return runs
+
+
+def _w_append_mark(p_el, text: str, base, color, kind: str,
+                   ids: "_RevId", date: str, deleted: bool = False,
+                   underline: bool = False, strike: bool = False,
+                   ws_label: bool = True) -> None:
+    """把一段改动文字追加进段落：整段包进 w:ins/w:del，内部空格走灰色标注。"""
+    tag = "w:del" if kind == "missing" else "w:ins"
+    for r in _w_runs_mark(text, base, color, kind, deleted=deleted,
+                          underline=underline, strike=strike, ws_label=ws_label):
+        p_el.append(_w_rev(tag, r, ids.next(), date))
+
+
+def _w_legend_para(text: str, bold: bool = False, color: str | None = None):
+    """图例/底版说明段落：标注版开头先讲清颜色含义和以哪一版为底。"""
+    p = _et("w:p")
+    r = _et("w:r")
+    rp = _et("w:rPr")
+    if bold:
+        rp.append(_et("w:b"))
+    if color:
+        c = _et("w:color")
+        c.set(_wqn("w:val"), color)
+        rp.append(c)
+    sz = _et("w:sz")
+    sz.set(_wqn("w:val"), "20")
+    rp.append(sz)
+    r.append(rp)
+    t = _et("w:t")
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t.text = text
+    r.append(t)
+    p.append(r)
+    return p
+
+
+def _w_toc_line(seg_no: int, snip: str, anchor: str = ""):
+    """差异目录一行。给了 anchor 就挂内部超链接，点一下真跳到那一段。
+
+    之前怕 WPS 把失效锚点当外部文件链接才降级的；现在锚点是自己插的书签、
+    名字纯 ASCII，链接与书签一一对应，Word 和 WPS 都能跳。
+    """
+    p = _et("w:p")
+    holder = p
+    if anchor:
+        link = _et("w:hyperlink")
+        link.set(_wqn("w:anchor"), anchor)
+        link.set(_wqn("w:history"), "1")
+        holder = link
+    r = _et("w:r")
+    rp = _et("w:rPr")
+    u = _et("w:u")
+    u.set(_wqn("w:val"), "single")
+    rp.append(u)
+    col = _et("w:color")
+    col.set(_wqn("w:val"), _MK_BLUE)
+    rp.append(col)
+    r.append(rp)
+    t = _et("w:t")
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t.text = f"第 {seg_no} 段 · {snip}"
+    r.append(t)
+    holder.append(r)
+    if holder is not p:
+        p.append(holder)
+    return p
+
+
+def _w_bookmark(p_el, bid: int, name: str) -> None:
+    """给段落挂一个书签：起点在段落属性后面，终点在段尾。
+
+    ElementTree 没有 addnext，只能拿父元素按位置插。
+    """
+    bs = _et("w:bookmarkStart")
+    bs.set(_wqn("w:id"), str(bid))
+    bs.set(_wqn("w:name"), name)
+    be = _et("w:bookmarkEnd")
+    be.set(_wqn("w:id"), str(bid))
+    ppr = p_el.find(_wqn("w:pPr"))
+    if ppr is not None:
+        # 起点紧跟段落属性放在段落里面
+        kids = list(p_el)
+        p_el.insert(kids.index(ppr) + 1, bs)
+    else:
+        p_el.insert(0, bs)
+    p_el.append(be)
+
+
 class _RevId:
     def __init__(self):
         self.n = 1000
@@ -15516,6 +17337,17 @@ def _w_para_mark(p_el, kind: str, rid: str, date: str) -> None:
     rpr.insert(0, el)
 
 
+def _w_fmt_note(p_el, sig_a, sig_b, ids, date) -> None:
+    """段落格式变了：在段尾补一句灰字，说清原稿是什么、改后是什么。"""
+    old_cn = _attr_tuple_cn(sig_a) or "无特殊格式"
+    new_cn = _attr_tuple_cn(sig_b) or "无特殊格式"
+    # 提示里不用半角空格：标注版会把空格拆成灰字"空格"，读起来会乱
+    note_cn = _on(f"（格式变：原稿｜{old_cn}｜改后｜{new_cn}）",
+                  f"(Format: {old_cn} -> {new_cn})")
+    _w_append_mark(p_el, note_cn, _w_rpr(p_el), _MK_GREY, "note",
+                   ids, date, underline=False, ws_label=False)
+
+
 def _w_mark_para(p_el, left: str, right: str, ids: _RevId, date: str) -> None:
     """一个段落：相同的留着，原稿有改后没有的标删除，改后新增的标插入。"""
     base = _w_rpr(p_el)
@@ -15523,10 +17355,10 @@ def _w_mark_para(p_el, left: str, right: str, ids: _RevId, date: str) -> None:
     sm = difflib.SequenceMatcher(None, left, right, autojunk=False)
     # 两段话基本没共同处：说明是整段换掉了，逐字标反而看不清
     if left and right and sm.ratio() < 0.5:
-        p_el.append(_w_rev("w:del",
-                           _w_run(left, base, color=_MK_RED, strike=True, deleted=True),
-                           ids.next(), date))
-        p_el.append(_w_rev("w:ins", _w_run(right, base, color=_MK_GREEN, underline=True), ids.next(), date))
+        _w_append_mark(p_el, left, base, _MK_RED, "missing", ids, date,
+                       deleted=True, strike=True)
+        _w_append_mark(p_el, right, base, _MK_GREEN, "extra", ids, date,
+                       underline=True)
         return
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
@@ -15536,23 +17368,20 @@ def _w_mark_para(p_el, left: str, right: str, ids: _RevId, date: str) -> None:
         elif tag == "insert":
             seg = right[j1:j2]
             if seg:
-                p_el.append(_w_rev("w:ins",
-                                   _w_run(seg, base, color=_MK_GREEN, underline=True), ids.next(), date))
+                _w_append_mark(p_el, seg, base, _MK_GREEN, "extra", ids, date,
+                               underline=True)
         elif tag == "delete":
             seg = left[i1:i2]
             if seg:
-                p_el.append(_w_rev("w:del",
-                                   _w_run(seg, base, color=_MK_RED, strike=True, deleted=True),
-                                   ids.next(), date))
+                _w_append_mark(p_el, seg, base, _MK_RED, "missing", ids, date,
+                               deleted=True, strike=True)
         else:
             seg_l, seg_r = left[i1:i2], right[j1:j2]
             if seg_l:
-                p_el.append(_w_rev("w:del",
-                                   _w_run(seg_l, base, color=_MK_RED, strike=True, deleted=True),
-                                   ids.next(), date))
+                _w_append_mark(p_el, seg_l, base, _MK_RED, "missing", ids, date,
+                               deleted=True, strike=True)
             if seg_r:
-                p_el.append(_w_rev("w:ins",
-                                   _w_run(seg_r, base, color=_MK_GREEN), ids.next(), date))
+                _w_append_mark(p_el, seg_r, base, _MK_GREEN, "extra", ids, date)
 
 
 def _w_all_paras(body) -> list:
@@ -15562,6 +17391,34 @@ def _w_all_paras(body) -> list:
 
 def _w_para_text(p_el) -> str:
     return "".join(t.text or "" for t in p_el.iter(_wqn("w:t")))
+
+
+def _para_attr(p_el) -> tuple:
+    """段落属性：首行缩进/左缩进/对齐/整段加粗，和 _indent_sig 同一把尺子。"""
+    ppr = p_el.find(_wqn("w:pPr"))
+    ind = ppr.find(_wqn("w:ind")) if ppr is not None else None
+    jc = ppr.find(_wqn("w:jc")) if ppr is not None else None
+
+    def g(el, n):
+        return (el.get(f"{{{W_NS}}}{n}") or "") if el is not None else ""
+
+    tot = nb = 0
+    for r in p_el.findall(_wqn("w:r")):
+        txt = "".join(x.text or "" for x in r.iter(_wqn("w:t")))
+        if not txt.strip():
+            continue
+        tot += 1
+        rpr = r.find(_wqn("w:rPr"))
+        b = rpr.find(_wqn("w:b")) if rpr is not None else None
+        if b is not None and (b.get(f"{{{W_NS}}}val") or "1") not in ("0", "false"):
+            nb += 1
+    bold = "1" if tot and nb == tot else ""
+    return (g(ind, "firstLine"), g(ind, "left"), g(ind, "firstLineChars"),
+            g(ind, "leftChars"), g(jc, "val"), bold)
+
+
+def _para_indent(p_el) -> tuple:
+    return _para_attr(p_el)
 
 
 def _mark_word(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
@@ -15584,11 +17441,18 @@ def _mark_word(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
     _pa, root_a, _raw_a = _docx_load(_cmp_prepare(a, "word", tmpd))
     body_a = root_a.find(_wqn("w:body"))
     la = [_w_para_text(x) for x in _w_all_paras(body_a if body_a is not None else root_a)]
+    ia = [_para_indent(x) for x in _w_all_paras(body_a if body_a is not None else root_a)]
     rp = _w_all_paras(body)
     lb = [_w_para_text(p) for p in rp]
+    ib = [_para_indent(p) for p in rp]
 
     sm = difflib.SequenceMatcher(None, la, lb, autojunk=False)
     stat = {"chg": 0, "add": 0, "del": 0, "moved": 0, "cells": 0, "sheets": 1}
+    changed: dict = {}
+
+    def _snippet(t: str) -> str:
+        t = (t or "").strip()
+        return t[:40] + ("…" if len(t) > 40 else "")
 
     # 同一段文字两边都有、只是排到了别的位置，不该算"删掉+新增"。
     # 按"每种文本左右各出现几次"发配额，删除和插入各抵一次；
@@ -15633,6 +17497,15 @@ def _mark_word(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
     # 从后往前改，插入段落不影响前面
     for tag, i1, i2, j1, j2 in reversed(sm.get_opcodes()):
         if tag == "equal":
+            # 文字相同、仅缩进/对齐不同：相等配对里单独比对属性签名
+            for off in range(i2 - i1):
+                li, rj = i1 + off, j1 + off
+                if ia[li] != ib[rj]:
+                    p_el = rp[rj]
+                    changed[p_el] = _snippet(lb[rj])
+                    _w_fmt_note(p_el, ia[li], ib[rj], ids, date)
+                    _w_para_mark(p_el, "chg", ids.next(), date)
+                    stat["chg"] += 1
             continue
         if tag == "insert":                 # 改后新加的段落
             for k in range(j1, j2):
@@ -15644,9 +17517,10 @@ def _mark_word(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
                     p_el.remove(r)
                 text = lb[k]
                 if text:
-                    p_el.append(_w_rev("w:ins", _w_run(text, rpr, color=_MK_GREEN, underline=True),
-                                       ids.next(), date))
+                    _w_append_mark(p_el, text, rpr, _MK_GREEN, "extra", ids, date,
+                                   underline=True)
                 _w_para_mark(p_el, "ins", ids.next(), date)
+                changed[p_el] = _snippet(text)
                 stat["add"] += 1
             continue
         if tag == "delete":                 # 原稿有、改后删掉的段落：补回来并标删除
@@ -15657,10 +17531,10 @@ def _mark_word(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
                     continue
                 newp = _et("w:p")
                 if text:
-                    newp.append(_w_rev("w:del",
-                                       _w_run(text, None, color=_MK_RED, strike=True,
-                                              deleted=True), ids.next(), date))
+                    _w_append_mark(newp, text, None, _MK_RED, "missing", ids, date,
+                                   deleted=True, strike=True)
                 _w_para_mark(newp, "del", ids.next(), date)
+                changed[newp] = _snippet(text)
                 if anchor is not None:
                     _et_addprev(body, anchor, newp)
                 else:
@@ -15680,16 +17554,19 @@ def _mark_word(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
         pair = min(len(rp_j), len(la_i))
         for k in range(pair):
             _w_mark_para(rp[rp_j[k]], la[la_i[k]], lb[rp_j[k]], ids, date)
+            if ia[la_i[k]] != ib[rp_j[k]]:
+                _w_fmt_note(rp[rp_j[k]], ia[la_i[k]], ib[rp_j[k]], ids, date)
+            changed[rp[rp_j[k]]] = _snippet(lb[rp_j[k]])
             stat["chg"] += 1
         for k in range(pair, len(la_i)):     # 原稿多出来的段落
             anchor = rp[j1] if j1 < len(rp) else None
             text = la[la_i[k]]
             newp = _et("w:p")
             if text:
-                newp.append(_w_rev("w:del",
-                                   _w_run(text, None, color=_MK_RED, strike=True,
-                                          deleted=True), ids.next(), date))
+                _w_append_mark(newp, text, None, _MK_RED, "missing", ids, date,
+                               deleted=True, strike=True)
             _w_para_mark(newp, "del", ids.next(), date)
+            changed[newp] = _snippet(text)
             if anchor is not None:
                 _et_addprev(body, anchor, newp)
             else:
@@ -15702,10 +17579,32 @@ def _mark_word(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
                 p_el.remove(r)
             text = lb[rp_j[k]]
             if text:
-                p_el.append(_w_rev("w:ins", _w_run(text, rpr, color=_MK_GREEN, underline=True),
-                                   ids.next(), date))
+                _w_append_mark(p_el, text, rpr, _MK_GREEN, "extra", ids, date,
+                               underline=True)
             _w_para_mark(p_el, "ins", ids.next(), date)
+            changed[p_el] = _snippet(text)
             stat["add"] += 1
+
+    # 图例在标注完成后再插到最前面：不参与段落配对，也不会被清空/重标
+    note = _on("本文件以「右边（改后）」为底，左边为原稿。",
+               "Based on the right (updated) file; the left is the original.")
+    legend = _on("红＝原稿有、改后缺；绿＝改后新增；蓝＝整处不同（亮出原稿值）；灰＝空格/制表符。",
+                 "Red = in original but missing in updated; Green = added in updated; "
+                 "Blue = changed entirely (original value); Grey = space/tab.")
+    body.insert(0, _w_legend_para(note, bold=True, color=_MK_GREY))
+    body.insert(1, _w_legend_para(legend, color=_MK_GREY))
+
+    # 差异目录：每条挂内部书签 + 超链接，点一下跳到那段（真跳，不是只写段号）
+    toc: list[tuple[int, str, str]] = []
+    for k, (p_el, snip) in enumerate(changed.items(), start=1):
+        name = f"mkDiff{k}"
+        _w_bookmark(p_el, 7000 + k, name)
+        toc.append((rp.index(p_el) + 1, snip, name))
+    if toc:
+        title = _on("差异目录（点一行跳到那一段）", "Difference index (click a line to jump)")
+        body.insert(2, _w_legend_para(title, bold=True, color=_MK_BLUE))
+        for i, (seg, snip, name) in enumerate(toc):
+            body.insert(3 + i, _w_toc_line(seg, snip, name))
 
     _docx_save(out, parts, root, raw)
     return stat
@@ -16122,6 +18021,12 @@ def _mark_text(a: Path, b: Path, out: Path) -> dict:
                 lines.append("〔+新增+〕" + lb[j][1])
                 stat["add"] += 1
 
+    note = _on("本文件以改后版本为底（左=原稿，右=改后）。",
+               "Based on the updated file (left=original, right=updated).")
+    legend = _on("〔-原文-〕=原稿有、改后删了；〔+新增+〕=改后新增。",
+                 "〔-原文-〕= in original but removed; 〔+新增+〕= added in updated.")
+    lines = [note, legend, ""] + lines
+
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
     return stat
@@ -16317,7 +18222,20 @@ def _mark_excel(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
 
     ra = _cmp_excel_rows(a, tmpd)
     rb = _cmp_excel_rows(b, tmpd)
-    wb = openpyxl.load_workbook(str(b))
+    old_xls = b.suffix.lower() in (".xls", ".et")
+    if old_xls:
+        wb = _wb_from_xls(b)
+    elif b.suffix.lower() == ".csv":
+        # openpyxl 写不了 csv：先读进一个新工作簿，工作表名对齐对比行里的 "CSV"
+        import csv as _csv
+        wb = openpyxl.Workbook()
+        ws_csv = wb.active
+        ws_csv.title = "CSV"
+        with open(b, encoding="utf-8-sig", newline="") as f:
+            for row in _csv.reader(f):
+                ws_csv.append(row)
+    else:
+        wb = openpyxl.load_workbook(str(b))
     stat = {"chg": 0, "add": 0, "del": 0, "cells": 0, "sheets": 0}
 
     def _paint(cell, kind: str, note: str = "") -> None:
@@ -16418,6 +18336,15 @@ def _mark_excel(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
         stat["del"] += len(la)
         stat["sheets"] += 1
 
+    # 开头图例：说明以哪一版为底、每种颜色代表什么
+    ws0 = wb[wb.sheetnames[0]]
+    ws0.insert_rows(1)
+    ws0.cell(1, 1).value = _on(
+        "本文件以改后版本为底（左=原稿，右=改后）；红=原稿有改后缺，绿=改后新增，蓝=整处不同，灰=空格/制表符。",
+        "Based on the updated file (left=original, right=updated); Red=missing in updated, "
+        "Green=added, Blue=changed entirely, Grey=space/tab.")
+    ws0.cell(1, 1).font = Font(color=_MK_GREY)
+
     out.parent.mkdir(parents=True, exist_ok=True)
     wb.save(str(out))
     try:
@@ -16427,13 +18354,51 @@ def _mark_excel(a: Path, b: Path, out: Path, tmpd: Path) -> dict:
     return stat
 
 
+def _read_xls_rows(path: Path) -> dict[str, list[tuple[int, dict[str, str]]]]:
+    """xlrd 直读老 .xls/.et（BIFF）→ {工作表: [(行号, {列: 值})]}，不依赖 office。"""
+    import xlrd
+    book = xlrd.open_workbook(str(path))
+    out: dict[str, list[tuple[int, dict[str, str]]]] = {}
+    for sh in book.sheets():
+        lst: list[tuple[int, dict[str, str]]] = []
+        for rx in range(sh.nrows):
+            vals: dict[str, str] = {}
+            for cx in range(sh.ncols):
+                v = sh.cell_value(rx, cx)
+                if v is None or v == "":
+                    continue
+                if isinstance(v, float) and v.is_integer():
+                    v = int(v)
+                t = str(v).strip()
+                if t and t.lower() != "none":
+                    vals[_col_letters(cx + 1)] = t
+            if vals:
+                lst.append((rx + 1, vals))
+        out[sh.name] = lst
+    return out
+
+
+def _wb_from_xls(path: Path):
+    """老 .xls/.et 没有 openpyxl 能开的 xlsx，先用 xlrd 读出网格，建一份新 xlsx 当标注底。"""
+    import openpyxl
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for sheet, lst in _read_xls_rows(path).items():
+        ws = wb.create_sheet(sheet)
+        for rn, vals in lst:
+            for col, t in vals.items():
+                ws[f"{col}{rn}"] = t
+    return wb
+
+
 def _cmp_excel_rows(path: Path, tmpd: Path) -> dict[str, list[tuple[int, tuple, dict]]]:
     """Excel → {工作表: [(行号, 行内容签名, {列: 值})]}，空行不收。
 
     按行做序列比对才能认出"中间插了一行"：照单元格坐标硬比的话，
     插一行会让后面每一格都对不上，全报成"改了"。
     """
-    src = _cmp_prepare(path, "excel", tmpd)
+    old_xls = path.suffix.lower() in (".xls", ".et")
+    src = path if old_xls else _cmp_prepare(path, "excel", tmpd)
     out: dict[str, list[tuple[int, tuple, dict]]] = {}
     if src.suffix.lower() == ".csv":
         rows = read_table_auto(src)
@@ -16447,6 +18412,10 @@ def _cmp_excel_rows(path: Path, tmpd: Path) -> dict[str, list[tuple[int, tuple, 
             if vals:
                 lst.append((ri, tuple(sorted(vals.items())), vals))
         out["CSV"] = lst
+        return out
+    if old_xls:
+        for sheet, lst in _read_xls_rows(src).items():
+            out[sheet] = [(rn, tuple(sorted(vals.items())), vals) for rn, vals in lst]
         return out
     import openpyxl
     wb = openpyxl.load_workbook(str(src), data_only=True)
@@ -16647,6 +18616,523 @@ def _cmp_write_report(out: Path, title: str, info: list[str],
     _write_docx_with_body(out, "".join(body))
 
 
+def _pr_hyper(text: str, rid: "str | None" = None, anchor: "str | None" = None,
+              color: "str | None" = None, size: int = 20) -> str:
+    """一个能点的文字块：有 rid 跳外部文件，只有 anchor 跳本文档内的书签。"""
+    rpr = f'<w:rPr><w:sz w:val="{size}"/><w:szCs w:val="{size}"/>'
+    if rid or anchor:
+        rpr += '<w:color w:val="0563C1"/><w:u w:val="single"/>'
+    elif color:
+        rpr += f'<w:color w:val="{color}"/>'
+    rpr += "</w:rPr>"
+    run = f'<w:r>{rpr}<w:t xml:space="preserve">{_xml_escape(text)}</w:t></w:r>'
+    if anchor:
+        return f'<w:hyperlink w:anchor="{anchor}">{run}</w:hyperlink>'
+    if rid:
+        return f'<w:hyperlink r:id="{rid}">{run}</w:hyperlink>'
+    return run
+
+
+def _pr_cell_link(text: str, color: "str | None", width: "int | None",
+                  rid: "str | None" = None, anchor: "str | None" = None) -> str:
+    """清单表格第一格：位置。挂了链接就能一点直达原文件那处。"""
+    tcw = f'<w:tcW w:w="{width}" w:type="pct"/>' if width else '<w:tcW w:w="0" w:type="auto"/>'
+    head = tail = ""
+    if anchor:
+        # 书签必须成对，只开不关的话 Word 打开会说文档有问题
+        bid = 80000 + (zlib.crc32(anchor.encode("utf-8")) % 15000)
+        head = f'<w:bookmarkStart w:id="{bid}" w:name="{anchor}"/>'
+        tail = f'<w:bookmarkEnd w:id="{bid}"/>'
+    return (f'<w:tc><w:tcPr>{tcw}</w:tcPr><w:p>{head}'
+            + _pr_hyper(text, rid, None, color) + tail + "</w:p></w:tc>")
+
+
+def _pr_write_report(out: Path, title: str, info: list[str],
+                     heads: list[str], rows: list[list[str]],
+                     colors: list[list[str | None]] | None = None,
+                     widths: list[int] | None = None,
+                     links: "list[str | None] | None" = None) -> None:
+    """校对清单报告：顶部索引和表格里的位置都能点，直接跳到原文件那一处。"""
+    body = [_cmp_para(title, bold=True, size=30, space_after=120)]
+    for line in info:
+        body.append(_cmp_para(line, size=20, color="595959", space_after=40))
+    if not rows:
+        body.append(_cmp_para(_on("未发现明显问题", "No obvious issues found."),
+                              bold=True, size=22, color="2E7D32"))
+        _write_docx_with_body(out, "".join(body))
+        return
+
+    ncol = len(heads)
+    if not widths or len(widths) != ncol:
+        widths = [16, 13, 35, 36][:ncol] + [30] * max(0, ncol - 4)
+    links = links or [None] * len(rows)
+
+    # 目标 → rId，同一个文件同一个位置只登记一次
+    rid_map: dict[str, str] = {}
+    ext: list[tuple[str, str]] = []
+
+    def rid_for(target: str) -> str:
+        if target not in rid_map:
+            rid = f"rIdL{len(rid_map) + 1}"
+            rid_map[target] = rid
+            ext.append((rid, target))
+        return rid_map[target]
+
+    # 顶部索引：能跳外部的直接跳外部，跳不了的退回本文档内锚点
+    body.append(_cmp_para(_on("问题定位（点一下就到原文件那一处）",
+                              "Issue index (click to jump to the source)"),
+                          bold=True, color="2E7D32", space_after=40))
+    for ri, row in enumerate(rows):
+        label = f"{row[0]} · {row[1]}"
+        target = links[ri] if ri < len(links) else None
+        if target:
+            body.append("<w:p>" + _pr_hyper(label, rid_for(target)) + "</w:p>")
+        else:
+            body.append("<w:p>" + _pr_hyper(label, None, f"ftpr{ri + 1}") + "</w:p>")
+
+    grid = "".join(f'<w:gridCol w:w="{w * 96}"/>' for w in widths)
+    bd = "".join(f'<w:{k} w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+                 for k in ("top", "left", "bottom", "right", "insideH", "insideV"))
+    trs = ["<w:tr>" + "".join(_cmp_cell(h, True, None, widths[i])
+                              for i, h in enumerate(heads)) + "</w:tr>"]
+    for ri, row in enumerate(rows):
+        cells = [(row[i] if i < len(row) else "") for i in range(ncol)]
+        cs = colors[ri] if colors and ri < len(colors) else [None] * ncol
+        target = links[ri] if ri < len(links) else None
+        tds = [_pr_cell_link(cells[0], cs[0], widths[0],
+                             rid_for(target) if target else None,
+                             None if target else f"ftpr{ri + 1}")]
+        for i in range(1, ncol):
+            tds.append(_cmp_cell(cells[i], False, cs[i] if i < len(cs) else None, widths[i]))
+        trs.append("<w:tr>" + "".join(tds) + "</w:tr>")
+    tbl = ('<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/>'
+           '<w:tblLayout w:type="fixed"/>'
+           f"<w:tblBorders>{bd}</w:tblBorders></w:tblPr>"
+           f"<w:tblGrid>{grid}</w:tblGrid>{''.join(trs)}</w:tbl>")
+    body.append(tbl)
+    _write_docx_with_body(out, "".join(body), ext)
+
+
+def _hl_runs(node: str) -> str:
+    """把一段里的文字全标黄，别动别的格式。"""
+    def fix(m):
+        attrs = m.group(1) or ""
+        inner = m.group(2)
+        # 用「底纹」而不是「突出显示」：底纹在 WPS/Word 里点「底纹→无颜色」
+        # 就能一次清掉，突出显示得另找按钮，清不掉会被当成工具偷偷改文档
+        tag = ('<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>')
+        if "<w:rPr>" in inner:
+            i = inner.index("<w:rPr>")
+            j = inner.index("</w:rPr>", i)
+            rpr = inner[i:j]
+            if "<w:shd" in rpr or "<w:highlight" in rpr:
+                return m.group(0)
+            return (f"<w:r{attrs}>{inner[:j]}{tag}</w:rPr>"
+                    f"{inner[j + len('</w:rPr>'):]}</w:r>")
+        if "<w:rPr/>" in inner:
+            return (f"<w:r{attrs}>" + inner.replace("<w:rPr/>",
+                    "<w:rPr>" + tag + "</w:rPr>", 1) + "</w:r>")
+        return f"<w:r{attrs}><w:rPr>{tag}</w:rPr>{inner}</w:r>"
+
+    return re.sub(r"<w:r(\s[^>]*)?>(.*?)</w:r>", fix, node, flags=re.S)
+
+
+def _mark_node(node: str, name: str) -> str:
+    """在这一段（或这一行表格）上挂书签并标黄。"""
+    bid = 70000 + (abs(hash(name)) % 20000)
+    node = _hl_runs(node)
+    m = re.search(r"<w:p\b[^>]*>", node)
+    if not m:
+        return node
+    node = (node[:m.end()] + f'<w:bookmarkStart w:id="{bid}" w:name="{name}"/>'
+            + node[m.end():])
+    k = node.rfind("</w:p>")
+    if k >= 0:
+        node = node[:k] + f'<w:bookmarkEnd w:id="{bid}"/>' + node[k:]
+    return node
+
+
+def _docx_mark(src: Path, out: Path, marks: "dict[int, str]") -> int:
+    """复制原文档，在指定段落上打书签、标黄；原文件一点不动。
+
+    段号口径和抽文本时完全一致（空段落不占号，表格按行算），
+    所以报告里说「第 7 段」，这里标的就真是第 7 段。
+    """
+    with zipfile.ZipFile(src) as z:
+        names = z.namelist()
+        blobs = {n: z.read(n) for n in names}
+    if "word/document.xml" not in blobs:
+        raise RuntimeError("不是有效的 .docx")
+    xml = blobs["word/document.xml"].decode("utf-8", "ignore")
+    head, chunks, tail = _docx_pieces(xml)
+
+    li = 0
+    done = 0
+    pieces: list[str] = []
+    for ch in chunks:
+        if "<w:tbl" in ch:
+            def tr_sub(m):
+                nonlocal li, done
+                tr = m.group(0)
+                cells = [_chunk_text(tc) for tc in
+                         re.findall(r"<w:tc\b.*?</w:tc>", tr, re.S)]
+                if not any(cells):
+                    return tr
+                li += 1
+                name = marks.get(li)
+                if not name:
+                    return tr
+                done += 1
+                return _mark_node(tr, name)
+            pieces.append(re.sub(r"<w:tr\b.*?</w:tr>", tr_sub, ch, flags=re.S))
+            continue
+        txt = _chunk_text(ch, strip=False)
+        if not txt:
+            pieces.append(ch)
+            continue
+        li += 1
+        name = marks.get(li)
+        if name:
+            done += 1
+            pieces.append(_mark_node(ch, name))
+        else:
+            pieces.append(ch)
+
+    blobs["word/document.xml"] = (head + "".join(pieces) + tail).encode("utf-8")
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
+        for n in names:
+            zo.writestr(n, blobs[n])
+    return done
+
+
+def _docx_add_checklist(path: Path, items: list[dict]) -> bool:
+    """在标注副本末尾接一节清单，每条的「位置」是文档内跳转，点了直接落到标黄那段。
+
+    为什么不用跨文件链接：Word 对「另一个文件 + 书签」这种链接经常直接不响应，
+    WPS 基本不认。同一个文件内的锚点两边都支持，所以清单跟着副本走。
+    """
+    if not items:
+        return False
+    try:
+        import docx
+        from docx.shared import Pt, RGBColor
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+    except Exception:
+        return False
+
+    def _link(p, anchor_name: str, text: str) -> None:
+        h = OxmlElement("w:hyperlink")
+        h.set(qn("w:anchor"), anchor_name)
+        r = OxmlElement("w:r")
+        rPr = OxmlElement("w:rPr")
+        col = OxmlElement("w:color"); col.set(qn("w:val"), "1F4E79"); rPr.append(col)
+        u = OxmlElement("w:u"); u.set(qn("w:val"), "single"); rPr.append(u)
+        r.append(rPr)
+        t = OxmlElement("w:t"); t.text = text; t.set(qn("xml:space"), "preserve")
+        r.append(t)
+        h.append(r)
+        p._p.append(h)
+
+    try:
+        d = docx.Document(str(path))
+        d.add_page_break()
+        h = d.add_paragraph()
+        run = h.add_run(_on("校对清单", "Checklist"))
+        run.bold = True
+        run.font.size = Pt(16)
+        tip = d.add_paragraph()
+        tip_run = tip.add_run(_on(
+            "点下面每条的「位置」，会跳到正文里标黄的那一段，在那里直接改。"
+            "（原文一个字节没动，这份是副本）",
+            "Click the position of an item to jump to the highlighted passage and edit it there. "
+            "(The original file is untouched; this is a copy.)"))
+        tip_run.font.size = Pt(9)
+        tip_run.font.color.rgb = RGBColor(0x7F, 0x7F, 0x7F)
+
+        tb = d.add_table(rows=1, cols=3)
+        tb.style = "Table Grid"
+        for i, txt in enumerate(_on(["位置", "类型", "问题"], ["Where", "Type", "Issue"])):
+            c = tb.rows[0].cells[i]
+            c.text = ""
+            rr = c.paragraphs[0].add_run(txt)
+            rr.bold = True
+            rr.font.size = Pt(9)
+        for it in items:
+            row = tb.add_row()
+            c0 = row.cells[0]
+            c0.text = ""
+            _link(c0.paragraphs[0], it["anchor"], it.get("pos") or "")
+            for idx, key in ((1, "kind"), (2, "snip")):
+                c = row.cells[idx]
+                c.text = ""
+                rr = c.paragraphs[0].add_run(str(it.get(key) or ""))
+                rr.font.size = Pt(9)
+        for row in tb.rows:
+            for c in row.cells:
+                for pp in c.paragraphs:
+                    for rr in pp.runs:
+                        if rr.font.size is None:
+                            rr.font.size = Pt(9)
+        d.save(str(path))
+        return True
+    except Exception:
+        return False
+
+
+def _esc_html(t: str) -> str:
+    return (str(t or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _render_preview(src: Path, kind: str, tmpd: Path, needle: str = "") -> dict:
+    """把原文烘成一页带锚点的 HTML，左边报告点一条，右边就滚到对应的位置上。
+
+    锚点编号和校对时的段号 / 行号同口径，所以「第 7 段」一定落在 wl7 上。
+    needle 给了就在这页上顺手找它在哪：命中的那块打上 pk-hit，
+    表格还能说是第几格，harness 不用再自己数一遍。
+    """
+    out: list[str] = []
+    sheets: list[str] = []
+    nd = re.sub(r"\s+", "", needle or "")
+    hits: list[dict] = []
+
+    def _is_hit(s: str) -> bool:
+        return bool(nd) and nd in re.sub(r"\s+", "", s or "")
+
+    if kind == "word":
+        doc = _cmp_prepare(src, "word", tmpd)
+        with zipfile.ZipFile(doc) as z:
+            xml = z.read("word/document.xml").decode("utf-8", "ignore")
+        _h, chunks, _t = _docx_pieces(xml)
+        li = 0
+        # 表号要在整份文件里连着数：两张表分处不同段落时，各自从 1 数起就会撞号，
+        # 「只顺第 N 张表」跟着顺错表
+        ti = 0
+        for ch in chunks:
+            if "<w:tbl" in ch:
+                for tbl in re.findall(r"<w:tbl\b.*?</w:tbl>", ch, re.S):
+                    ti += 1
+                    blocks: list[list[str]] = []
+                    for tr in re.findall(r"<w:tr\b.*?</w:tr>", tbl, re.S):
+                        cells = [_chunk_text(tc) for tc in
+                                 re.findall(r"<w:tc\b.*?</w:tc>", tr, re.S)]
+                        if any(cells):
+                            blocks.append(cells)
+                    head = blocks[0] if blocks else []
+                    rows = []
+                    for ri, cells in enumerate(blocks, 1):
+                        li += 1
+                        ci = [i for i, c in enumerate(cells) if _is_hit(c)]
+                        if ci:
+                            hits.append({"id": f"wl{li}", "cell": ci[0],
+                                         "col": ci[0] + 1, "row": ri, "table": ti,
+                                         "colname": (head[ci[0]] if ci[0] < len(head)
+                                                     else f"第{ci[0] + 1}列")})
+                        # 用 div 逐格排：真 <table> 在窄栏里列一多就挤成一字一列，
+                        # 这样每格自带最小宽度，装不下整行横向滑
+                        rows.append(f'<div class="pv-tr" id="wl{li}">'
+                                    + "".join(
+                                        f'<span class="pv-td{" pk-hit" if i in ci else ""}">'
+                                        f"{_esc_html(c)}</span>"
+                                        for i, c in enumerate(cells))
+                                    + "</div>")
+                    if rows:
+                        # 带上表号：界面里「一键重排序号」要认出当前看的是哪张表
+                        out.append(f'<div class="pv-tb" data-tbl="{ti}">'
+                                   + "".join(rows) + "</div>")
+                continue
+            txt = _chunk_text(ch, strip=False)
+            if not txt:
+                continue
+            body, _attr = _split_attr(txt)
+            if not body.strip():
+                continue
+            li += 1
+            hit = _is_hit(body)
+            if hit:
+                hits.append({"id": f"wl{li}", "cell": -1, "col": 0, "row": li})
+            out.append(f'<p id="wl{li}"' + (' class="pk-hit"' if hit else "")
+                       + f">{_esc_html(body)}</p>")
+        return {"html": "".join(out), "units": li, "sheets": [], "hits": hits}
+
+    if kind == "excel":
+        rows_map = _cmp_excel_rows(src, tmpd)
+        for si, (sheet, lst) in enumerate(rows_map.items()):
+            sheets.append(sheet)
+            cols: list[str] = []
+            for _rn, _sig, vals in lst:
+                for c in vals.keys():
+                    if c not in cols:
+                        cols.append(c)
+            cols.sort(key=lambda c: _col_index(c))
+            head = "".join(f"<th>{_esc_html(c)}</th>" for c in cols)
+            body_rows = []
+            for rn, _sig, vals in lst[:3000]:
+                tds = [f'<td class="rn">{rn}</td>']
+                for c in cols:
+                    cell_id = f' id="xc{si}_{c}{rn}"' if c in vals else ""
+                    tds.append(f"<td{cell_id}>{_esc_html(vals.get(c, ''))}</td>")
+                body_rows.append(f'<tr id="xr{si}_{rn}">' + "".join(tds) + "</tr>")
+            more = ("" if len(lst) <= 3000
+                    else f'<p class="pv-tip">这张表还有 {len(lst) - 3000} 行没画出来，'
+                         '行数太多，报告里的问题仍按完整表格算。</p>')
+            out.append(f'<h4 class="pv-sh">{_esc_html(sheet)}</h4>'
+                       '<table class="pv-tb pv-x"><tr><th class="rn"></th>'
+                       + head + "</tr>" + "".join(body_rows) + "</table>" + more)
+        return {"html": "".join(out), "units": len(rows_map), "sheets": sheets,
+                "hits": hits}
+
+    raw, _enc = _cmp_text_lines(src)
+    lines = []
+    for no, t in raw[:6000]:
+        lines.append(f'<div class="pv-ln" id="xl{no}">'
+                     f'<span class="pv-no">{no}</span>{_esc_html(t) or "&nbsp;"}</div>')
+    more = ("" if len(raw) <= 6000
+            else '<p class="pv-tip">后面还有 %d 行没画出来。</p>' % (len(raw) - 6000))
+    return {"html": '<div class="pv-code">' + "".join(lines) + "</div>" + more,
+            "units": len(raw), "sheets": [], "hits": hits}
+
+
+def _issue_anchor(kind: str, loc: "dict | None", sheets: list[str]) -> str:
+    """问题 → 预览里的锚点 id，两边对不上就退回文件开头。"""
+    loc = loc or {}
+    if kind == "word":
+        p = loc.get("para")
+        return f"wl{p}" if p else ""
+    if kind == "excel":
+        sh = loc.get("sheet")
+        if sh in sheets:
+            si = sheets.index(sh)
+            cell = loc.get("cell")
+            if cell:
+                return f"xc{si}_{cell}"
+            rn = loc.get("row") or loc.get("rn")
+            if rn:
+                return f"xr{si}_{rn}"
+        return ""
+    if kind == "text":
+        ln = loc.get("line")
+        return f"xl{ln}" if ln else ""
+    return ""
+
+
+def peek_view(path: Path, text: str) -> dict:
+    """只读看一眼：把这份文件烘成预览页，并指出这段字落在第几段 / 表格哪一格。
+
+    定位按钮先问这个：文字真在文件里，才谈得上"定位"；
+    不在就直接说不在，别让用户以为跳过去了。
+    """
+    kind = _cmp_kind(path)
+    if not kind:
+        return {}
+    needle = " ".join((text or "").split())[:200]
+    with _tmp_cm("ftpk_") as td:
+        pv = _render_preview(path, kind, Path(td), needle)
+    hits = pv.get("hits") or []
+    where = ""
+    if hits:
+        h = hits[0]
+        if kind == "word":
+            where = (f"第 {h['row']} 段" if h.get("cell", -1) < 0
+                     else f"表 {h['table']} 第 {h['row']} 行「{h['colname']}」那一格")
+        elif kind == "excel":
+            where = f"第 {h['row']} 行"
+        else:
+            where = f"第 {h['row']} 行"
+    return {"kind": kind, "label": _CMP_LABEL.get(kind, ""), "name": path.name,
+            "html": pv.get("html", ""), "units": pv.get("units", 0),
+            "anchor": (hits[0]["id"] if hits else ""), "where": where,
+            "found": bool(hits)}
+
+
+def proofread_view(f: Path, checks: set[str], ext: bool = False) -> dict:
+    """校对一遍 + 把原文烘成预览页，给前端的左右分屏用。
+
+    ext=True 时把外接校对工具（proselint / LanguageTool）的建议也并进来，
+    面板看到的口径就和命令行报告一致。没装工具时只是一次 which 探测。
+    """
+    kind = _cmp_kind(f)
+    with _tmp_cm("ftpv_") as td:
+        tmpd = Path(td)
+        issues = _proofread_file(f, kind, tmpd, checks)
+        if ext:
+            try:
+                issues += _external_proofread(_proofread_fulltext(f, kind, tmpd), tmpd)
+            except Exception:          # 外接工具坏了不该拖垮面板
+                pass
+        view = _render_preview(f, kind, tmpd)
+    items = []
+    for it in issues:
+        items.append({
+            "pos": it["pos"],
+            "text": it["text"],
+            "kind": ((_PR_LABEL_EN if OUT_LANG == "en" else _PR_LABEL)
+                     .get(it["kind"], it["kind"])),
+            "snip": _ctx_snip(it.get("ctx", ""), it["text"]),
+            "suggest": _pr_en(it["suggest"]),
+            "level": it["level"],
+            "anchor": _issue_anchor(kind, it.get("loc"), view["sheets"]),
+            "loc": it.get("loc") or {},
+            # 能自动改的把替换值带上，前端才知道这条能不能点「替换」
+            "fix": _pr_fix_value(it),
+            "fixlabel": _pr_en(it.get("fix") if it.get("reps")
+                                else f"在最近的停顿前补「{it['rep'].get('close')}」"
+                                if (not _pr_fix_value(it)
+                                    and (it.get("rep") or {}).get("close"))
+                                else None) or None,
+        })
+    return {"kind": kind, "file": str(f), "html": view["html"],
+            "units": view["units"], "issues": items}
+
+
+def _pr_locate_text(it: dict, kind: str) -> str:
+    """报告里给一段能直接搜的定位文本：整段（Word）/整格（Excel），不是碎片。
+
+    用户的原话是「用这一段整体的内容去定位」——碎片在文件里搜不准，
+    整段基本唯一，复制到 Ctrl+F 就能落到那一处。
+    """
+    t = re.sub(r"\s+", " ", str(it.get("ctx") or "")).strip()
+    if not t:
+        t = str(it.get("text") or "").strip()
+    return t
+
+
+def _ctx_snip(ctx: str, word: str, radius: int = 14) -> str:
+    """把问题词放回它所在的那句话里，两头各留一点原文。
+
+    报告里只写「，」或者「1.」这种片段，用户在 Word 里 Ctrl+F 根本搜不着；
+    带上前后文以后，复制这一段去搜就能落到具体那一句。
+    """
+    s = (ctx or "").strip()
+    w = (word or "").strip()
+    if not s:
+        return w
+    if not w:
+        return _cmp_trim(s, radius * 2)
+    i = s.find(w)
+    if i < 0:
+        flat = re.sub(r"\s+", "", s)
+        fw = re.sub(r"\s+", "", w)
+        j = flat.find(fw)
+        if j < 0:
+            return _cmp_trim(w, 40)
+        cnt = 0
+        for k, ch in enumerate(s):
+            if cnt == j:
+                i = k
+                break
+            if not ch.isspace():
+                cnt += 1
+        else:
+            return _cmp_trim(s, radius * 2)
+    a = max(0, i - radius)
+    b = min(len(s), i + len(w) + radius)
+    head = "…" if a > 0 else ""
+    tail = "…" if b < len(s) else ""
+    return f"{head}{s[a:i]}【{s[i:i + len(w)]}】{s[i + len(w):b]}{tail}"
+
+
 def _cmp_trim(s: str, n: int = 120) -> str:
     s = s or ""
     return s if len(s) <= n else s[:n] + "…"
@@ -16660,6 +19146,941 @@ def _cmp_text_lines(path: Path) -> tuple[list[tuple[int, str]], str]:
     while out and not out[-1][1]:
         out.pop()                     # 末尾空行不算差异
     return out, enc
+
+
+# ============================================================
+# 文件校对（单文件）：标点混用 / 序号连续 / 空缺 / 大小写 / 日期格式
+# 纯标准库规则，离线可跑；不做语法拼写纠错，误报从紧。
+# 规则项可勾选开关，全部默认开。
+# ============================================================
+
+_PR_CHECKS = ("punct", "seq", "blank", "case", "date", "neg", "missing",
+              "consist", "unit", "pair", "typo", "space")
+_PR_LABEL = {
+    "punct": "标点混用", "seq": "序号问题", "blank": "内容空缺",
+    "case": "大小写", "date": "日期格式", "neg": "异常负数",
+    "consist": "写法一致", "unit": "单位一致", "pair": "配对缺失",
+    "typo": "易错词", "external": "外接建议", "missing": "疑似漏字",
+    "space": "多余空格",
+}
+_CJK_RE = re.compile(r"[一-鿿]")
+
+# 英文界面下把校对提示翻过去：这些句子是给人看的诊断，不该夹中文
+_PR_LABEL_EN = {
+    "punct": "Punctuation", "seq": "Numbering", "blank": "Missing content",
+    "case": "Letter case", "date": "Date format", "neg": "Negative number",
+    "consist": "Consistency", "unit": "Units", "pair": "Unbalanced pairs",
+    "typo": "Common typo", "external": "External tool",
+    "missing": "Possible missing character", "space": "Extra space",
+}
+_PR_SUG_EN = {
+    "中文语境应用全角标点（，。；：？！）":
+        "Use full-width punctuation in Chinese text (，。；：？!)",
+    "英文句中应使用半角标点": "Use half-width punctuation in English text",
+    "汉字之间不用空一格，删掉这个空格":
+        "No space between Chinese characters — delete it",
+    "连着几个空格，删到只剩一个或者不要":
+        "Several spaces in a row — keep one, or none",
+    "句首单词首字母宜大写": "Capitalise the first word",
+    "行首宜大写": "Line should start with a capital letter",
+    "出现负数，请核对是否应为正数":
+        "Negative number — check whether it should be positive",
+    "这一天不存在（大小月或闰年），核对一下":
+        "That date does not exist (month length or leap year) — check",
+    "序号与上一条重复": "Same number as the previous row",
+    "序号回退到 1，若非新一节/新表请核对":
+        "Numbering restarts at 1 — check unless this is a new section or table",
+    "百分号全角「％」和半角「%」混着用了，全文统一成一种":
+        "Full-width ％ and half-width % are mixed — pick one throughout",
+}
+_PR_SUG_RULES = [
+    (r"^序号从 (\d+) 跳到 (\d+)，中间缺号（跳号幅度大，请核对）"
+     r"。若这条本来就该是第 (\d+) 条，可整节顺过来；若是漏写了一条内容，别动号，把内容补上$",
+     r"Number jumps \1 → \2 (big gap — check). If this row should be #\3, renumber the section; "
+     r"if a row is missing, add the row instead of renumbering"),
+    (r"^序号从 (\d+) 跳到 (\d+)，中间缺号。若这条本来就该是第 (\d+) 条，可整节顺过来；"
+     r"若是漏写了一条内容，别动号，把内容补上$",
+     r"Number jumps \1 → \2 (gap). If this row should be #\3, renumber the section; "
+     r"if a row is missing, add the row instead of renumbering"),
+    (r"^序号从 (\d+) 跳到 (\d+)，中间缺号（跳号幅度大，请核对）$",
+     r"Number jumps \1 → \2 (big gap — check)"),
+    (r"^序号从 (\d+) 跳到 (\d+)，中间缺号$", r"Number jumps \1 → \2 (gap)"),
+    (r"^序号从 (\d+) 回退到 (\d+)，顺序错乱$",
+     r"Number goes back \1 → \2 (out of order)"),
+    (r"^写法大小写不一致：(.+) 另有大写写法$",
+     r"Letter case inconsistent: \1 also appears capitalised"),
+    (r"^计量单位不统一：(.+) 并存$", r"Units not consistent: \1 both used"),
+    (r"^和文中别处的「(.+)」对不上，疑似漏了「(.+)」$",
+     r"Does not match 「\1」 elsewhere — a 「\2」 may be missing"),
+    (r"^在最近的停顿前补「(.+)」$", r"Add 「\1」 before the nearest break"),
+    (r"^(.+)超出范围，核对是不是敲错了$", r"\1 is out of range — check for a typo"),
+    (r"^看着像日期但位数是 (\d+)（正常 (\d+)），核对$",
+     r"Looks like a date but has \1 digits (\2 expected) — check"),
+    (r"^拆成 (.+) 不成立（月或日超范围），核对$",
+     r"\1 is not a valid date (month or day out of range) — check"),
+    (r"^拆成 (.+) 这一天不存在，核对$", r"\1 is not a real date — check"),
+    (r"^括号/引号未配对（(.+)：(\d+) 个左、(\d+) 个右）$",
+     r"Unbalanced brackets or quotes (\1: \2 open, \3 close)"),
+    (r"^疑似错词「(.+)」，建议「(.+)」$",
+     r"Possible wrong word 「\1」 — suggested 「\2」"),
+]
+_PR_SUG_RULES = [(re.compile(p), r) for p, r in _PR_SUG_RULES]
+
+
+def _pr_en(s):
+    """英文界面下翻一句校对提示；认不得就原样留着，不拼四不像。"""
+    if OUT_LANG != "en" or not isinstance(s, str) or not s.strip():
+        return s
+    core = s.strip()
+    if core in _PR_SUG_EN:
+        return _PR_SUG_EN[core]
+    for pat, rep in _PR_SUG_RULES:
+        if pat.match(core):
+            return pat.sub(rep, core)
+    return s
+
+
+_CN_DIG = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+           "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _has_cjk(s: str) -> bool:
+    return bool(_CJK_RE.search(s or ""))
+
+
+def _cn_num(s: str) -> "int | None":
+    """一…九十九 转数字；认不出返回 None。"""
+    if s == "十":
+        return 10
+    if "十" in s:
+        parts = s.split("十")
+        tens = _CN_DIG.get(parts[0], 1) if parts[0] else 1
+        ones = _CN_DIG.get(parts[1], 0) if len(parts) > 1 and parts[1] else 0
+        return tens * 10 + ones
+    if len(s) == 1:
+        return _CN_DIG.get(s)
+    return None
+
+
+def _rule_punct(text: str) -> list[tuple[str, str, str, str]]:
+    """标点混用：中文语境贴半角标点；纯英文行里出现全角标点。"""
+    out: list[tuple[str, str, str, str]] = []
+    if not _has_cjk(text):
+        for m in re.finditer(r"[，。；：？！（）]", text):
+            out.append(("punct", m.group(0), "英文句中应使用半角标点", "warn"))
+        return out
+    for m in re.finditer(r"[一-鿿][,.;:?!()]|[,.;:?!()][一-鿿]", text):
+        out.append(("punct", m.group(0), "中文语境应用全角标点（，。；：？！）", "error"))
+    return out
+
+
+def _rule_blank(text: str) -> list[tuple[str, str, str, str]]:
+    """编号条目后面是空的：1. / 一、 后面什么都没填。"""
+    s = text.strip()
+    if re.match(r"^\s*(?:[一二三四五六七八九十]+|\d+)[、.）)]\s*$", s):
+        return [("blank", s, "该编号条目后内容为空", "error")]
+    return []
+
+
+def _rule_space(text: str) -> list[tuple[str, str, str, str, str]]:
+    """多余空格：汉字之间夹了空格、行内连着两个以上空格。"""
+    out: list[tuple[str, str, str, str, str]] = []
+    s = (text or "").rstrip()
+    if not s:
+        return out
+    seen: set[tuple[int, int]] = set()
+    for m in re.finditer(r"[\u4e00-\u9fa5][ \u3000]+[\u4e00-\u9fa5]", s):
+        a, b = m.start(), m.end()
+        if (a, b) in seen:
+            continue
+        seen.add((a, b))
+        out.append(("space", m.group(0), "汉字之间不用空一格，删掉这个空格",
+                    "warn", re.sub(r"[ \u3000]+", "", m.group(0))))
+    for m in re.finditer(r"(?<=\S)[ \u3000]{2,}(?=\S)", s):
+        a, b = m.start(), m.end()
+        if any(a < y and x < b for x, y in seen):
+            continue
+        seen.add((a, b))
+        out.append(("space", m.group(0), "连着几个空格，删到只剩一个或者不要",
+                    "warn", re.sub(r"[ \u3000]{2,}", " ", m.group(0))))
+    return out
+
+
+def _rule_case(text: str) -> list[tuple[str, str, str, str]]:
+    """大小写：句末标点后紧跟小写字母；含中文的行首小写字母。"""
+    out: list[tuple[str, str, str, str]] = []
+    for m in re.finditer(r"[。！？.!?]\s+([a-z])", text):
+        out.append(("case", m.group(1), "句首单词首字母宜大写", "warn"))
+    m = re.match(r"^\s*([a-z])", text)
+    if m and _has_cjk(text):
+        out.append(("case", m.group(1), "行首宜大写", "warn"))
+    return out
+
+
+_DATE_SEP_RE = re.compile(
+    r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?(?!\d)")
+_DATE_RAW_RE = re.compile(r"(?<!\d)(\d{7,9})(?!\d)")
+
+
+def _rule_date(text: str) -> list[tuple[str, str, str, str]]:
+    """日期格式：2026-11-02 / 2026/11/02 / 2026年11月2日 / 20261102。
+
+    只在「拆出来的年月日不成立」时才报：月份 13、日 32、2 月 30 这种，
+    还有像日期但位数不对的（7 位 / 9 位）。像 20261102 这种完全合法的
+    8 位数一律不报，避免把编号当日期骂一遍。
+    """
+    import datetime as _dt
+
+    out: list[tuple[str, str, str, str]] = []
+
+    for m in _DATE_SEP_RE.finditer(text):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        bad = []
+        if not (1900 <= y <= 2100):
+            bad.append("年份")
+        if not (1 <= mo <= 12):
+            bad.append("月份")
+        if not (1 <= d <= 31):
+            bad.append("日")
+        if bad:
+            out.append(("date", m.group(0),
+                        f"{'、'.join(bad)}超出范围，核对是不是敲错了", "warn"))
+            continue
+        try:
+            _dt.date(y, mo, d)
+        except ValueError:
+            out.append(("date", m.group(0), "这一天不存在（大小月或闰年），核对一下", "warn"))
+
+    for m in _DATE_RAW_RE.finditer(text):
+        s = m.group(1)
+        if s.startswith(("19", "20")) and len(s) in (7, 9):
+            want = "8 位，如 20261102"
+            out.append(("date", s, f"看着像日期但位数是 {len(s)}（正常 {want}），核对", "warn"))
+            continue
+        if len(s) != 8:
+            continue
+        y, mo, d = int(s[:4]), int(s[4:6]), int(s[6:])
+        if not (1900 <= y <= 2100):
+            continue
+        if not (1 <= mo <= 12) or not (1 <= d <= 31):
+            out.append(("date", s, f"拆成 {y}-{mo}-{d} 不成立（月或日超范围），核对", "warn"))
+            continue
+        try:
+            _dt.date(y, mo, d)
+        except ValueError:
+            out.append(("date", s, f"拆成 {y}-{mo}-{d} 这一天不存在，核对", "warn"))
+    return out
+
+
+def _rule_negative(text: str) -> list[tuple[str, str, str, str]]:
+    """异常负数：行内出现负号数字，标 warn 请人工核对是否应为正数。"""
+    out: list[tuple[str, str, str, str]] = []
+    for m in re.finditer(r"(?<![A-Za-z0-9])-\d+(?:\.\d+)?", text):
+        out.append(("neg", m.group(0), "出现负数，请核对是否应为正数", "warn"))
+    return out
+
+
+# 括号/引号配对（半角 + 全角 + 中文引号）
+_PAIRS = [("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"),
+          ("「", "」"), ("{", "}"), ("“", "”"), ("‘", "’")]
+
+
+_PAIR_STOP = set("。，、；：！？,.;:!?")
+# 差的若是这些虚词，多半正常（"完成"/"完成了"），不当漏字报
+_PR_STOPCH = set("的了着地得是在和与并及等个一之其把被向对为以就都也很更最这那他她它们")
+
+
+def _pair_fix_rep(text: str) -> "dict | None":
+    """括号缺右半边时，算出该补在哪：从左括号退到最近的断句标点前。
+
+    改法是把整段文字原样返回、只多一个右括号，落回文件时按段替换，
+    位置由这里定死，人不用自己找。
+    """
+    if not text:
+        return None
+    stack: list[tuple[int, str]] = []
+    for i, ch in enumerate(text):
+        for o, c in _PAIRS:
+            if ch == o:
+                stack.append((i, o))
+            elif ch == c and stack and stack[-1][1] == o:
+                stack.pop()
+    if not stack:
+        return None                      # 只有右没有左，或者已经配平
+    i0, op = stack[-1]
+    close = dict(_PAIRS).get(op)
+    if not close:
+        return None
+    j = len(text)
+    for k in range(i0 + 1, len(text)):
+        if text[k] in _PAIR_STOP:
+            j = k
+            break
+    if j - i0 < 2:                       # 括号里一个字都没有，补不补得你定
+        return None
+    return {"old": text, "new": text[:j] + close + text[j:], "close": close}
+
+
+def _rule_pair(text: str) -> list[tuple[str, str, str, str]]:
+    """配对缺失：括号/引号左右数量不一致。"""
+    out: list[tuple[str, str, str, str]] = []
+    for o, c in _PAIRS:
+        no, nc = text.count(o), text.count(c)
+        if no != nc:
+            out.append(("pair", o + c,
+                         f"括号/引号未配对（{o}{c}：{no} 个左、{nc} 个右）", "warn"))
+    return out
+
+
+# 高频易错词表：固定错词 → 推荐写法（纯查表，离线可用，从紧收录）
+_TYPO: dict[str, str] = {
+    "按装": "安装",    "既使": "即使",    "在坐": "在座",
+    "勿必": "务必",    "报歉": "抱歉",    "编缉": "编辑",
+    "按排": "安排",    "接恰": "接洽",    "布署": "部署",
+    "各别": "个别",    "以经": "已经",    "因该": "应该",
+    "克苦": "刻苦",    "兴高彩烈": "兴高采烈",    "无精打彩": "无精打采",
+    "莫明其妙": "莫名其妙",    "病入膏盲": "病入膏肓",    "草管人命": "草菅人命",
+    "惩前毙后": "惩前毖后",    "出类拔粹": "出类拔萃",    "唇枪舌箭": "唇枪舌剑",
+    "粗制烂造": "粗制滥造",    "打报不平": "打抱不平",    "吊以轻心": "掉以轻心",
+    "独具惠眼": "独具慧眼",    "断章取意": "断章取义",    "甘败下风": "甘拜下风",
+    "感人肺腹": "感人肺腑",    "各行其事": "各行其是",    "鬼计多端": "诡计多端",
+    "含辛如苦": "含辛茹苦",    "汗流夹背": "汗流浃背",    "虎视耽耽": "虎视眈眈",
+    "换然一新": "焕然一新",    "及及可危": "岌岌可危",    "揭杆而起": "揭竿而起",
+    "竭泽而鱼": "竭泽而渔",    "金榜提名": "金榜题名",    "精兵减政": "精兵简政",
+    "鞠躬尽粹": "鞠躬尽瘁",    "举一返三": "举一反三",    "开源截流": "开源节流",
+    "空前决后": "空前绝后",    "脍灸人口": "脍炙人口",    "滥芋充数": "滥竽充数",
+    "老态龙肿": "老态龙钟",    "礼上往来": "礼尚往来",    "历精图治": "励精图治",
+    "良秀不齐": "良莠不齐",    "寥若辰星": "寥若晨星",    "淋漓尽至": "淋漓尽致",
+    "伶牙利齿": "伶牙俐齿",    "另辟溪径": "另辟蹊径",    "留恋忘返": "流连忘返",
+    "矛塞顿开": "茅塞顿开",    "美仑美奂": "美轮美奂",    "迷天大谎": "弥天大谎",
+    "面面具到": "面面俱到",    "名列前矛": "名列前茅",    "明火执杖": "明火执仗",
+    "明枪暗剑": "明枪暗箭",    "磨拳擦掌": "摩拳擦掌",    "莫不关心": "漠不关心",
+    "目不瑕接": "目不暇接",    "脑羞成怒": "恼羞成怒",    "旁证博引": "旁征博引",
+    "披星带月": "披星戴月",    "迫在眉捷": "迫在眉睫",    "破斧沉舟": "破釜沉舟",
+    "迫不急待": "迫不及待",    "千锤百练": "千锤百炼",    "前扑后继": "前仆后继",
+    "潜移墨化": "潜移默化",    "轻歌慢舞": "轻歌曼舞",    "磬竹难书": "罄竹难书",
+    "趋之若骛": "趋之若鹜",    "如法泡制": "如法炮制",    "如火如茶": "如火如荼",
+    "入不付出": "入不敷出",    "杀一敬百": "杀一儆百",    "山青水秀": "山清水秀",
+    "善罢干休": "善罢甘休",    "稍纵既逝": "稍纵即逝",    "舍身取义": "舍生取义",
+    "神彩奕奕": "神采奕奕",    "生死悠关": "生死攸关",    "拾金不味": "拾金不昧",
+    "世外桃园": "世外桃源",    "势不两力": "势不两立",    "手屈一指": "首屈一指",
+    "首当其充": "首当其冲",    "受益非浅": "受益匪浅",    "水乳交溶": "水乳交融",
+    "随声附合": "随声附和",    "贪脏枉法": "贪赃枉法",    "谈笑风声": "谈笑风生",
+    "天花乱堕": "天花乱坠",    "同仇敌慨": "同仇敌忾",    "图穷匕现": "图穷匕见",
+    "推心至腹": "推心置腹",    "万古常青": "万古长青",    "妄费心机": "枉费心机",
+    "委屈求全": "委曲求全",    "文过是非": "文过饰非",    "稳操胜卷": "稳操胜券",
+    "无里取闹": "无理取闹",    "无所是从": "无所适从",    "五彩宾纷": "五彩缤纷",
+    "一诺千斤": "一诺千金",    "一愁莫展": "一筹莫展",    "一如继往": "一如既往",
+    "一泄千里": "一泻千里",    "语无仑次": "语无伦次",    "原形必露": "原形毕露",
+    "再接再励": "再接再厉",    "责无旁代": "责无旁贷",    "震憾人心": "震撼人心",
+    "支言片语": "只言片语",    "直接了当": "直截了当",    "蛛丝蚂迹": "蛛丝马迹",
+    "走头无路": "走投无路",    "自抱自弃": "自暴自弃",    "坐无虚席": "座无虚席",
+    "融汇贯通": "融会贯通",    "出奇不意": "出其不意",    "不径而走": "不胫而走",
+    "默守成规": "墨守成规",
+}
+
+
+# 少数短词后面接某些字时其实是对的（“按装订顺序”“按装箱单”），别硬改
+_TYPO_KEEP_AFTER = {"按装": "订箱配卸盘车", "在坐": "下"}
+
+
+def _rule_typo(text: str) -> list[tuple[str, str, str, str]]:
+    """高频易错词：命中内置错词表即提示。"""
+    out: list[tuple[str, str, str, str]] = []
+    for bad, good in _TYPO.items():
+        hit = False
+        for m in re.finditer(re.escape(bad), text):
+            keep = _TYPO_KEEP_AFTER.get(bad) or ""
+            if keep and m.end() < len(text) and text[m.end()] in keep:
+                continue
+            hit = True
+            break
+        if hit:
+            out.append(("typo", bad, f"疑似错词「{bad}」，建议「{good}」", "error"))
+    return out
+
+
+# 计量单位按维度归类；同一维度出现多种单位视为不统一
+_UNIT_DIM: dict[str, str] = {
+    "元": "currency", "万元": "currency", "亿元": "currency",
+    "克": "mass", "千克": "mass", "kg": "mass", "吨": "mass",
+    "毫米": "length", "mm": "length", "厘米": "length", "米": "length",
+    "毫升": "vol", "升": "vol",
+}
+_UNIT_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(亿元|万元|元|千克|kg|克|吨|厘米|毫米|mm|米|升|毫升)")
+
+# 外接可选：探测本机是否装了可命令行调用的外部校对工具。
+# 检测到只代表存在，具体调用/结果合并要按目标工具的命令契约再接；没装就只用内置规则。
+# 外接校对工具：不打进包，目标机自己装了才探测到、才调用；没装/失败/超时都静默回退内置规则。
+#   proselint     纯 Python 命令行，仅英文散文风格；JSON 输出。
+#   languagetool  LanguageTool：命令行命令优先；独立桌面/解压包走 java -jar CLI jar，
+#                 需目标机自带 Java + LT，中英文均可；JSON 输出。
+_EXT_CHECK_TIMEOUT = 30
+
+
+def _java_bin() -> "str | None":
+    return shutil.which("java") or shutil.which("javaw")
+
+
+def _lt_jar_candidates() -> "list[Path]":
+    """收集 LanguageTool CLI jar（只查常见安装位，不递归全盘）。"""
+    out: list[Path] = []
+    env = os.environ.get("LANGUAGETOOL_JAR")
+    if env and Path(env).is_file():
+        out.append(Path(env))
+    home = Path.home()
+    roots = [
+        os.environ.get("LANGUAGETOOL_HOME"),
+        str(home / "LanguageTool"), str(home / "languagetool"),
+        "/opt/languagetool", "/usr/share/languagetool", "/usr/lib/languagetool",
+        r"C:\Program Files\LanguageTool", r"C:\Program Files (x86)\LanguageTool",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "LanguageTool"),
+        os.path.join(os.environ.get("APPDATA", ""), "LanguageTool"),
+    ]
+    for r in roots:
+        if not r:
+            continue
+        p = Path(r)
+        if not p.is_dir():
+            continue
+        for jar in p.rglob("*.jar"):
+            n = jar.name.lower()
+            # server 包要起本地 HTTP 服务，本期不接；dev/sources/javadoc 不是运行包
+            if any(x in n for x in ("server", "dev", "sources", "javadoc")):
+                continue
+            if "languagetool" in n:
+                out.append(jar)
+    return out
+
+
+def _lt_resolve() -> "tuple[list[str], str] | None":
+    """解析 LanguageTool 启动方式：PATH 命令优先，其次 java -jar CLI 包。
+
+    返回 (argv 前缀, 展示名)；都不可用返回 None。
+    """
+    for b in ("languagetool", "languagetool-cli"):
+        bp = shutil.which(b)
+        if bp:
+            return [bp], b
+    java = _java_bin()
+    if not java:
+        return None
+    for jar in _lt_jar_candidates():
+        return [java, "-jar", str(jar)], jar.name
+    return None
+
+
+def _external_proofreader() -> "str | None":
+    """探测第一个可用的外接校对工具（仅返回展示名，兼容旧状态行）。"""
+    if shutil.which("proselint"):
+        return "proselint"
+    lt = _lt_resolve()
+    if lt:
+        return lt[1]
+    return None
+
+
+def _ext_issue(pos: str, text: str, suggest: str, level: str = "warn") -> dict:
+    return {"pos": pos, "kind": "external", "text": text,
+            "suggest": suggest, "level": level}
+
+
+def _ext_parse_proselint(out: str, text: str) -> list[dict]:
+    issues: list[dict] = []
+    try:
+        data = json.loads(out)
+    except Exception:
+        return issues
+    result = data.get("result") or {}
+    for _uri, obj in result.items():
+        if not isinstance(obj, dict):
+            continue
+        for d in obj.get("diagnostics") or []:
+            if not isinstance(d, dict):
+                continue
+            msg = str(d.get("message") or "").strip()
+            if not msg:
+                continue
+            pos = d.get("pos") or []
+            line = pos[0] if len(pos) > 0 else "?"
+            col = pos[1] if len(pos) > 1 else ""
+            span = d.get("span") or []
+            frag = ""
+            if len(span) == 2:
+                try:
+                    frag = text[span[0]:span[1]]
+                except Exception:
+                    frag = ""
+            chk = str(d.get("check_path") or "").strip()
+            loc = f"外接·proselint 第{line}行" + (f" 列{col}" if col != "" else "")
+            sug = msg + (f"（{chk}）" if chk else "")
+            issues.append(_ext_issue(loc, frag or msg[:20], sug))
+    return issues
+
+
+def _ext_parse_lt(out: str, text: str) -> list[dict]:
+    issues: list[dict] = []
+    try:
+        data = json.loads(out)
+    except Exception:
+        return issues
+    for m in data.get("matches") or []:
+        if not isinstance(m, dict):
+            continue
+        msg = str(m.get("message") or "").strip()
+        if not msg:
+            continue
+        off = m.get("offset")
+        length = m.get("length") or 0
+        frag = ""
+        if isinstance(off, int) and off >= 0:
+            frag = text[off:off + length]
+        reps = m.get("replacements") or []
+        rep = ""
+        if reps and isinstance(reps[0], dict):
+            rep = str(reps[0].get("value") or "")
+        rule = (m.get("rule") or {}).get("id") or ""
+        loc = (f"外接·LanguageTool 偏移{off}" if isinstance(off, int)
+               else "外接·LanguageTool")
+        sug = msg + (f" → {rep}" if rep else "") + (f"（{rule}）" if rule else "")
+        issues.append(_ext_issue(loc, frag or msg[:20], sug))
+    return issues
+
+
+def _ext_run_proselint(binpath: str, text: str, tmpd: Path) -> list[dict]:
+    f = tmpd / "ftb_prose.txt"
+    f.write_text(text, encoding="utf-8")
+    # 新版子命令 `check`，旧版直接 `--json`；两种都试，取第一个有 JSON 输出的。
+    for argv in ([binpath, "check", str(f), "--output-format", "json"],
+                 [binpath, "--json", str(f)]):
+        rc, out, _err = _run_tool3(argv, timeout=_EXT_CHECK_TIMEOUT)
+        if rc == 0 and out.strip():
+            return _ext_parse_proselint(out, text)
+    return []
+
+
+def _ext_run_lt(argv: list[str], text: str) -> list[dict]:
+    try:
+        cp = subprocess.run(argv + ["-l", "auto", "--json", "-"],
+                            input=text.encode("utf-8"), capture_output=True,
+                            timeout=_EXT_CHECK_TIMEOUT)
+    except Exception:
+        return []
+    out = (cp.stdout or b"").decode("utf-8", errors="replace").strip()
+    return _ext_parse_lt(out, text) if out else []
+
+
+def _external_proofread(text: str, tmpd: Path) -> list[dict]:
+    """逐个探测可用外接工具并调用，归并问题；任一工具失败都不影响其余与内置规则。"""
+    issues: list[dict] = []
+    if not text.strip():
+        return issues
+    cjk = _has_cjk(text)
+    # proselint 只校对英文；含中文时跳过
+    if not cjk:
+        bp = next((shutil.which(b) for b in ("proselint",) if shutil.which(b)), None)
+        if bp:
+            try:
+                issues += _ext_run_proselint(bp, text, tmpd)
+            except Exception:
+                pass
+    # LanguageTool：命令行命令，或 java -jar 独立包
+    lt = _lt_resolve()
+    if lt:
+        try:
+            issues += _ext_run_lt(lt[0], text)
+        except Exception:
+            pass
+    return issues
+
+
+def _seq_code(text: str, leading: bool = False) -> "tuple[str, int] | None":
+    m = re.match(r"^\s*([一二三四五六七八九十]+)、", text)
+    if m:
+        n = _cn_num(m.group(1))
+        return ("cn", n) if n is not None else None
+    m = re.match(r"^\s*(\d+)[.、)]", text)
+    if m:
+        return ("ar", int(m.group(1)))
+    # 纯数字单元格（如 Excel 独立序号列）：仅在首位格接受，避免把数量/金额当序号
+    if leading and re.fullmatch(r"\s*\d+\s*", text):
+        return ("ar", int(text))
+    return None
+
+
+def _strip_ind(s: str) -> str:
+    return re.sub(r"〔(?:ind:[^〕]*|属性：[^〕]*)〕", "", s or "").strip()
+
+
+_PR_RESET_FREQ = 3          # 整篇回退到 1 达到这个次数，视为分表/分节重编，不再提醒
+_PR_HEADER_RE = re.compile(r"序号|编号|名称|项目|内容|事项|标题|姓名|部门|条目")
+
+
+def _proofread_units(units: list[tuple],
+                     checks: set[str]) -> list[dict]:
+    """按校对单元跑规则。
+
+    units=[(行级位置, 单元格, 边界, meta)]；meta 可选，Excel 携带 {"sheet","rn"}。
+    单元格可以是纯文本（Word/文本），也可以是 (坐标, 文本)（Excel 定位到格）。
+    """
+    issues: list[dict] = []
+    seqs: dict[str, list[tuple]] = {"cn": [], "ar": []}
+    lat: list[tuple[str, str, str]] = []          # (位置, 原词, 小写) 写法一致性
+    unit_hits: list[tuple[str, str, str]] = []    # (位置, 单位, 维度)
+    pct_hits: list[tuple[str, str, str]] = []     # 百分号出现了哪几种写法 单位一致性
+    zh_cnt: dict[str, int] = {}                   # 中文片段 -> 出现次数（查疑似漏字用）
+    seq_cells: dict[tuple[str, str], list] = {}   # (表名, 列) -> 该列的序号格
+
+    def add(pos: str, kind: str, text: str, suggest: str, level: str,
+            ctx: "str | None" = None, loc: "dict | None" = None,
+            fix: "str | None" = None, rep: "dict | None" = None,
+            reps: "list | None" = None) -> None:
+        issues.append({"pos": pos, "kind": kind, "text": text,
+                       "suggest": suggest, "level": level, "ctx": ctx or "",
+                       "loc": loc or {}, "fix": fix, "rep": rep, "reps": reps})
+
+    for unit in units:
+        rowpos, raw_cells = unit[0], unit[1]
+        boundary = unit[2] if len(unit) > 2 else False
+        meta = unit[3] if len(unit) > 3 else None
+
+        norm: list[tuple["str | None", str]] = []
+        for c in raw_cells:
+            if isinstance(c, tuple):
+                coord, txt = c[0], c[1]
+            else:
+                coord, txt = None, c
+            txt = _strip_ind(txt)
+            if txt:
+                norm.append((coord, txt))
+        if not norm:
+            continue
+        text = " ".join(t for _, t in norm)
+
+        def cell_loc(coord: "str | None") -> str:
+            if coord and meta:
+                return f"[{meta['sheet']}] {coord}"
+            return rowpos
+
+        # 序号跨行比较：记录所在格坐标，问题定位到序号格
+        if "seq" in checks:
+            for ci, (coord, c) in enumerate(norm):
+                sc = _seq_code(c, leading=(ci == 0))
+                if sc:
+                    sloc = ({"sheet": meta["sheet"], "cell": coord}
+                            if (coord and meta and "sheet" in meta) else (meta or None))
+                    mcol = re.match(r"^([A-Za-z]+)(\d+)$", str(coord or ""))
+                    if mcol and meta and "sheet" in meta:
+                        # 表格里先攒着：一张表往往只有一列是序号，别的列是类别/规格
+                        seq_cells.setdefault((meta["sheet"], mcol.group(1).upper()),
+                                             []).append(
+                            (int(mcol.group(2)), sc[0], sc[1], c, boundary, sloc))
+                    else:
+                        seqs[sc[0]].append((cell_loc(coord), sc[1], c, boundary, sloc))
+
+        # 局部规则逐格跑，问题挂到具体单元格
+        for coord, c in norm:
+            loc = cell_loc(coord)
+            locv = ({"sheet": meta["sheet"], "cell": coord}
+                    if (coord and meta and "sheet" in meta) else (meta or None))
+            if "punct" in checks:
+                for k, t, sug, lvl in _rule_punct(c):
+                    add(loc, k, t, sug, lvl, c, locv)
+            if "space" in checks:
+                for k, t, sug, lvl, fx in _rule_space(c):
+                    add(loc, k, t, sug, lvl, c, locv, fix=fx)
+            if "case" in checks:
+                for k, t, sug, lvl in _rule_case(c):
+                    add(loc, k, t, sug, lvl, c, locv)
+            if "date" in checks:
+                for k, t, sug, lvl in _rule_date(c):
+                    add(loc, k, t, sug, lvl, c, locv)
+            if "neg" in checks:
+                for k, t, sug, lvl in _rule_negative(c):
+                    add(loc, k, t, sug, lvl, c, locv)
+            if "pair" in checks:
+                for k, t, sug, lvl in _rule_pair(c):
+                    add(loc, k, t, sug, lvl, c, locv, rep=_pair_fix_rep(c))
+            if "typo" in checks:
+                for k, t, sug, lvl in _rule_typo(c):
+                    add(loc, k, t, sug, lvl, c, locv)
+            # 中文片段计数：同一个说法在两处字数不一样，多半是漏了个字
+            if "missing" in checks:
+                for run in re.findall(r"[\u4e00-\u9fa5]{2,}", c):
+                    for n in (2, 3, 4, 5):
+                        for i in range(len(run) - n + 1):
+                            seg = run[i:i + n]
+                            zh_cnt[seg] = zh_cnt.get(seg, 0) + 1
+
+            # 百分号全角/半角混着用，公文里很常见，也最难自己看出来
+            if "unit" in checks:
+                if "％" in c:
+                    pct_hits.append((loc, "％", c, locv))
+                if "%" in c:
+                    pct_hits.append((loc, "%", c, locv))
+
+        # 表格/Excel 里序号是独立一列，内容在相邻格，不判空缺；
+        # 只有整条编号就一个标记、后面什么都没填才算空。
+        if "blank" in checks and len(norm) == 1:
+            coord, c = norm[0]
+            for k, t, sug, lvl in _rule_blank(c):
+                add(cell_loc(coord), k, t, sug, lvl, c, locv)
+
+        if "consist" in checks:
+            for m in re.finditer(r"[A-Za-z]{2,}", text):
+                tok = m.group(0)
+                lat.append((rowpos, tok, tok.lower(), text))
+        if "unit" in checks:
+            for m in _UNIT_RE.finditer(text):
+                unit = m.group(2)
+                dim = _UNIT_DIM.get(unit)
+                if dim:
+                    unit_hits.append((rowpos, unit, dim, text))
+
+
+    if "seq" in checks and seq_cells:
+        # 每张表挑一个序号列：取命中最多的那一列里最靠左的；别的列一律不当序号
+        best: dict[str, tuple] = {}
+        for (sheet, col), cells in seq_cells.items():
+            if len(cells) < 2:
+                continue
+            cur = best.get(sheet)
+            # 命中最多的那列；一样多就取更靠左的（A 在 B 左边）
+            if (cur is None or len(cells) > len(cur[1])
+                    or (len(cells) == len(cur[1]) and col < cur[0])):
+                best[sheet] = (col, cells)
+        for sheet, (col, cells) in best.items():
+            for rn, sk, code, txt, boundary, sloc in sorted(cells, key=lambda r: r[0]):
+                seqs[sk].append((f"[{sheet}] {col}{rn}", code, txt, boundary, sloc))
+
+    if "seq" in checks:
+        for kind, arr in seqs.items():
+            # 频率：整篇回退到 1 的次数。多次出现＝分表/分节重编，按故意处理。
+            resets = sum(1 for i in range(1, len(arr))
+                         if arr[i][1] == 1 and arr[i - 1][1] > 1)
+            frequent = resets >= _PR_RESET_FREQ
+            prev: "tuple | None" = None
+            for i, (pos, code, text, boundary, aloc) in enumerate(arr):
+                if prev is not None:
+                    if code == prev[1]:
+                        add(pos, "seq", text, "序号与上一条重复", "error", text, aloc)
+                    elif code == 1 and prev[1] > 1:
+                        # 回退到 1：有边界信号，或整篇多次重编 → 视为新一节，放行
+                        if not (boundary or frequent):
+                            add(pos, "seq", text,
+                                "序号回退到 1，若非新一节/新表请核对", "warn", text, aloc)
+                    elif code < prev[1]:
+                        reps = _seq_rest_rep(arr, i, prev[1] + 1)
+                        add(pos, "seq", text, f"序号从 {prev[1]} 回退到 {code}，顺序错乱", "warn",
+                            text, aloc, reps=reps,
+                            fix=_on("这一节从这条起顺成连续的号", "renumber this section"))
+                    elif code - prev[1] > 1:
+                        gap = code - prev[1]
+                        msg = (f"序号从 {prev[1]} 跳到 {code}，中间缺号"
+                               + ("（跳号幅度大，请核对）" if gap >= 5 else "")
+                               + (f"。若这条本来就该是第 {prev[1] + 1} 条，可整节顺过来；"
+                                  "若是漏写了一条内容，别动号，把内容补上" if gap == 2 else ""))
+                        reps = _seq_rest_rep(arr, i, prev[1] + 1) if gap == 2 else None
+                        add(pos, "seq", text, msg, "warn", text, aloc, reps=reps,
+                            fix=_on("这一节从这条起顺成连续的号", "renumber this section")
+                            if reps else None)
+                prev = (pos, code, text, boundary)
+
+    # 跨格/文档级规则仍按整行收集，定位到行
+    if "missing" in checks and zh_cnt:
+        # 短的是长的删掉一个字：短的那几处多半漏了这个字
+        cand: dict[str, tuple[str, int]] = {}
+        for long_s, n_long in zh_cnt.items():
+            if n_long < 2 or len(long_s) < 3:
+                continue                      # 只在文中反复出现的，才算「标准写法」
+            for i in range(1, len(long_s)):    # 差在首字的多半是切错，跳过
+                short = long_s[:i] + long_s[i + 1:]
+                n_short = zh_cnt.get(short, 0)
+                if len(short) < 2 or not n_short:
+                    continue
+                if long_s[i] in _PR_STOPCH:
+                    continue                      # 差的是「的/了/在」这类，不当漏字
+                free = n_short - n_long               # 短串自己单独出现的次数
+                if free < 1 or free > 2:
+                    continue                      # 短串到处都是，就不是漏字
+                if short in cand and cand[short][1] >= n_long:
+                    continue
+                cand[short] = (long_s, n_long)
+        seen_loc: set[str] = set()
+        for short, (long_s, _n) in sorted(cand.items(), key=lambda kv: -len(kv[0])):
+            if len(seen_loc) >= 6:
+                break
+            pad = "#" * len(long_s)
+            for unit in units:
+                rowpos, raw_cells = unit[0], unit[1]
+                meta = unit[3] if len(unit) > 3 else None
+                for c in raw_cells:
+                    txt = c[1] if isinstance(c, tuple) else str(c)
+                    if short not in txt:
+                        continue
+                    rest = txt.replace(long_s, pad)
+                    k = rest.find(short)
+                    if k < 0:
+                        continue                  # 只作为长串的一部分出现，不算
+                    coord = c[0] if isinstance(c, tuple) else None
+                    if coord and meta and "sheet" in meta:
+                        loc = f"[{meta['sheet']}] {coord}"
+                        locv = {"sheet": meta["sheet"], "cell": coord}
+                    else:
+                        loc, locv = rowpos, (meta or None)
+                    if loc in seen_loc:
+                        break
+                    seen_loc.add(loc)
+                    add(loc, "missing", short,
+                        f"和文中别处的「{long_s}」对不上，疑似漏了「{long_s.replace(short, '', 1) or '字'}」",
+                        "warn", txt, locv, fix=long_s)
+                    break
+
+    if "consist" in checks:
+        groups: dict[str, list[tuple[str, str, str]]] = {}
+        for pos, tok, low, ctx in lat:
+            groups.setdefault(low, []).append((pos, tok, ctx))
+        for low, items in groups.items():
+            has_upper = any(any(c.isupper() for c in t) for _, t, _c in items)
+            has_lower = any(t.islower() for _, t, _c in items)
+            if has_upper and has_lower:
+                for pos, t, ctx in items:
+                    if t.islower():
+                        add(pos, "consist", t,
+                            f"写法大小写不一致：{low} 另有大写写法", "warn", ctx, None)
+
+    if "unit" in checks:
+        dims: dict[str, dict[str, list[str]]] = {}
+        dim_ctx: dict[str, str] = {}
+        for pos, unit, dim, ctx in unit_hits:
+            dims.setdefault(dim, {}).setdefault(unit, []).append(pos)
+            dim_ctx.setdefault(dim, ctx)
+        for units in dims.values():
+            if len(units) > 1:
+                names = "、".join(units.keys())
+                first = next(iter(next(iter(units.values()))))
+                add(first, "unit", names, f"计量单位不统一：{names} 并存", "warn",
+                    dim_ctx.get(dim, ""), None)
+
+    if "unit" in checks and len({w for _, w, _, _ in pct_hits}) > 1:
+        # 统一到半角，所以拿全角那条当靶子
+        pos, w, ctx, ploc = next((h for h in pct_hits if h[1] == "％"), pct_hits[-1])
+        add(pos, "unit", w, "百分号全角「％」和半角「%」混着用了，全文统一成一种", "warn",
+            ctx, ploc)
+
+    # 序号类是跨行后处理的，天然排在最后；报告里得按文档顺序走，
+    # 不然人点在「第 5 段」上，光标却从第 11 段往回跳
+    def _order(it: dict) -> tuple:
+        loc = it.get("loc") or {}
+        if "para" in loc:
+            return (0, int(loc["para"]), 0)
+        if "line" in loc:
+            return (0, int(loc["line"]), 0)
+        if "rn" in loc:
+            return (1, int(loc.get("rn", 0)), 0)
+        return (2, 0, 0)
+
+    issues.sort(key=_order)
+    return issues
+
+
+def _proofread_file(path: Path, kind: str, tmpd: Path,
+                    checks: set[str]) -> list[dict]:
+    """按文件类型抽成校对单元（位置 + 各单元格 + 边界标记），交规则引擎。"""
+    if kind == "word":
+        # meta 同步带出"这行是不是表格行、属于第几张表"：
+        # 光看 raw 里 " | " 连不连续，两张表紧挨着（中间没段落）就会被算成一张，
+        # 清单上的表号就和预览/重排（按真实表格数编）对不上，顺错表
+        _meta: list = []
+        raw = _cmp_word_lines(path, tmpd, _meta)
+        _tb_at: list[int] = []      # 与 raw 同长，1 起表号；非表格行为 0
+        _first_at: list[bool] = []  # 是否这张表的头一行
+        _k = 0
+        for _m in _meta:
+            if isinstance(_m, dict):
+                if _m.get("row") == 0:
+                    _k += 1
+                _tb_at.append(_k)
+                _first_at.append(_m.get("row") == 0)
+            else:
+                _tb_at.append(0)
+                _first_at.append(False)
+        # 我们自己加在副本末尾的清单不是正文：再校对副本时到此为止，
+        # 否则清单里的行会被当成正文来挑毛病
+        cut = None
+        for i, t in enumerate(raw):
+            if re.match(r"^(校对清单|Checklist)\b", t.strip()):
+                cut = i
+                break
+        if cut is not None:
+            raw = raw[:cut]
+        units: list[tuple] = []
+        prev_table = False
+        tb_no = 0                    # 第几张表（1 起）：重排序号时只顺这一张要用
+        use_meta = len(_tb_at) >= len(raw)
+        for i, t in enumerate(raw, 1):
+            is_table = " | " in t
+            cells = [x.strip() for x in t.split(" | ")] if is_table else [t]
+            if use_meta and _tb_at[i - 1]:
+                tb_no = _tb_at[i - 1]
+                boundary = is_table and bool(_first_at[i - 1])
+            else:
+                # 老口径兜底：按"表格行是否连续"数表
+                boundary = is_table and not prev_table
+                if is_table and not prev_table:
+                    tb_no += 1
+            if is_table:
+                loc = _on(f"表格 第 {i} 行", f"Table, line {i}")
+                sloc = {"para": i, "table": tb_no}
+            else:
+                head = re.sub(r"\s+", " ", t.strip())[:8]
+                loc = f"第 {i} 段 · {head}" if head else f"第 {i} 段"
+                sloc = {"para": i}
+            units.append((loc, cells, boundary, sloc))
+            prev_table = is_table
+    elif kind == "excel":
+        rows = _cmp_excel_rows(path, tmpd)
+        units = []
+        for sheet, lst in rows.items():
+            prev_header = False
+            for idx, (_rn, _sig, vals) in enumerate(lst):
+                vals_list = list(vals.values())
+                is_header = any(_PR_HEADER_RE.search(v) for v in vals_list)
+                boundary = idx == 0 or prev_header
+                coords = [f"{c}{_rn}" for c in vals.keys()]
+                rowpos = (f"[{sheet}] 第 {_rn} 行（{', '.join(coords)}）"
+                          if coords else f"[{sheet}] 第 {_rn} 行")
+                cells = [(f"{c}{_rn}", text) for c, text in vals.items()]
+                units.append((rowpos, cells, boundary, {"sheet": sheet, "rn": _rn}))
+                prev_header = is_header
+    else:
+        raw, _enc = _cmp_text_lines(path)
+        units = []
+        prev_blank = False
+        prev_heading = False
+        for no, t in raw:
+            blank = not t.strip()
+            boundary = prev_blank or prev_heading
+            heading = (not blank and len(t.strip()) <= 14 and not _seq_code(t, leading=True)
+                       and not re.search(r"[。；，,、]$", t.strip()))
+            units.append((f"第 {no} 行", [t], boundary, {"line": no}))
+            prev_blank, prev_heading = blank, heading
+    return _proofread_units(units, checks)
+
+
+def _proofread_fulltext(path: Path, kind: str, tmpd: Path) -> str:
+    """把文件抽成一整段纯文本，喂给外接校对工具（不参与内置规则定位）。"""
+    if kind == "word":
+        return "\n".join(_cmp_word_lines(path, tmpd))
+    if kind == "excel":
+        parts: list[str] = []
+        for _sheet, lst in _cmp_excel_rows(path, tmpd).items():
+            for _rn, _sig, vals in lst:
+                parts.append(" ".join(vals.values()))
+        return "\n".join(parts)
+    raw, _enc = _cmp_text_lines(path)
+    return "\n".join(t for _no, t in raw)
 
 
 _MARK_EXT = {"excel": ".xlsx", "word": ".docx", "pdf": ".pdf", "text": ".txt"}
@@ -16685,7 +20106,7 @@ def _mark_prepare_out(out_arg, a: Path, b: Path, kind: str) -> Path:
 
 def _mark_run(kind: str, a: Path, b: Path, out: Path) -> None:
     t0 = time.time()
-    with tempfile.TemporaryDirectory(prefix="ftmark_") as td:
+    with _tmp_cm("ftmark_") as td:
         tmpd = Path(td)
         if kind == "excel":
             st = _mark_excel(a, b, out, tmpd)
@@ -16705,6 +20126,1964 @@ def _mark_run(kind: str, a: Path, b: Path, out: Path) -> None:
             print(f" 其中 {st['near']} 处两边只差一两个字——可能真改了一个字，也可能是认错了，"
                   f"这几处请自己核一眼。")
     print(f" 用时 {cost:.1f} 秒")
+
+
+# ===================== 批量删除：回收站 + 护栏 + 文档删行删列 =====================
+
+def _protected_dirs() -> set[Path]:
+    """绝不允许被删的系统/程序目录（解析后的绝对路径）。"""
+    prot = set()
+    if os.name != "nt":
+        for d in ("/", "/home", "/root", "/etc", "/usr", "/bin", "/sbin",
+                  "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys",
+                  "/var", "/opt", "/usr/local", "/tmp"):
+            prot.add(Path(d))
+    else:
+        for drive in ("C:", "D:", "E:"):
+            prot.add(Path(drive + "\\"))
+        for d in (r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)"):
+            prot.add(Path(d))
+    app_dir = Path(_here).resolve()
+    prot.add(app_dir)
+    prot.add(app_dir.parent)
+    return prot
+
+
+def _guard_delete(p: Path) -> str | None:
+    """返回 None 表示可删；否则给出不能删的原因。"""
+    if not p.exists() and not p.is_symlink():
+        return f"找不着：{p}"
+    rp = p.resolve()
+    prot = _protected_dirs()
+    if rp in prot:
+        return "这是系统目录或程序自身目录，拒绝删除"
+    # 直接挂在根下的目录（/home、/usr、C:\Windows 等）也拦下
+    if rp.parent == rp.parent.parent or str(rp.parent) in ("/", ""):
+        if rp.parent != Path.home():
+            return "这是根目录下的受保护位置，拒绝删除"
+    if rp == Path.home():
+        return "这是用户主目录，拒绝删除"
+    return None
+
+
+def _xdg_trash_dirs() -> tuple[Path, Path]:
+    base = Path(os.environ.get("XDG_DATA_HOME") or
+                (Path.home() / ".local/share")) / "Trash"
+    files, info = base / "files", base / "info"
+    files.mkdir(parents=True, exist_ok=True)
+    info.mkdir(parents=True, exist_ok=True)
+    return files, info
+
+
+def _unique_name(folder: Path, name: str) -> str:
+    stem, dot, ext = name.partition(".")
+    cand, i = name, 1
+    while (folder / cand).exists():
+        cand = f"{stem}({i}){dot}{ext}"
+        i += 1
+    return cand
+
+
+def _send_to_trash_xdg(p: Path) -> None:
+    import datetime
+    files, info = _xdg_trash_dirs()
+    name = _unique_name(files, p.name)
+    dest = files / name
+    _mv(str(p), str(dest))
+    now = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    (info / (name + ".trashinfo")).write_text(
+        f"[Trash Info]\nPath={p.resolve()}\nDeletionDate={now}\n",
+        encoding="utf-8")
+
+
+def _send_to_trash_win(p: Path) -> None:
+    import ctypes
+    from ctypes import wintypes
+    FO_DELETE = 3
+    FOF_ALLOWUNDO = 0x40
+    FOF_NOCONFIRMATION = 0x10
+    FOF_SILENT = 0x04
+    FOF_NOERRORUI = 0x200
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT),
+                    ("pFrom", wintypes.LPCWSTR), ("pTo", wintypes.LPCWSTR),
+                    ("fFlags", ctypes.c_ushort),
+                    ("fAnyOperationsAborted", wintypes.BOOL),
+                    ("hNameMappings", ctypes.c_void_p),
+                    ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+    src = str(p) + "\0\0"
+    op = SHFILEOPSTRUCTW(None, FO_DELETE, src, None,
+                         FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+                         False, None, None)
+    rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if rc != 0:
+        raise OSError(f"移入回收站失败（代码 {rc}）")
+
+
+def _send_to_trash(p: Path) -> None:
+    """全部进回收站：Windows 走系统回收站；Linux/龙芯走 XDG 回收站。"""
+    if os.name == "nt":
+        _send_to_trash_win(p)
+    else:
+        _send_to_trash_xdg(p)
+
+
+def _dir_stat(p: Path) -> tuple[int, int]:
+    """递归统计文件夹里的文件数与总字节。"""
+    n, size = 0, 0
+    for root, _dirs, names in os.walk(p):
+        for nm in names:
+            try:
+                size += (Path(root) / nm).stat().st_size
+                n += 1
+            except OSError:
+                pass
+    return n, size
+
+
+def _trash_items(paths: list[Path], dry_run: bool, progress=None) -> dict:
+    """文件/文件夹级删除。dry_run=True 只统计不删。返回结果汇总。
+
+    progress(done, total, name)：每处理完一项回调一次，给界面画进度条。
+    """
+    result = {"items": [], "deleted": 0, "skipped": 0}
+    total = len(paths)
+    for seq, raw in enumerate(paths, 1):
+        p = raw.expanduser()
+        entry = {"path": str(p), "name": p.name, "is_dir": False,
+                 "files": 0, "bytes": 0, "ok": False, "msg": ""}
+        if not p.exists() and not p.is_symlink():
+            entry["msg"] = "找不着，已跳过"
+            result["skipped"] += 1
+            result["items"].append(entry)
+            continue
+        if p.is_dir():
+            entry["is_dir"] = True
+            entry["files"], entry["bytes"] = _dir_stat(p)
+        guard = _guard_delete(p)
+        if guard:
+            entry["msg"] = guard
+            result["skipped"] += 1
+            result["items"].append(entry)
+            continue
+        if dry_run:
+            entry["ok"] = True
+            result["items"].append(entry)
+            continue
+        try:
+            # 符号链接只删链接本身，不跟随删目标
+            if p.is_symlink():
+                p.unlink()
+            else:
+                _send_to_trash(p)
+            entry["ok"] = True
+            result["deleted"] += 1
+        except OSError as exc:
+            entry["msg"] = _explain_error(exc)
+            result["skipped"] += 1
+        result["items"].append(entry)
+        if progress:
+            try:
+                progress(seq, total, entry["name"])
+            except Exception:
+                pass
+    return result
+
+
+def _doc_structure(f: Path) -> dict:
+    """读文档结构供预览：Word=段落数+各表行列与每行首栏文本；Excel=各表行列与首列样例。"""
+    import xml.etree.ElementTree as ET
+    ext = f.suffix.lower()
+    if ext == ".docx":
+        with zipfile.ZipFile(f) as z:
+            if "word/document.xml" not in z.namelist():
+                raise ValueError("这不是有效的 .docx（缺 word/document.xml）")
+            root = ET.fromstring(z.read("word/document.xml"))
+        body = root.find(_wqn("w:body"))
+        paras = 0
+        if body is not None:
+            paras = sum(1 for el in body if el.tag == _wqn("w:p"))
+        # 表格文本走合并还原后的二维表，首栏空就取首个有内容的栏
+        matrix = _docx_tables(f)
+        tables = []
+        for rows in matrix:
+            rows_text = []
+            for ri, row in enumerate(rows, 1):
+                txt = next((c.strip() for c in row if c.strip()), "")
+                rows_text.append({"no": ri, "text": _cmp_trim(txt, 24)})
+            tables.append({"rows": len(rows),
+                           "cols": max((len(r) for r in rows), default=0),
+                           "rows_text": rows_text})
+        return {"kind": "word", "paras": paras, "tables": tables}
+    if ext in (".xlsx", ".xls", ".csv"):
+        from openpyxl import load_workbook  # type: ignore
+        wb = load_workbook(str(f), data_only=True, read_only=True)
+        sheets = []
+        for ws in wb.worksheets:
+            sample = []
+            for ri, row in enumerate(ws.iter_rows(values_only=True), 1):
+                if ri > 8:
+                    break
+                v = next((str(c).strip() for c in row if c not in (None, "")), "")
+                if v:
+                    sample.append({"no": ri, "text": _cmp_trim(v, 24)})
+            sheets.append({"name": ws.title, "rows": ws.max_row or 0,
+                           "cols": ws.max_column or 0, "sample": sample})
+        wb.close()
+        return {"kind": "excel", "sheets": sheets}
+    raise ValueError("只支持 .docx / .xlsx / .xls / .csv 的内容删除")
+
+
+def _parse_index_range(text: str) -> tuple[set[int], list[str]]:
+    """解析序号清单/区间：1,3,5 或 1-5 或混排 1,3,10-15。
+
+    返回 (1-based 序号集合, 没能识别的片段)。
+    """
+    nums: set[int] = set()
+    bad: list[str] = []
+    if not text or not text.strip():
+        return nums, ["空"]
+    for seg in re.split(r"[,，;；\s]+", text.strip()):
+        if not seg:
+            continue
+        m = re.fullmatch(r"(\d+)\s*[-~–—]\s*(\d+)", seg)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > b:
+                a, b = b, a
+            if a >= 1:
+                nums.update(range(a, b + 1))
+            else:
+                bad.append(seg)
+        elif re.fullmatch(r"\d+", seg):
+            n = int(seg)
+            if n >= 1:
+                nums.add(n)
+            else:
+                bad.append(seg)
+        else:
+            bad.append(seg)
+    return nums, bad
+
+
+def _parse_cell_range(text: str) -> tuple[int, int, int, int] | None:
+    """解析 A1:Z27（兼容 - / , 分隔）。返回 (r1,c1,r2,c2) 已规整为 min/max；不匹配返回 None。"""
+    if not text or not text.strip():
+        return None
+    m = re.fullmatch(r"\s*([A-Za-z]+)(\d+)\s*[:\-，,]\s*([A-Za-z]+)(\d+)\s*", text.strip())
+    if not m:
+        return None
+    from openpyxl.utils import column_index_from_string  # type: ignore
+    c1 = column_index_from_string(m.group(1).upper())
+    r1 = int(m.group(2))
+    c2 = column_index_from_string(m.group(3).upper())
+    r2 = int(m.group(4))
+    return min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)
+
+
+def _parse_delete_targets(text: str, kind: str) -> tuple[list[dict], list[str]]:
+    """统一解析删除目标：``表号.右部``，分号分组；表号省略默认第 1 个。
+
+    右部两种形态自动判别：
+      - 序号：``1,3,5`` 或 ``1-5``（Word 只认这种；Excel 删行/列也用）；
+      - 单元格区域：``A1:A2,B3:B5``（仅 Excel，可多段，逗号分隔）。
+
+    返回 ``(groups [{sheet, idxs, cells}], 未识别片段)``，sheet 按 1-based。
+    """
+    groups: list[dict] = []
+    bad: list[str] = []
+    if not text or not text.strip():
+        return groups, ["空"]
+    for seg in re.split(r"[;；]", text.strip()):
+        if not seg.strip():
+            continue
+        if "." in seg:
+            left, right = seg.split(".", 1)
+            tbls, b1 = _parse_index_range(left)
+            if not tbls:
+                bad.append(left.strip() or seg)
+                continue
+            sheets = sorted(tbls)
+        else:
+            sheets = [1]
+            right = seg
+        right = right.strip()
+        is_cell = bool(re.search(r"[A-Za-z]", right))
+        if kind == "word" and is_cell:
+            bad.append(right)
+            continue
+        if is_cell:
+            cells: list[tuple] = []
+            for cseg in re.split(r"[,，]", right):
+                cseg = cseg.strip()
+                if not cseg:
+                    continue
+                cr = _parse_cell_range(cseg)
+                if cr is None:
+                    bad.append(cseg)
+                else:
+                    cells.append(cr)
+            for s in sheets:
+                groups.append({"sheet": s, "idxs": None, "cells": cells})
+        else:
+            idxs, b2 = _parse_index_range(right)
+            bad += [x for x in b2 if x != "空"]
+            for s in sheets:
+                groups.append({"sheet": s, "idxs": set(idxs), "cells": None})
+
+    merged: dict[int, dict] = {}
+    for g in groups:
+        m = merged.setdefault(g["sheet"], {"sheet": g["sheet"], "idxs": set(), "cells": []})
+        if g["idxs"] is not None:
+            m["idxs"].update(g["idxs"])
+        if g["cells"] is not None:
+            m["cells"].extend(g["cells"])
+    out = [{"sheet": s, "idxs": v["idxs"] or None, "cells": v["cells"] or None}
+           for s, v in sorted(merged.items())]
+    return out, bad
+
+
+def _unmerge_intersect_set(ws, axis: str, idxs: set[int]) -> int:
+    """解除与指定行/列相交的合并区域，返回解除个数。"""
+    removed = 0
+    for rng in list(ws.merged_cells.ranges):
+        hit = False
+        if axis == "rows" and any(rng.min_row <= i <= rng.max_row for i in idxs):
+            hit = True
+        if axis == "cols" and any(rng.min_col <= i <= rng.max_col for i in idxs):
+            hit = True
+        if hit:
+            ws.merged_cells.ranges.remove(rng)
+            removed += 1
+    return removed
+
+
+def _clear_excel_range(ws, r1: int, c1: int, r2: int, c2: int) -> int:
+    """清空矩形区域内的内容，行列与合并结构保留。返回清掉的单元格数。"""
+    n = 0
+    for r in range(r1, r2 + 1):
+        for c in range(c1, c2 + 1):
+            if ws.cell(r, c).value is not None:
+                ws.cell(r, c).value = None
+                n += 1
+    return n
+
+
+def _delete_excel(f: Path, groups: list[dict], axis: str, out: Path) -> dict:
+    from openpyxl import load_workbook  # type: ignore
+    wb = load_workbook(str(f))
+    unmerged = cleared = 0
+    nsheets = len(wb.worksheets)
+    for g in groups:
+        si = g["sheet"] - 1
+        if si < 0 or si >= nsheets:
+            raise ValueError(f"第 {g['sheet']} 个工作表不存在（共 {nsheets} 个）")
+        ws = wb.worksheets[si]
+        if g["cells"]:
+            for cr in g["cells"]:
+                cleared += _clear_excel_range(ws, *cr)
+        elif g["idxs"]:
+            if axis == "rows":
+                unmerged += _unmerge_intersect_set(ws, "rows", g["idxs"])
+                for i in sorted(g["idxs"], reverse=True):
+                    ws.delete_rows(i, 1)
+            else:
+                unmerged += _unmerge_intersect_set(ws, "cols", g["idxs"])
+                for i in sorted(g["idxs"], reverse=True):
+                    ws.delete_cols(i, 1)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    return {"out": str(out), "unmerged": unmerged, "cleared": cleared}
+
+
+def _backfill_excel(f: Path, out: Path) -> dict:
+    from openpyxl import load_workbook  # type: ignore
+    wb = load_workbook(str(f))
+    unmerged = filled = 0
+    for ws in wb.worksheets:
+        for rng in list(ws.merged_cells.ranges):
+            v = ws.cell(rng.min_row, rng.min_col).value
+            ws.unmerge_cells(str(rng))
+            unmerged += 1
+            for r in range(rng.min_row, rng.max_row + 1):
+                for c in range(rng.min_col, rng.max_col + 1):
+                    cell = ws.cell(r, c)
+                    if cell.value in (None, ""):
+                        cell.value = v
+                        filled += 1
+    out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    return {"out": str(out), "unmerged": unmerged, "filled": filled}
+
+
+def _backfill_docx(f: Path, out: Path) -> dict:
+    """Word 各表格合并格还原成规整二维表，多张表拼到同一个 Excel 工作表（表间空一行），导出 .xlsx。"""
+    from openpyxl import Workbook  # type: ignore
+    tables = _docx_tables(f)
+    if not tables:
+        raise ValueError("这份 Word 里没有可回填的表格")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "回填"
+    row = 1
+    total_rows = 0
+    for ti, rows in enumerate(tables):
+        if ti > 0:
+            row += 1  # 表与表之间空一行
+        for r in rows:
+            for ci, val in enumerate(r, start=1):
+                if val != "":
+                    ws.cell(row=row, column=ci, value=val)
+            row += 1
+            total_rows += 1
+    out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    return {"out": str(out), "tables": len(tables), "rows": total_rows}
+
+
+def _backfill_doc(f: Path, out: Path) -> dict:
+    suf = f.suffix.lower()
+    if suf == ".docx":
+        return _backfill_docx(f, out)
+    if suf in (".xlsx", ".xlsm"):
+        return _backfill_excel(f, out)
+    raise ValueError("回填支持 .docx（导出规整 Excel）和 .xlsx/.xlsm（就地解除合并）；.doc/.xls 请先另存为新格式")
+
+
+def _word_delete_cols_set(tbl, col_set: set[int]) -> int:
+    """按列序号集合删除表格列：同步 tblGrid 与每行 tc。返回删了几个 tc。"""
+    grid = tbl.find(_wqn("w:tblGrid"))
+    if grid is not None:
+        gcs = list(grid)
+        for ci in sorted(col_set, reverse=True):
+            if 1 <= ci <= len(gcs):
+                grid.remove(gcs[ci - 1])
+    removed = 0
+    for tr in tbl.findall(_wqn("w:tr")):
+        tcs = tr.findall(_wqn("w:tc"))
+        for ci in sorted(col_set, reverse=True):
+            if 1 <= ci <= len(tcs):
+                tr.remove(tcs[ci - 1])
+                removed += 1
+    return removed
+
+
+def _delete_word(f: Path, targets: list[dict], axis: str, out: Path) -> dict:
+    parts, root, raw = _docx_load(f)
+    body = root.find(_wqn("w:body"))
+    if body is None:
+        raise ValueError("docx 结构异常：找不到 body")
+    children = list(body)
+    tbls = [el for el in children if el.tag == _wqn("w:tbl")]
+    if not tbls:
+        raise ValueError("这份 Word 里没有表格")
+    removed = 0
+    for tg in targets:
+        idx = tg["tbl"] - 1
+        if idx < 0 or idx >= len(tbls):
+            raise ValueError(f"第 {tg['tbl']} 个表格不存在（共 {len(tbls)} 张）")
+        tbl = tbls[idx]
+        idxs = tg["idxs"]
+        if axis == "rows":
+            trs = tbl.findall(_wqn("w:tr"))
+            for i in sorted(idxs, reverse=True):
+                if 1 <= i <= len(trs):
+                    tbl.remove(trs[i - 1])
+                    removed += 1
+        else:
+            removed += _word_delete_cols_set(tbl, idxs)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _docx_save(out, parts, root, raw)
+    return {"out": str(out), "removed": removed}
+
+
+def _delete_doc(f: Path, axis: str, target_text: str, out: Path) -> dict:
+    ext = f.suffix.lower()
+    kind = "word" if ext == ".docx" else "excel"
+    groups, bad = _parse_delete_targets(target_text, kind)
+    if not groups:
+        die("要删除的表/行/列/区域不能为空")
+    if ext == ".docx":
+        targets = [{"tbl": g["sheet"], "idxs": g["idxs"] or set()} for g in groups]
+        res = _delete_word(f, targets, axis, out)
+        res["bad"] = bad
+        return res
+    if ext in (".xlsx", ".xls", ".csv"):
+        res = _delete_excel(f, groups, axis, out)
+        res["bad"] = bad
+        return res
+    raise ValueError("只支持 .docx / .xlsx / .xls / .csv 的内容删除")
+
+
+def cmd_backfill(args) -> None:
+    f = Path(str(args.file).strip().strip('"')).expanduser().resolve()
+    if not f.is_file():
+        die(f"找不着这个文件：{f}")
+    out = Path(str(getattr(args, "out", "") or "").strip()) if getattr(args, "out", "") else None
+    if out is None:
+        out = f.with_name(f.stem + "_回填.xlsx")
+    res = _backfill_doc(f, out)
+    print(f"  已生成副本：{res['out']}（原件保留）")
+    if "tables" in res:
+        print(f"  共 {res['tables']} 张表、{res['rows']} 行，已拼成规整二维表")
+    else:
+        print(f"  解除 {res['unmerged']} 处合并，补齐 {res['filled']} 个格子")
+
+
+def cmd_delete(args) -> None:
+    action = getattr(args, "action", "trash")
+    if action == "trash":
+        dry_run = bool(getattr(args, "dry_run", False))
+        paths = [Path(str(x).strip().strip('"')) for x in getattr(args, "files", [])]
+        res = _trash_items(paths, dry_run=dry_run)
+        dry = dry_run
+        for it in res["items"]:
+            if it["ok"]:
+                tag = "预览" if dry else "已删"
+                if it["is_dir"]:
+                    print(f"  [{tag}文件夹] {it['name']}（{it['files']} 个文件，"
+                          f"{it['bytes']/1024:.1f} KB）")
+                else:
+                    print(f"  [{tag}文件] {it['name']}")
+            else:
+                print(f"  [跳过] {it['name']}：{it['msg']}")
+        verb = "预览" if dry else "删除"
+        print(f"  完成：{verb} {res['deleted'] if not dry else sum(i['ok'] for i in res['items'])} 项，"
+              f"跳过 {res['skipped']} 项（均可在回收站还原）")
+    elif action == "doc":
+        f = Path(str(args.file).strip().strip('"')).expanduser().resolve()
+        if not f.is_file():
+            die(f"找不着这个文件：{f}")
+        out = Path(str(getattr(args, "out", "") or "").strip()) if getattr(args, "out", "") else None
+        if out is None:
+            out = f.with_name(f.stem + "_已删除" + f.suffix)
+        target = str(getattr(args, "target", "") or "").strip()
+        if not target:
+            part = str(getattr(args, "part", "body") or "")
+            m = re.fullmatch(r"table:(\d+)", part.strip())
+            tbl = m.group(1) if m else ""
+            rng = str(getattr(args, "range", "") or "").strip()
+            cell = str(getattr(args, "cell", "") or "").strip()
+            n = int(getattr(args, "count", 0) or 0)
+            if n > 0 and not rng:
+                rng = f"1-{n}"
+            if cell:
+                target = f"{tbl}.{cell}" if tbl else cell
+            elif rng:
+                target = f"{tbl}.{rng}" if tbl else rng
+        res = _delete_doc(f, getattr(args, "axis", "rows"), target, out)
+        print(f"  已生成副本：{res['out']}（原件保留未动）")
+        if res.get("bad"):
+            warn(f"这些序号没识别出来：{', '.join(res['bad'])}")
+        if res.get("unmerged"):
+            print(f"  其中解除了 {res['unmerged']} 处合并单元格")
+        if res.get("cleared"):
+            print(f"  清空了 {res['cleared']} 个单元格的内容")
+    else:
+        die(f"未知的删除动作：{action}")
+
+
+def cmd_clean(args) -> None:
+    """清理维护：空文件夹 / 临时残留，全部进回收站可还原。"""
+    root = Path(str(args.path).strip().strip('"')).expanduser().resolve()
+    if not root.exists() or not root.is_dir():
+        die(f"不是文件夹：{root}")
+    what = {w.strip() for w in (getattr(args, "what", "") or "junk,empty").split(",") if w.strip()}
+    include_junk = "junk" in what
+    include_empty = "empty" in what
+    if not include_junk and not include_empty:
+        die("至少勾选一类要清理：junk（临时残留）或 empty（空文件夹）")
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    coll = _collect_cleanup(root, include_junk, include_empty)
+    targets: list[Path] = list(coll["junk_files"]) + list(coll["empty_dirs"])
+
+    if dry_run:
+        for f in coll["junk_files"]:
+            print(f"  [预览残留] {f.name}")
+        for d in coll["empty_dirs"]:
+            print(f"  [预览空文件夹] {d.relative_to(root)}")
+        print(f"  完成：预览 {len(targets)} 项（确认后才会进回收站，可还原）")
+        return
+
+    res = _trash_items(targets, dry_run=False)
+    for it in res["items"]:
+        if it["ok"]:
+            kind = "文件夹" if it["is_dir"] else "残留"
+            print(f"  [已清{kind}] {it['name']}")
+        else:
+            print(f"  [跳过] {it['name']}：{it['msg']}")
+    print(f"  完成：清理 {res['deleted']} 项，跳过 {res['skipped']} 项（均可在回收站还原）")
+
+
+
+# ============================================================
+# 校对结果一键替换：把「建议」直接落回文件
+# ============================================================
+_PR_PUNCT_MAP = {",": "，", ".": "。", ";": "；", ":": "：", "?": "？", "!": "！",
+                 "(": "（", ")": "）"}
+_PR_PUNCT_BACK = {v: k for k, v in _PR_PUNCT_MAP.items()}
+
+
+def _renumber(text: str, want: int) -> "str | None":
+    """把一段开头的序号换成 want，其余原样。改不了就返回 None。"""
+    m = re.match(r"^(\s*)(\d+)(\s*[.、．)）]\s*)", text or "")
+    if not m or int(m.group(2)) == want:
+        return None
+    return f"{m.group(1)}{want}{m.group(3)}{text[m.end():]}"
+
+
+def _seq_rest_rep(arr: list, i: int, want: int) -> "list | None":
+    """从第 i 条起，把这一节的序号重排成 want、want+1……
+
+    跳号这种情况压根不该只改一条：把 4 改成 3 之后，后面的 5 6 7 全对不上了。
+    要么整节顺下来，要么就是漏写了一条内容、一条都别动。
+    """
+    reps = []
+    k = i
+    while k < len(arr):
+        _pos, code, text, boundary, aloc = arr[k]
+        if k > i and (boundary or code == 1):
+            break
+        reps.append({"loc": aloc or {}, "want": want, "old": text})
+        want += 1
+        k += 1
+    return reps or None
+
+
+# 注意：别叫 _CN_DIG，上面 _cn_num 用的那个是 {汉字: 数字} 的字典，同名会被这行字符串盖掉
+_CN_DIGIT_STR = "零一二三四五六七八九"
+
+
+def _int_cn(n: int) -> str:
+    """1..99 转中文数字：够正文序号用，再大就退回阿拉伯数字。"""
+    if n <= 0 or n >= 100:
+        return str(n)
+    if n < 10:
+        return _CN_DIGIT_STR[n]
+    if n == 10:
+        return "十"
+    if n < 20:
+        return "十" + _CN_DIGIT_STR[n % 10]
+    return _CN_DIGIT_STR[n // 10] + "十" + (_CN_DIGIT_STR[n % 10] if n % 10 else "")
+
+
+def _seq_head(text: str):
+    """拆出开头的序号：返回 (前缀空格, 风格, 分隔符, 后面剩下的字)；不是序号返回 None。"""
+    m = re.match(r"^(\s*)([一二三四五六七八九十]+)(\s*[、.．])(.*)$", text or "", re.S)
+    if m:
+        return (m.group(1), "cn", m.group(3), m.group(4), m)
+    m = re.match(r"^(\s*)(\d+)(\s*[.、．)）])(.*)$", text or "", re.S)
+    if m:
+        return (m.group(1), "ar", m.group(3), m.group(4), m)
+    if re.fullmatch(r"\s*\d+\s*", text or ""):
+        m = re.match(r"^(\s*)(\d+)(\s*)$", text)
+        return (m.group(1), "ar", "", "", m)
+    return None
+
+
+def _seq_make(text: str, want: int) -> "str | None":
+    """把一段开头的序号改成 want；不是序号或本来就对，返回 None。"""
+    h = _seq_head(text)
+    if not h:
+        return None
+    pre, style, sep, tail, m = h
+    body = _int_cn(want) if style == "cn" else str(want)
+    new = f"{pre}{body}{sep}{tail}"
+    return new if new != text else None
+
+
+_PR_SEQ_HEADER = re.compile(r"^(序号|编号|序|No\.?|no\.?|#|项次|条号)$")
+
+
+def _seq_pick_col(rows: list, header: "list | None" = None) -> "tuple[int, int] | None":
+    """在若干行里挑序号列：先看表头有没有「序号/编号」，没有就认第一列。
+
+    返回 (列下标, 数据起始行)。挑不出来返回 None。
+    """
+    if not rows:
+        return None
+    if header:
+        for ci, cell in enumerate(header):
+            t = _strip_ind(str(cell or "")).strip()
+            if _PR_SEQ_HEADER.match(t):
+                return (ci, 1)
+    first = [str(r[0] or "") if len(r) > 0 else "" for r in rows]
+    hits = sum(1 for t in first if _seq_head(t))
+    if hits >= 3 and hits >= len(first) * 0.6:
+        return (0, 0)
+    return None
+
+
+def seq_renumber_file(path: Path, table: int = 0, out: "Path | None" = None) -> dict:
+    """把表格里的序号列重排成 1、2、3…
+
+    只动序号那一段，别的字、格式都不碰。table=0 表示整份文件里能认出来的表都顺一遍，
+    table=k 只顺第 k 张表（1 起）。产物是新的一份，原件不动。
+    """
+    path = Path(path)
+    ext = path.suffix.lower()
+    if out is None:
+        out = path.with_name(path.stem + _on("（已排序号）", " (renumbered)") + path.suffix)
+    done = []          # [{"where": "第 1 张表", "rows": 12}]
+
+    if ext in (".docx", ".docm", ".dotx", ".dotm"):
+        try:
+            import docx  # noqa: F401
+        except Exception as exc:
+            raise RuntimeError(f"读 Word 需要 python-docx：{exc}")
+        import docx
+        doc = docx.Document(str(path))
+        for ti, tb in enumerate(doc.tables, 1):
+            if table and ti != table:
+                continue
+            rows = [[c.text for c in r.cells] for r in tb.rows]
+            if len(rows) < 3:
+                continue
+            head = rows[0] if any(_PR_SEQ_HEADER.match(_strip_ind(str(x or "")).strip()) for x in rows[0]) else None
+            pick = _seq_pick_col(rows, head)
+            if not pick:
+                continue
+            ci, start = pick
+            n, changed = 0, 0
+            for ri in range(start, len(tb.rows)):
+                cells = tb.rows[ri].cells
+                if ci >= len(cells):
+                    break
+                cell = cells[ci]
+                old = cell.text
+                if not _seq_head(old):
+                    if n:          # 序号列断在这里，这一块就到头
+                        break
+                    continue
+                want = n + 1
+                new = _seq_make(old, want)
+                n += 1
+                if new is None:
+                    continue
+                # 写回：格式跟原来那段走——第一个 run 留着格式，其余清空
+                ps = cell.paragraphs
+                if not ps:
+                    continue
+                para = ps[0]
+                for extra in ps[1:]:
+                    extra._element.getparent().remove(extra._element)
+                runs = para.runs
+                if runs:
+                    runs[0].text = new
+                    for r in runs[1:]:
+                        r.text = ""
+                else:
+                    para.add_run(new)
+                changed += 1
+            if changed:
+                done.append({"where": f"第 {ti} 张表", "rows": changed})
+        if not done:
+            raise RuntimeError("没认出序号列：表头要有「序号/编号」，或者第一列本身就是 1、2、3 这样的号")
+        doc.save(str(out))
+        return {"ok": True, "out": str(out), "tables": done,
+                "changed": sum(d["rows"] for d in done)}
+
+    if ext in (".xlsx", ".xlsm", ".xltx", ".xltm"):
+        try:
+            import openpyxl
+        except Exception as exc:
+            raise RuntimeError(f"读表格需要 openpyxl：{exc}")
+        wb = openpyxl.load_workbook(str(path), keep_vba=ext == ".xlsm")
+        for si, ws in enumerate(wb.worksheets, 1):
+            if table and si != table:
+                continue
+            maxr = ws.max_row or 0
+            maxc = min(ws.max_column or 0, 12)
+            if maxr < 3 or maxc < 1:
+                continue
+            head = None
+            for ci in range(1, maxc + 1):
+                t = _strip_ind(str(ws.cell(1, ci).value or "")).strip()
+                if _PR_SEQ_HEADER.match(t):
+                    head = (ci, 2)
+                    break
+            if head is None:
+                first = [ws.cell(r, 1).value for r in range(1, maxr + 1)]
+                hits = sum(1 for v in first if _seq_head(str(v if v is not None else "")))
+                if hits >= 3 and hits >= len(first) * 0.6:
+                    head = (1, 1)
+            if head is None:
+                continue
+            ci, start = head
+            n, changed = 0, 0
+            for r in range(start, maxr + 1):
+                cell = ws.cell(r, ci)
+                v = cell.value
+                old = str(v if v is not None else "")
+                if not _seq_head(old):
+                    if n:
+                        break
+                    continue
+                want = n + 1
+                n += 1
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    if int(v) != want:
+                        cell.value = want
+                        changed += 1
+                    continue
+                new = _seq_make(old, want)
+                if new is None:
+                    continue
+                cell.value = new
+                changed += 1
+            if changed:
+                done.append({"where": f"{ws.title}", "rows": changed})
+        if not done:
+            raise RuntimeError("没认出序号列：表头要有「序号/编号」，或者第一列本身就是 1、2、3 这样的号")
+        wb.save(str(out))
+        return {"ok": True, "out": str(out), "tables": done,
+                "changed": sum(d["rows"] for d in done)}
+
+    raise RuntimeError(f"这个格式暂时不支持排序号：{ext or path.name}（支持 Word 和 Excel）")
+
+
+def _pr_fix_value(it: dict) -> "str | None":
+    """这条问题能自动改成的样子；None 表示不知道填什么，只能人来看。
+
+    「序号问题」的 fix 字段存的是一句说明（这一节从这条起顺成连续的号），
+    不是替换值——按它整段换掉会毁掉原文，所以这里一律不给。
+    """
+    if it.get("kind") == "seq":
+        return None
+    if it.get("fix"):
+        return it["fix"]
+    """这条问题能自动改成什么；改不了（日期、序号、负数）就返回 None。"""
+    kind, text = it.get("kind"), it.get("text") or ""
+    if not text:
+        return None
+    if kind == "punct":
+        ctx = it.get("ctx") or ""
+        table = _PR_PUNCT_MAP if _has_cjk(ctx) else _PR_PUNCT_BACK
+        new = "".join(table.get(ch, ch) for ch in text)
+        return new if new and new != text else None
+    if kind == "typo":
+        return _TYPO.get(text)
+    if kind == "unit" and text == "％":
+        return "%"
+    return None
+    return None
+
+
+def _pr_apply_patch(cur: str, old: str, new: str) -> str:
+    """把「用户看到的 old」改成「他改成的 new」，落到这一段当前文字 cur 上。
+
+    用户手改的那一段，落盘时可能已经被前面的自动修复动过，所以不能直接赋值，
+    得把 old→new 的差异段一个个挪到 cur 上。
+    """
+    if cur == old:
+        return new
+    if not old:
+        return new or cur
+    # 这段还是原样（最常见）：整段照换，别走逐段差异——对「删一个空格」这种改动，
+    # 按字符找差异会删到整段里第一个空格，改到别处去
+    if old in cur:
+        return cur.replace(old, new, 1)
+    sm = difflib.SequenceMatcher(None, old, new)
+    res = cur
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        o, n2 = old[i1:i2], new[j1:j2]
+        pre = old[max(0, i1 - 12):i1]
+        post = old[i2:i2 + 12]
+        pat = pre + o + post
+        if pat and pat in res:
+            k = res.find(pat)
+            res = res[:k + len(pre)] + n2 + res[k + len(pre) + len(o):]
+            continue
+        if o and o in res:
+            res = res.replace(o, n2, 1)
+            continue
+        if pre and pre in res:
+            k = res.find(pre) + len(pre)
+            res = res[:k] + n2 + res[k:]
+        elif post and post in res:
+            k = res.find(post)
+            res = res[:k] + n2 + res[k:]
+    return res
+
+
+def _pr_keepfmt(chunk: str, old: str, new: str) -> str:
+    """按原文的 run 切分把 old 改成 new，一个 run 的格式（加粗/斜体/字体/字号）都不动。
+
+    段落里每个 <w:t> 就是一个格式块。改动落在哪个 run 上，就只改那个 run 的文字，
+    rPr 原样保留；跨 run 的改动会拆到各自 run 上，而不是整段重写成一种格式。
+    """
+    from xml.sax.saxutils import escape as _esc, unescape as _unesc
+    # 注意：不能写成 <w:t([^>]*)>，那样 <w:tbl>/<w:tc> 也会被当成 <w:t> 的文本，
+    # 整块表格 XML 会被当文字转义掉，生成的文件直接打不开
+    ms = list(re.finditer(r"<w:t(\s[^>]*)?>(.*?)</w:t>", chunk, flags=re.S))
+    if not ms:
+        return chunk
+    texts, bounds, pos = [], [], 0
+    for m in ms:
+        t = _unesc(m.group(2))
+        texts.append(t)
+        bounds.append((pos, pos + len(t)))
+        pos += len(t)
+    cur = "".join(texts)
+    target = new if cur == old else _pr_apply_patch(cur, old, new)
+    if target == cur:
+        return chunk
+    sm = difflib.SequenceMatcher(None, cur, target, autojunk=False)
+    dels: list[tuple[int, int]] = []
+    ins: list[tuple[int, str]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if i2 > i1:
+            dels.append((i1, i2))
+        if j2 > j1:
+            ins.append((i1, target[j1:j2]))
+    ins.sort(key=lambda x: -x[0])
+    out = []
+    for k, (a, b) in enumerate(bounds):
+        keep = [cur[o] for o in range(a, b)
+                if not any(s0 <= o < e0 for s0, e0 in dels)]
+        seg = "".join(keep)
+        for i1, t in ins:
+            if a <= i1 <= b:
+                gone = sum(1 for o in range(a, min(i1, b))
+                           if any(s0 <= o < e0 for s0, e0 in dels))
+                rel = max(0, min(len(seg), (i1 - a) - gone))
+                seg = seg[:rel] + t + seg[rel:]
+        out.append(seg)
+    idx = [-1]
+
+    def put(m: "re.Match") -> str:
+        idx[0] += 1
+        attr = m.group(1) or ""
+        txt = out[idx[0]] if idx[0] < len(out) else m.group(2)
+        if txt != txt.strip() and "xml:space" not in attr:
+            attr = attr + ' xml:space="preserve"'
+        return f"<w:t{attr}>{_esc(txt)}</w:t>"
+
+    return re.sub(r"<w:t(\s[^>]*)?>(.*?)</w:t>", put, chunk, flags=re.S)
+
+
+def _pr_replace_chunk(chunk: str, old: str, new: str) -> str:
+    """在一个段落块里把 old 换成 new。整体走 run 级改写，格式跟着原文走。"""
+    if not old:
+        return chunk
+    if old not in _chunk_text(chunk):
+        return chunk
+    return _pr_keepfmt(chunk, old, new)
+
+
+def _pr_fix_target_text(t: str, fx: dict) -> "str | None":
+    """一条修正在某段（或某格）文本上的目标文字；改不了返回 None。"""
+    if "want" in fx:
+        return _renumber(t, fx["want"])
+    if fx.get("pair"):
+        r2 = _pair_fix_rep(t)
+        return r2["new"] if r2 else None
+    if fx.get("custom"):
+        cu = fx["custom"]
+        nv = _pr_apply_patch(t, cu.get("old", ""), cu.get("new", ""))
+        return nv if nv != t else None
+    old, new = fx.get("old"), fx.get("new")
+    if old and new and old in t:
+        return t.replace(old, new, 1)
+    return None
+
+
+def seq_plan(path: Path, table: int = 0) -> dict:
+    """只算不写：这张表按行序该顺成什么号，让界面直接改预览。
+
+    定位跟落盘走同一套 XML 走法（段落/表格行混编的全局行号），
+    点「完成」时按这里的行号原样写回去，所以不会顺错行。
+    """
+    path = Path(path)
+    ext = path.suffix.lower()
+    if ext not in (".docx", ".docm", ".dotx", ".dotm"):
+        raise RuntimeError(_on(
+            "结果面板里的一键重排目前只管 Word；Excel 请点条目逐条改，"
+            "或者在「校对」页外先用一次独立的排序号",
+            "In-panel renumbering supports Word only; edit Excel rows one by one."))
+    with zipfile.ZipFile(path) as z:
+        xml = z.read("word/document.xml").decode("utf-8", "ignore")
+    _h, chunks, _t = _docx_pieces(xml)
+    n = 0
+    ti = 0
+    tables = []
+    for ch in chunks:
+        if "<w:tbl" not in ch:
+            n += 1
+            continue
+        ti += 1
+        rows = re.findall(r"<w:tr\b[^>]*>[\s\S]*?</w:tr>", ch)
+        texts, starts, conts = [], [], []
+        for row in rows:
+            n += 1
+            starts.append(n)
+            cells = re.findall(r"<w:tc\b[^>]*>[\s\S]*?</w:tc>", row)
+            texts.append([_chunk_text(c).strip() for c in cells])
+            # 纵向合并的续行：这一行没有自己的格子内容，不能算一个号
+            conts.append([bool(re.search(r"<w:vMerge\b(?![^>]*w:val=\"restart\")", c))
+                          for c in cells])
+        if table and ti != table:
+            continue
+        if len(texts) < 3:
+            continue
+        head = texts[0] if any(_PR_SEQ_HEADER.match(x) for x in texts[0]) else None
+        pick = _seq_pick_col(texts, head)
+        if not pick:
+            continue
+        ci, start = pick
+        k, out_rows = 0, []
+        for ri in range(start, len(texts)):
+            row = texts[ri]
+            if ci >= len(row):
+                break
+            if conts[ri] and ci < len(conts[ri]) and conts[ri][ci]:
+                continue                     # 合并过来的格子：跟着上面那条走，不另编号
+            old = row[ci]
+            if not _seq_head(old):
+                if k:
+                    break
+                continue
+            k += 1
+            new = _seq_make(old, k)
+            if not new:
+                continue
+            out_rows.append({"para": starts[ri], "row": ri + 1, "col": ci,
+                             "old": old, "new": new})
+        if out_rows:
+            tables.append({"table": ti, "rows": out_rows})
+    if not tables:
+        raise RuntimeError(_on("这张表没认出序号列，或者序号本来就顺好了",
+                               "No numbering column found, or it is already in order."))
+    return {"ok": True, "tables": tables,
+            "changed": sum(len(t["rows"]) for t in tables)}
+
+
+def _pr_fix_row(row_xml: str, fixes: list[dict], para_no: int) -> tuple[str, int]:
+    """表格里的问题落到具体那一格：逐格试，只动改得动的那格。"""
+    cells = re.findall(r"<w:tc\b[^>]*>[\s\S]*?</w:tc>", row_xml)
+    if not cells:
+        return row_xml, 0
+    out = row_xml
+    done = 0
+    # 整表顺号：按列号定点换，只认原样还在的那一格，别的一概不动
+    for fx in fixes:
+        sq = fx.get("seq")
+        if not sq:
+            continue
+        if (fx.get("loc") or {}).get("para") != para_no:
+            continue
+        ci = sq.get("col")
+        cell = cells[ci] if isinstance(ci, int) and 0 <= ci < len(cells) else None
+        t = _chunk_text(cell) if cell is not None else None
+        if t != sq.get("old"):
+            # 列号对不上（合并格、空列）：整行里找文字正好是原来那个号的那一格
+            cell, t = None, None
+            for c2 in cells:
+                if _chunk_text(c2) == sq.get("old"):
+                    cell, t = c2, _chunk_text(c2)
+                    break
+            if cell is None:
+                continue
+            ci = cells.index(cell)
+        nc = _pr_keepfmt(cell, t, sq["new"])
+        if nc == cell:
+            continue
+        out = out.replace(cell, nc, 1)
+        cells[ci] = nc
+        done += 1
+    for cell in cells:
+        t = _chunk_text(cell)
+        if not t:
+            continue
+        for fx in fixes:
+            if (fx.get("loc") or {}).get("para") != para_no:
+                continue
+            nv = _pr_fix_target_text(t, fx)
+            if not nv or nv == t:
+                continue
+            nc = _pr_keepfmt(cell, t, nv)
+            if nc == cell:
+                continue
+            out = out.replace(cell, nc, 1)
+            cell, t = nc, nv
+            done += 1
+    return out, done
+
+
+def _pr_fix_word(src: Path, out: Path, fixes: list[dict]) -> tuple[int, int]:
+    with zipfile.ZipFile(src) as z:
+        blobs = {n: z.read(n) for n in z.namelist()}
+    if "word/document.xml" not in blobs:
+        raise RuntimeError("不是有效的 .docx")
+    xml = blobs["word/document.xml"].decode("utf-8", "ignore")
+    head, chunks, tail = _docx_pieces(xml)
+    done = 0
+    n = 0
+    for i, ch in enumerate(chunks):
+        if "<w:tbl" in ch:
+            # 表格里一行算一行，跟校对时给的「表格 第 N 行」对得上；
+            # 按行在原块里的位置拼回去，不能拿字符串 replace ——
+            # 两行内容长得一样时（比如都是「6」加两个空单元格），
+            # replace 会改到上一行去，序号就对调了
+            parts, last = [], 0
+            for m in re.finditer(r"<w:tr\b[^>]*>[\s\S]*?</w:tr>", ch):
+                n += 1
+                newrow, d = _pr_fix_row(m.group(0), fixes, n)
+                parts.append(ch[last:m.start()])
+                parts.append(newrow if d else m.group(0))
+                last = m.end()
+                if d:
+                    done += d
+            parts.append(ch[last:])
+            chunks[i] = "".join(parts)
+            continue
+        n += 1
+        for fx in fixes:
+            if (fx.get("loc") or {}).get("para") != n:
+                continue
+            before = ch
+            if "want" in fx:
+                t = _chunk_text(ch)
+                nv = _renumber(t, fx["want"])
+                if nv:
+                    ch = _pr_replace_chunk(ch, t, nv)
+            elif fx.get("pair"):
+                t = _chunk_text(ch)
+                r2 = _pair_fix_rep(t)
+                if r2:
+                    ch = _pr_replace_chunk(ch, r2["old"], r2["new"])
+            elif fx.get("custom"):
+                cu = fx["custom"]
+                cur = _chunk_text(ch)
+                nv = _pr_apply_patch(cur, cu.get("old", ""), cu.get("new", ""))
+                if nv != cur:
+                    ch = _pr_replace_chunk(ch, cur, nv)
+            elif fx.get("old") and fx.get("new"):
+                ch = _pr_replace_chunk(ch, fx["old"], fx["new"])
+            if ch != before:
+                done += 1
+        chunks[i] = ch
+    blobs["word/document.xml"] = (head + "".join(chunks) + tail).encode("utf-8")
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
+        for name, data in blobs.items():
+            zo.writestr(name, data)
+    return done, n
+
+
+def _pr_fix_excel(src: Path, out: Path, fixes: list[dict]) -> tuple[int, int]:
+    import openpyxl
+    wb = openpyxl.load_workbook(src)
+    done = 0
+    for fx in fixes:
+        loc = fx.get("loc") or {}
+        sheet, cell = loc.get("sheet"), loc.get("cell")
+        if not (sheet and cell) or sheet not in wb.sheetnames:
+            continue
+        c = wb[sheet][cell]
+        v = c.value
+        if not isinstance(v, str):
+            continue
+        if "want" in fx:
+            nv = _renumber(v, fx["want"])
+            if nv:
+                c.value = nv
+                done += 1
+        elif fx.get("pair"):
+            r2 = _pair_fix_rep(v)
+            if r2:
+                c.value = r2["new"]
+                done += 1
+        elif fx.get("custom"):
+            cu = fx["custom"]
+            nv = _pr_apply_patch(v, cu.get("old", ""), cu.get("new", ""))
+            if nv != v:
+                c.value = nv
+                done += 1
+        elif fx.get("old") and fx.get("new") and fx["old"] in v:
+            c.value = v.replace(fx["old"], fx["new"])
+            done += 1
+    wb.save(out)
+    wb.close()
+    return done, len(fixes)
+
+
+def _pr_fix_text(src: Path, out: Path, fixes: list[dict]) -> tuple[int, int]:
+    txt, enc = read_text_auto(src)
+    lines = txt.split("\n")
+    done = 0
+    for fx in fixes:
+        ln = (fx.get("loc") or {}).get("line")
+        if not isinstance(ln, int) or not (1 <= ln <= len(lines)):
+            continue
+        cur = lines[ln - 1]
+        if "want" in fx:
+            nv = _renumber(cur, fx["want"])
+            if nv:
+                lines[ln - 1] = nv
+                done += 1
+        elif fx.get("pair"):
+            r2 = _pair_fix_rep(cur)
+            if r2:
+                lines[ln - 1] = r2["new"]
+                done += 1
+        elif fx.get("custom"):
+            cu = fx["custom"]
+            nv = _pr_apply_patch(cur, cu.get("old", ""), cu.get("new", ""))
+            if nv != cur:
+                lines[ln - 1] = nv
+                done += 1
+        elif fx.get("old") and fx.get("new") and fx["old"] in cur:
+            lines[ln - 1] = cur.replace(fx["old"], fx["new"])
+            done += 1
+    out.write_text("\n".join(lines), encoding=enc or "utf-8")
+    return done, len(fixes)
+
+
+def proofread_fix(src: Path, out: Path, picks: "list[int] | None" = None,
+                  checks: "set[str] | None" = None,
+                  expect_total: "int | None" = None,
+                  customs: "dict | None" = None,
+                  seq: "list | None" = None) -> dict:
+    """重跑一遍校对，把能自动改的替换进文件。
+
+    picks=None 表示全改；返回改了哪些、跳过了哪些（跳过的会说明原因）。
+    """
+    src = Path(src)
+    kind = _cmp_kind(src)
+    if kind not in ("word", "excel", "text"):
+        raise RuntimeError("这类文件暂时不能自动替换")
+    checks = checks or {"punct", "seq", "space", "blank", "case", "date", "neg",
+                        "missing", "consist", "unit", "pair", "typo"}
+    with _tmp_cm("ftfx_") as td:
+        tmpd = Path(td)
+        real = _cmp_prepare(src, "word" if kind == "word" else "excel", tmpd) \
+            if kind in ("word", "excel") else src
+        issues = _proofread_file(real, kind, tmpd, checks)
+    drift = False
+    if expect_total is not None and len(issues) != int(expect_total):
+        # 重跑出来的条数和面板上的不一样（文件扫完后又被动过，或者两次勾的检查项不同）。
+        # 这里不硬拦：下面每条都按「位置 + 原文」核对，对不上的跳过，不会改错地方。
+        drift = True
+    cu_map = {}
+    for k, v in (customs or {}).items():
+        try:
+            cu_map[int(k)] = v
+        except (TypeError, ValueError):
+            continue
+    def _span(loc):
+        loc = loc or {}
+        if kind == "word":
+            return ("p", loc.get("para"))
+        if kind == "excel":
+            return ("c", loc.get("sheet"), loc.get("cell") or loc.get("row") or loc.get("rn"))
+        if kind == "text":
+            return ("l", loc.get("line"))
+        return None
+
+    cu_spans = set()
+    for idx, cu in cu_map.items():
+        if 0 <= idx < len(issues):
+            sp = _span(issues[idx].get("loc"))
+            if sp:
+                cu_spans.add(sp)
+    order = list(enumerate(issues))
+    if picks is not None:
+        keep = set(picks)
+        order = [(i, it) for i, it in order if i in keep]
+    fixes: list[dict] = []
+    skipped: list[dict] = []
+    for idx, it in order:
+        cu = cu_map.get(idx)
+        if cu and cu.get("new") is not None:
+            # 用户在右边手工改过：这条按他改的落，不再套自动改法
+            fixes.append({"loc": it.get("loc") or {}, "custom": cu,
+                          "pos": it["pos"], "old": cu.get("old", ""),
+                          "new": cu.get("new", "")})
+            continue
+        reps = it.get("reps")
+        if reps:
+            for r in reps:
+                fixes.append({"loc": r.get("loc") or {}, "want": r["want"],
+                              "pos": it["pos"]})
+            continue
+        rep = it.get("rep") or {}
+        if rep.get("close"):
+            # 括号补右：落盘时按那一段当时的文字重新算补在哪，不怕前面刚改过
+            fixes.append({"loc": it.get("loc") or {}, "pair": rep["close"],
+                          "pos": it["pos"]})
+            continue
+        new = _pr_fix_value(it)
+        if not new:
+            skipped.append({"pos": it["pos"], "text": it["text"],
+                            "why": "这条得人工判断，没有确定改法"})
+            continue
+        fixes.append({"loc": it.get("loc") or {}, "old": it["text"], "new": new,
+                      "pos": it["pos"]})
+    # 界面上「一键重排序号」只改了预览：按表行号把新号原样写回去，
+    # 跟逐条改出来的结果走同一条落盘通道，格式照旧
+    if kind == "word":
+        for sp in (seq or []):
+            for r in (sp.get("rows") or []):
+                try:
+                    para = int(r.get("para"))
+                    col = int(r.get("col") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not r.get("old") or r.get("new") in (None, ""):
+                    continue
+                fixes.append({"loc": {"para": para},
+                              "seq": {"old": r["old"], "new": r["new"], "col": col},
+                              "pos": _on("序号", "numbering")})
+    if not fixes:
+        # 一条都没挑也没关系：点了「完成」就照样给一份副本，内容与原样一致，
+        # 免得用户以为「没改动 = 出不了文件」
+        out = Path(out)
+        try:
+            if out.resolve() != src.resolve():
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(str(real if real.exists() else src), str(out))
+        except PermissionError:
+            raise RuntimeError(_on(
+                f"写不进去：{out} 这个地方不让写——原文件多半正开着 Word/WPS，"
+                f"或者这个文件夹是只读的。先关掉文档，或者换到别的目录再点「完成」。",
+                f"Cannot write {out}: the file is probably open in Word/WPS, "
+                f"or the folder is read-only."))
+        return {"done": 0, "total": 0, "skipped": skipped, "out": str(out),
+                "note": "", "drift": drift, "applied": []}
+    # 手改的先行：它的 old 是用户看到的原样，趁整段还没被自动改法动过先落，
+    # 同段其余自动改法随后再试，已经在里面改过的自然就跳过了，不会改歪
+    fixes.sort(key=lambda f: 0 if f.get("custom") else 1)
+    out = Path(out)
+    if out.resolve() != src.resolve():
+        out.parent.mkdir(parents=True, exist_ok=True)
+    base = real if real.exists() else src
+    # 先写临时文件再换过去：目标正被 Word/WPS 打开时不会写坏半个文件
+    tmpw = out.with_name(f".ftfix_{os.getpid()}{out.suffix}")
+    try:
+        if kind == "word":
+            done, total = _pr_fix_word(base, tmpw, fixes)
+        elif kind == "excel":
+            done, total = _pr_fix_excel(base, tmpw, fixes)
+        else:
+            done, total = _pr_fix_text(base, tmpw, fixes)
+    except PermissionError:
+        # 报的是临时文件名，用户看不懂；换成他真正要写的那个文件
+        try:
+            tmpw.unlink()
+        except Exception:
+            pass
+        raise RuntimeError(_on(
+            f"写不进去：{out} 这个地方不让写——原文件多半正开着 Word/WPS，"
+            f"或者这个文件夹是只读的。先关掉文档，或者换到别的目录再点「完成」。",
+            f"Cannot write {out}: the file is probably open in Word/WPS, "
+            f"or the folder is read-only."))
+    note = ""
+    try:
+        os.replace(tmpw, out)
+    except PermissionError:
+        # 目标被占用（多半开着 Word）或者目录不让写：换个名字，东西别丢
+        alt = out.with_name(f"{out.stem}（{_on('副本', 'copy')}）{out.suffix}")
+        try:
+            os.replace(tmpw, alt)
+            note = _on(f"目标被占用，另存为 {alt.name}", f"saved as {alt.name}")
+            out = alt
+        except Exception:
+            try:
+                tmpw.unlink()
+            except Exception:
+                pass
+            raise RuntimeError(
+                _on("写不进去：那个文件多半正开着 Word/WPS，或者这个文件夹不让写。"
+                    "先关掉文档，或者换到别的目录再试。",
+                    "Cannot write: the file is probably open in Word, or the folder is read-only."))
+    def _desc(f):
+        if f.get("custom"):
+            return f.get("old", ""), "（按你手改的）" + str(f.get("new", ""))[:40]
+        if "want" in f:
+            return f.get("old", "（序号）"), f"第 {f['want']} 条"
+        if f.get("pair"):
+            return "括号缺右半边", f"补「{f['pair']}」"
+        return f.get("old", ""), f.get("new", "")
+
+    return {"done": done, "total": total, "skipped": skipped, "out": str(out),
+            "note": note, "drift": drift,
+            "applied": [{"pos": f["pos"], "old": _desc(f)[0], "new": _desc(f)[1]}
+                        for f in fixes]}
+
+
+def cmd_fix(args) -> None:
+    src = Path(str(args.file).strip().strip('"')).expanduser().resolve()
+    if not src.is_file():
+        die(f"找不着这个文件：{src}")
+    picks = None
+    raw = getattr(args, "picks", None)
+    if raw:
+        picks = [int(x) for x in str(raw).split(",") if str(x).strip().isdigit()]
+    out = getattr(args, "out", None)
+    if out:
+        o = Path(str(out).strip().strip('"')).expanduser()
+        if o.is_dir() or o.suffix.lower() != src.suffix.lower():
+            o = o / f"{src.stem}{_on('（已校对）', ' (corrected)')}{src.suffix}"
+    else:
+        o = src.parent / f"{src.stem}{_on('（已校对）', ' (corrected)')}{src.suffix}"
+    if o.resolve() == src.resolve():
+        die("输出不能和原文件同一个名字，会盖掉原文")
+    res = proofread_fix(src, o, picks)
+    if res["done"]:
+        print(f" 改了 {res['done']} 处 → {o}")
+        for a in res.get("applied", [])[:12]:
+            print(f"   {a['pos']}：{a['old']} → {a['new']}")
+        if len(res.get("applied", [])) > 12:
+            print(f"   …… 其余 {len(res['applied']) - 12} 处")
+    else:
+        print(" 没有能自动改的地方")
+    if res["skipped"]:
+        print(f" 这 {len(res['skipped'])} 条得你自己看一眼：")
+        for sk in res["skipped"][:8]:
+            print(f"   {sk['pos']}：{sk['text']}")
+    print(f"[完成] 已校对的文件：{o}")
+
+
+def cmd_proofread(args) -> None:
+    f = Path(str(args.file).strip().strip('"')).expanduser().resolve()
+    if not f.is_file():
+        die(f"找不着这个文件：{f}")
+    kind = _cmp_kind(f)
+    if not kind:
+        die("只能校对 Word（.docx/.doc）、Excel（.xlsx/.xls/.csv）和纯文本（.txt/.md/.log）")
+    if kind == "pdf":
+        die("PDF 校对暂不支持，先支持 Word / Excel / 文本")
+    checks = {c for c in (args.checks or "").split(",") if c in _PR_CHECKS}
+    if not checks:
+        checks = {"punct", "seq", "space", "blank", "case", "date", "neg",
+                  "consist", "unit", "pair", "typo"}
+    label = _CMP_LABEL[kind]
+
+    if not args.out:
+        out = unique_path(f.parent / f"{_on('校对', 'Proofread')}_{f.stem}_{label}.docx")
+    else:
+        out = Path(str(args.out).strip().strip('"')).expanduser()
+        # 没写 .docx 就当目录用，别把 /x/y 当成一个叫 y 的文件
+        if out.is_dir() or out.suffix.lower() != ".docx":
+            out = out / f"{_on('校对', 'Proofread')}_{f.stem}_{label}.docx"
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    mark_out: "Path | None" = None
+    with _tmp_cm("ftpr_") as td:
+        tmpd = Path(td)
+        issues = _proofread_file(f, kind, tmpd, checks)
+        fulltext = _proofread_fulltext(f, kind, tmpd)
+        ext_issues = _external_proofread(fulltext, tmpd)
+        issues += ext_issues
+        # Word：顺手做一份带书签和黄色的副本，报告里的位置点一下就能落到那一段
+        if kind == "word" and issues and not getattr(args, "no_mark", False):
+            try:
+                srcx = _cmp_prepare(f, "word", tmpd)
+                marks = {}
+                for it in issues:
+                    pp = (it.get("loc") or {}).get("para")
+                    if pp:
+                        marks[int(pp)] = f"ftpr_p{pp}"
+                if marks:
+                    origin_direct = (getattr(args, "mark_origin", False)
+                                     and f.suffix.lower() in (".docx", ".docm", ".dotx", ".dotm"))
+                    if origin_direct:
+                        # 就标在你这份原件上：点报告直接落在原件里，改完就是改原件了
+                        import shutil as _sh
+                        backup = unique_path(f.parent / f"{f.stem}（原件备份）.docx")
+                        _sh.copy2(f, backup)
+                        if _docx_mark(f, f, marks):
+                            mark_out = f
+                            print(f"  [提示] 这次是直接标在原件上的，动之前先留了一份：{backup.name}")
+                    else:
+                        # 名字里直接写「副本」，免得看见「校对标注_原名」以为是原件被改过了
+                        cand = out.parent / f"{f.stem}（{_on('校对标注副本', 'proofread mark copy')}）.docx"
+                        if _docx_mark(srcx, cand, marks):
+                            mark_out = cand
+            except Exception as exc:      # 标注版做不出来不该拖累报告
+                print(f"  [提示] 标注版没做成，报告里退回到打开原文件：{exc}")
+
+    heads = ["位置", "类型", "原文/片段", "建议", "级别"]
+    rows: list[list[str]] = []
+    colors: list[list[str | None]] = []
+    RED, GREY = "C0392B", "7F7F7F"
+    for it in issues:
+        lvl = it["level"]
+        rows.append([it["pos"], _PR_LABEL[it["kind"]],
+                     _pr_locate_text(it, kind),
+                     it["suggest"],
+                     _on("错误", "Error") if lvl == "error" else _on("建议", "Warn")])
+        colors.append([GREY, GREY, None, None, RED if lvl == "error" else GREY])
+    ext_detected = _external_proofreader()
+    if ext_issues:
+        ext_names = "、".join(sorted({i["pos"].split("·")[1].split(" ")[0]
+                                      for i in ext_issues}))
+        ext_info = _on(f"外部校对工具：{ext_names}（已外接增强，{len(ext_issues)} 条）",
+                       f"External checker: {ext_names} ({len(ext_issues)} suggestions)")
+    elif ext_detected:
+        ext_info = _on(f"检测到外部工具 {ext_detected}，本次未产出建议",
+                       f"External checker {ext_detected} detected, no suggestions")
+    else:
+        ext_info = _on("未检测到外部校对工具，仅使用内置规则",
+                       "No external checker detected; built-in rules only")
+    if kind == "word":
+        if mark_out is not None:
+            try:
+                on_origin = mark_out.samefile(f)
+            except Exception:
+                on_origin = False
+            if on_origin:
+                use_tip = "怎么用：清单就在这份文件末尾，点「位置」直接落到标黄的那一段。"
+            else:
+                use_tip = (f"怎么用：要一键跳转，打开 {mark_out.name}（原稿副本，原件没动），"
+                           f"末尾就是同一份清单，点「位置」直接落到标黄的那一段。")
+        else:
+            use_tip = "怎么用：这次没生成副本；把「原文/片段」整段复制到 Ctrl+F 搜，就能落到那一处。"
+    elif kind == "excel":
+        use_tip = "怎么用：按位置列的单元格号（如 B4）找；也可以把「原文/片段」整段复制到 Ctrl+F 搜。"
+    else:
+        use_tip = "怎么用：把「原文/片段」整段复制到编辑器里 Ctrl+F 搜，就能落到那一行。"
+    info = [f"文件：{f}", use_tip,
+            "已检查：" + "、".join(_PR_LABEL[c] for c in sorted(checks)),
+            f"共 {len(issues)} 处需留意" if issues else "未发现明显问题",
+            ext_info]
+    links: list["str | None"] = []
+    for it in issues:
+        links.append(None)          # 跨文件书签链接两端都不稳，清单放到副本里去跳
+    # 清单跟着副本走：同文档内锚点，Word / WPS 都认
+    if kind == "word" and mark_out is not None:
+        try:
+            on_origin = mark_out.samefile(f)
+        except Exception:
+            on_origin = False
+        if not on_origin:
+            cl = []
+            for it in issues:
+                pp = (it.get("loc") or {}).get("para")
+                if not pp:
+                    continue
+                cl.append({"anchor": f"ftpr_p{pp}", "pos": it["pos"],
+                           "kind": _PR_LABEL[it["kind"]],
+                           "snip": _ctx_snip(it.get("ctx", ""), it["text"])})
+            _docx_add_checklist(mark_out, cl)
+    _pr_write_report(out, f"{label} 校对报告", info, heads, rows, colors,
+                      [17, 11, 29, 34, 9], links=links)
+
+    _rule("-")
+    print(f" {label} 校对：{f.name}")
+    if issues:
+        for r in rows[:12]:
+            print(f"  {' · '.join(r[:2]):<20} {r[2][:30]}  →  {r[3]}")
+        if len(rows) > 12:
+            print(f"  …… 其余 {len(rows) - 12} 条在报告里")
+    print(f"[完成] 校对报告已生成：{out}")
+    if mark_out is not None:
+        try:
+            on_origin = mark_out.samefile(f)
+        except Exception:
+            on_origin = False
+        print("[完成] 已直接标在原件上（改之前备份过）" if on_origin
+              else "[完成] 标注版（原件副本，问题处标黄）", f"：{mark_out}", sep="")
+
+
+def _cv_html(a: str, b: str, cap: int = 3000) -> tuple[str, str]:
+    """两侧各出一段 HTML：相异处包 <mark>，其余原样（已转义）。
+
+    对比面板右侧的对照预览靠它把"哪几个字变了"直接标出来，
+    用户不用自己逐字找。
+    """
+    from xml.sax.saxutils import escape as _esc
+
+    def _cut(t: str) -> str:
+        return t if len(t) <= cap else t[:cap] + "…"
+
+    a, b = _cut(a or ""), _cut(b or "")
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    ha, hb = [], []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            ha.append(_esc(a[i1:i2]))
+            hb.append(_esc(b[j1:j2]))
+            continue
+        if i2 > i1:
+            ha.append('<mark class="cv-hit">' + _esc(a[i1:i2]) + "</mark>")
+        if j2 > j1:
+            hb.append('<mark class="cv-hit">' + _esc(b[j1:j2]) + "</mark>")
+    return "".join(ha), "".join(hb)
+
+
+def _cv_cell_html(cur: str, oth: str | None, side: str) -> str:
+    """一格 HTML：跟对面那格不一样，就把变掉的字标黄。"""
+    from xml.sax.saxutils import escape as _esc
+
+    cur = cur or ""
+    if oth is None or oth == cur:
+        return _esc(cur) or "&nbsp;"
+    ha, hb = _cv_html(cur, oth)
+    return (ha if side == "a" else hb) or "&nbsp;"
+
+
+def _cv_col_widths(a_rows: list, b_rows: list, head: list, ncol: int) -> list:
+    """一张表的列宽百分比：按左右两边同一列里最长的那段字分配。
+
+    左右必须用同一套，不然上下两栏列起点错开、对不齐。
+    长列多给、短列少给，加起来 100%，一般不用左右滑；
+    列特别多时靠 CSS 的最小宽度兜底，那时才横滑。
+    """
+    lens: list[int] = []
+    for i in range(ncol):
+        longest = 0
+        for rows in (a_rows, b_rows):
+            for r in rows or []:
+                if i < len(r):
+                    longest = max(longest, len(r[i] or ""))
+        if i < len(head):
+            longest = max(longest, len(head[i] or ""))
+        lens.append(max(longest, 3))
+    # 按字数的 0.65 次方分配：直接按字数，长列会把短列吃光
+    w = [max(n, 3) ** 0.45 for n in lens]
+    tot = float(sum(w)) or 1.0
+    pct = [max(4.5, min(24.0, 100.0 * x / tot)) for x in w]
+    s = sum(pct) or 100.0
+    return [round(p * 100.0 / s, 2) for p in pct]
+
+
+def _cv_tbl_div(tbl: dict, other: dict | None, widths: list | None = None) -> str:
+    """表格 → 逐格 div（跟校对面板一个路子），整张表都画出来。
+
+    不用真 <table>：列一多，table-layout 会把长列挤成一字一列；
+    这里每格宽度由 _cv_col_widths 定死（左右共用），装不下就整表左右滑。
+    只有当前这一行做逐字高亮。
+    """
+    from xml.sax.saxutils import escape as _esc
+
+    rows = list(tbl.get("rows") or [])
+    k = int(tbl.get("row", 0) or 0)
+    head = list(tbl.get("head") or [])
+    o_rows = list((other or {}).get("rows") or [])
+    o_k = int((other or {}).get("row", -1) if other else -1)
+    ocell = o_rows[o_k] if 0 <= o_k < len(o_rows) else None
+    ncol = max([len(r) for r in rows] + [len(head)] + [1])
+    w = widths or [0] * ncol
+
+    def _style(i: int) -> str:
+        if i >= len(w) or not w[i]:
+            return ""
+        # 最后一列吃掉余量，省得舍入误差把表撑宽一格
+        tail = ";flex:1 1 auto" if i == ncol - 1 else ""
+        return f' style="flex:0 0 {w[i]}%{tail};min-width:0"'
+
+    # 列多的时候字小一号、内边距收一收，不然每格只塞得下一个字
+    cls_tb = 'cv-tb cv-tb-many' if ncol >= 10 else 'cv-tb'
+    out = [f'<div class="{cls_tb}">']
+    for ri, r in enumerate(rows):
+        cls = "cv-tr"
+        if ri == 0:
+            cls += " cv-tr-h"
+        if ri == k:
+            cls += " cv-tr-on"
+        out.append(f'<div class="{cls}">')
+        for ci in range(ncol):
+            c = r[ci] if ci < len(r) else ""
+            cls = "cv-td"
+            if ri == k and ocell is not None:
+                oc = ocell[ci] if ci < len(ocell) else ""
+                if oc != c:
+                    cls += " cv-diff"          # 整格浅黄，跟校对面板一个口径
+                html = _cv_cell_html(c, oc, "a")
+            else:
+                html = _esc(c) or "&nbsp;"
+            out.append(f'<span class="{cls}"{_style(ci)}>{html}</span>')
+        out.append("</div>")
+    out.append("</div>")
+    return "".join(out)
+
+
+def _cv_tbl_pairs(cells: list, other: list, head: list) -> list:
+    """左栏每一条下面那段「表头：内容」：变了哪一列就出一行。
+
+    表头是这一列的列名（没表头就写第几列），冒号后面是改后的内容，
+    跟原稿不一样的那几个字包 <mark>，面板里显示成红字。
+    """
+    out = []
+    n = max(len(cells or []), len(other or []))
+    for i in range(n):
+        c = cells[i] if i < len(cells) else ""
+        o = other[i] if i < len(other or []) else ""
+        if c == o:
+            continue
+        name = (head[i] if head and i < len(head) and (head[i] or "").strip()
+                else f"第{i + 1}列")
+        # cells 传的是改后那一侧：冒号后面写改后的内容，跟原稿不一样的字标出来
+        ha, hb = _cv_html(c or "", o or "")
+        out.append({"name": name, "a": o or "", "b": c or "",
+                    "html": ha or hb or "（空）"})
+    return out
+
+
+def _cv_tbl_diff_cols(cells: list, other: list, head: list) -> str:
+    """左栏那两行小字：只写变了哪几列，别把整行八列再抄一遍。"""
+    parts: list[str] = []
+    n = max(len(cells or []), len(other or []))
+    for i in range(n):
+        c = cells[i] if i < len(cells) else ""
+        o = other[i] if i < len(other or []) else ""
+        if c != o:
+            name = head[i] if head and i < len(head) and (head[i] or "").strip() else f"第{i + 1}列"
+            parts.append(f"{name}：{c or '（空）'}")
+    return "；".join(parts)
+
+
+def _cv_cat(kind: str, fmt_only: bool = False) -> str:
+    """条目类别代号：前端按代号决定要不要在标题行挂那个小标签。
+
+    用代号而不是中文，英文界面下也不会因为译文跟后端值对不上而失灵。
+    """
+    if kind == "只有左边":
+        return "left"
+    if kind == "右边新加":
+        return "right"
+    if fmt_only or kind == "只改格式":
+        return "fmt"
+    return "chg"
+
+
+def _cv_item(pos: str, kind: str, a_full: str, b_full: str,
+             sheet: str = "", fmt_only: bool = False,
+             a_tbl: dict | None = None, b_tbl: dict | None = None) -> dict:
+    # 表格行：右侧画整张表（同校对面板），左栏只写变了哪几列
+    if a_tbl is not None or b_tbl is not None:
+        ac = list((a_tbl or {}).get("cells") or [])
+        bc = list((b_tbl or {}).get("cells") or [])
+        ah = list((a_tbl or {}).get("head") or (b_tbl or {}).get("head") or [])
+        # 对面不是表格（这一段被删/新加），就没法一列列比，退回去截文本
+        if a_tbl is not None and b_tbl is not None:
+            sa = _cv_tbl_diff_cols(ac, bc, ah)
+            sb = _cv_tbl_diff_cols(bc, ac, ah)
+        else:
+            sa = a_full or ""
+            sb = b_full or ""
+        # 定位用：改后那一格里真正变过的字（整行拼起来 Word 里查不到）
+        loc = ""
+        if b_tbl is not None:
+            for i, c in enumerate(bc):
+                o = ac[i] if i < len(ac) else ""
+                if c and c != o:
+                    loc = c
+                    break
+            if not loc:
+                loc = " ".join(x for x in bc if x)
+        if not loc:
+            loc = a_full or ""
+        # 左栏改成「表头：内容」：变了的列各一行，列名当表头
+        pairs = _cv_tbl_pairs(bc, ac, ah)
+        # 列宽由左右两边一起定，上下两栏才对得齐
+        a_rows = list((a_tbl or {}).get("rows") or [])
+        b_rows = list((b_tbl or {}).get("rows") or [])
+        ncol = max([len(r) for r in (a_rows + b_rows)] + [len(ah)] + [1])
+        widths = _cv_col_widths(a_rows, b_rows, ah, ncol)
+        return {"pos": pos, "sheet": sheet or "", "kind": kind,
+                "cat": _cv_cat(kind, fmt_only), "pairs": pairs,
+                "a": _cmp_trim(sa), "b": _cmp_trim(sb),
+                "a_html": _cv_tbl_div(a_tbl, b_tbl, widths) if a_tbl else "",
+                "b_html": _cv_tbl_div(b_tbl, a_tbl, widths) if b_tbl else "",
+                "a_full": a_full or "", "b_full": b_full or "",
+                "loc_text": loc, "fmt_only": bool(fmt_only), "tbl": True}
+    al, bl = _cmp_clip(a_full or "", b_full or "")
+    ha, hb = _cv_html(a_full or "", b_full or "")
+    # a / b 留原文：面板里要把「哪几个字变了」逐字标出来，光有整段黄看不出
+    pairs = []
+    if a_full or b_full:
+        pairs.append({"name": "原稿", "a": a_full or "", "b": b_full or "",
+                      "html": ha or _esc_html(a_full or "")})
+        pairs.append({"name": "改后", "a": a_full or "", "b": b_full or "",
+                      "html": hb or _esc_html(b_full or "")})
+    return {"pos": pos, "sheet": sheet or "", "kind": kind,
+            "cat": _cv_cat(kind, fmt_only), "pairs": pairs,
+            "a": _cmp_trim(al), "b": _cmp_trim(bl),
+            "a_html": ha, "b_html": hb,
+            "a_full": a_full or "", "b_full": b_full or "",
+            "loc_text": b_full or a_full or "",
+            "fmt_only": bool(fmt_only)}
+
+
+_CV_CAP = 1200          # 面板里最多列这么多条，再多就只给报告，别把页面拖死
+
+
+def compare_view(a: Path, b: Path) -> dict:
+    """给对比面板用的差异数据：一条一处，带两侧完整原文与差异高亮。
+
+    跟 cmd_compare 的口径保持一致（同样的行序列、同样的对齐方式），
+    但只取数，不写任何文件。
+    """
+    ka, kb = _cmp_kind(a), _cmp_kind(b)
+    if not ka or not kb or ka != kb:
+        return {}
+    label = _CMP_LABEL[ka]
+    T_CHG, T_LEFT, T_RIGHT = "改了", "只有左边", "右边新加"
+    issues: list[dict] = []
+    stats = ""
+    counts = {"chg": 0, "left": 0, "right": 0}
+
+    def add(it: dict, which: str) -> None:
+        counts[which] += 1
+        if len(issues) < _CV_CAP:
+            issues.append(it)
+
+    with _tmp_cm("ftcv_") as td:
+        tmpd = Path(td)
+        if ka == "word":
+            ma: list = []
+            mb: list = []
+            la = _cmp_word_lines(a, tmpd, ma)
+            lb = _cmp_word_lines(b, tmpd, mb)
+
+            def _tbl(it_i: int, meta: list):
+                if it_i < 0 or it_i >= len(meta):
+                    return None
+                return meta[it_i]
+
+            for tag, i, j in _cmp_ops(la, lb):
+                if tag == "改":
+                    ta, aa = _split_attr(la[i])
+                    tb, ab = _split_attr(lb[j])
+                    fo = (ta == tb and bool(aa or ab))
+                    A, B = _tbl(i, ma), _tbl(j, mb)
+                    if A or B:
+                        add(_cv_item(f"第 {i + 1} 行", "只改格式" if fo else T_CHG,
+                                     la[i], lb[j], fmt_only=fo,
+                                     a_tbl=A, b_tbl=B), "chg")
+                    else:
+                        add(_cv_item(f"第 {i + 1} 行", "只改格式" if fo else T_CHG,
+                                     la[i], lb[j], fmt_only=fo), "chg")
+                elif tag == "删":
+                    A = _tbl(i, ma)
+                    if A:
+                        add(_cv_item(f"第 {i + 1} 行", T_LEFT, la[i], "",
+                                     a_tbl=A), "left")
+                    else:
+                        add(_cv_item(f"第 {i + 1} 行", T_LEFT, la[i], ""), "left")
+                else:
+                    B = _tbl(j, mb)
+                    if B:
+                        add(_cv_item(f"第 {j + 1} 行", T_RIGHT, "", lb[j],
+                                     b_tbl=B), "right")
+                    else:
+                        add(_cv_item(f"第 {j + 1} 行", T_RIGHT, "", lb[j]), "right")
+            stats = f"左边 {len(la)} 行，右边 {len(lb)} 行"
+        elif ka == "excel":
+            ra = _cmp_excel_rows(a, tmpd)
+            rb = _cmp_excel_rows(b, tmpd)
+            sheets = list(ra.keys()) + [x for x in rb.keys() if x not in ra]
+            na = sum(len(v) for v in ra.values())
+            nb = sum(len(v) for v in rb.values())
+
+            def _line(vals: dict) -> str:
+                return "  ".join(f"{k}={v}" for k, v in sorted(vals.items()))
+
+            for sheet in sheets:
+                la = ra.get(sheet, [])
+                lb = rb.get(sheet, [])
+                if not la:
+                    for rn, _sig, vals in lb:
+                        add(_cv_item(f"第 {rn} 行", T_RIGHT, "", _line(vals), sheet), "right")
+                    continue
+                if not lb:
+                    for rn, _sig, vals in la:
+                        add(_cv_item(f"第 {rn} 行", T_LEFT, _line(vals), "", sheet), "left")
+                    continue
+                sm = difflib.SequenceMatcher(None, [x[1] for x in la],
+                                             [x[1] for x in lb], autojunk=False)
+                for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                    if tag == "equal":
+                        continue
+                    if tag == "insert":
+                        for j in range(j1, j2):
+                            rn, _sg, vals = lb[j]
+                            add(_cv_item(f"第 {rn} 行", T_RIGHT, "", _line(vals), sheet), "right")
+                        continue
+                    if tag == "delete":
+                        for i in range(i1, i2):
+                            rn, _sg, vals = la[i]
+                            add(_cv_item(f"第 {rn} 行", T_LEFT, _line(vals), "", sheet), "left")
+                        continue
+                    pair = min(i2 - i1, j2 - j1)
+                    for k in range(pair):
+                        _ra, _sa, va = la[i1 + k]
+                        rb_no, _sb, vb = lb[j1 + k]
+                        shared = set(va) & set(vb)
+                        diff_cols = [c for c in sorted(shared) if va[c] != vb[c]]
+                        only_a = sorted(set(va) - set(vb))
+                        only_b = sorted(set(vb) - set(va))
+                        if not diff_cols and not only_a and not only_b:
+                            continue
+                        if shared and len(shared) / max(len(va), len(vb)) >= 0.5:
+                            for c in diff_cols:
+                                add(_cv_item(f"{c}{rb_no}", T_CHG, va[c], vb[c], sheet), "chg")
+                            for c in only_a:
+                                add(_cv_item(f"{c}{_ra}", T_LEFT, va[c], "", sheet), "left")
+                            for c in only_b:
+                                add(_cv_item(f"{c}{rb_no}", T_RIGHT, "", vb[c], sheet), "right")
+                        else:
+                            add(_cv_item(f"第 {rb_no} 行", T_CHG, _line(va), _line(vb), sheet), "chg")
+                    for i in range(i1 + pair, i2):
+                        rn, _sg, vals = la[i]
+                        add(_cv_item(f"第 {rn} 行", T_LEFT, _line(vals), "", sheet), "left")
+                    for j in range(j1 + pair, j2):
+                        rn, _sg, vals = lb[j]
+                        add(_cv_item(f"第 {rn} 行", T_RIGHT, "", _line(vals), sheet), "right")
+            stats = f"左边 {na} 个有字的行，右边 {nb} 行；{len(sheets)} 张工作表"
+        elif ka == "pdf":
+            pa, furn_a = _cmp_pdf_lines_clean(a)
+            pb, furn_b = _cmp_pdf_lines_clean(b)
+            la = [x[2] for x in pa]
+            lb = [x[2] for x in pb]
+            for tag, i, j in _cmp_ops(la, lb):
+                if tag == "改":
+                    add(_cv_item(f"第 {pa[i][0]} 页 第 {pa[i][1]} 行", T_CHG, la[i], lb[j]), "chg")
+                elif tag == "删":
+                    add(_cv_item(f"第 {pa[i][0]} 页 第 {pa[i][1]} 行", T_LEFT, la[i], ""), "left")
+                else:
+                    add(_cv_item(f"第 {pb[j][0]} 页 第 {pb[j][1]} 行", T_RIGHT, "", lb[j]), "right")
+            stats = f"左边 {len(pa)} 行，右边 {len(pb)} 行"
+        else:
+            la, enca = _cmp_text_lines(a)
+            lb, encb = _cmp_text_lines(b)
+            sm = difflib.SequenceMatcher(None, [x[1] for x in la],
+                                         [x[1] for x in lb], autojunk=False)
+            for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                if tag == "equal":
+                    continue
+                if tag == "insert":
+                    for j in range(j1, j2):
+                        add(_cv_item(f"第 {lb[j][0]} 行", T_RIGHT, "", lb[j][1]), "right")
+                    continue
+                if tag == "delete":
+                    for i in range(i1, i2):
+                        add(_cv_item(f"第 {la[i][0]} 行", T_LEFT, la[i][1], ""), "left")
+                    continue
+                pair = min(i2 - i1, j2 - j1)
+                for k in range(pair):
+                    add(_cv_item(f"第 {lb[j1 + k][0]} 行", T_CHG,
+                                 la[i1 + k][1], lb[j1 + k][1]), "chg")
+                for i in range(i1 + pair, i2):
+                    add(_cv_item(f"第 {la[i][0]} 行", T_LEFT, la[i][1], ""), "left")
+                for j in range(j1 + pair, j2):
+                    add(_cv_item(f"第 {lb[j][0]} 行", T_RIGHT, "", lb[j][1]), "right")
+            stats = f"左边 {len(la)} 行（{enca}），右边 {len(lb)} 行（{encb}）"
+
+    return {"kind": ka, "label": label,
+            "a_name": a.name, "b_name": b.name,
+            "stats": stats, "total": len(issues),
+            "counts": counts, "capped": len(issues) >= _CV_CAP,
+            "issues": issues}
 
 
 def cmd_compare(args) -> None:
@@ -16758,13 +22137,23 @@ def cmd_compare(args) -> None:
         colors.append(cs)
         tally[kind] += 1
 
-    with tempfile.TemporaryDirectory(prefix="ftcmp_") as td:
+    with _tmp_cm("ftcmp_") as td:
         tmpd = Path(td)
         if ka == "word":
             la = _cmp_word_lines(a, tmpd)
             lb = _cmp_word_lines(b, tmpd)
             for tag, i, j in _cmp_ops(la, lb):
                 if tag == "改":
+                    ta, aa = _split_attr(la[i])
+                    tb, ab = _split_attr(lb[j])
+                    # 文字一字不差、只是缩进/对齐/加粗变了：单独说"只改格式"，
+                    # 不要让人对着一模一样的两串字猜哪里不同
+                    if ta == tb and (aa or ab):
+                        L = _cmp_clip(ta, ta)[0] if ta else "（空段）"
+                        add([f"第 {i + 1} 行", "只改格式", L + "  " + (aa or "无特殊格式"),
+                             L + "  " + (ab or "无特殊格式")],
+                            [GREY, "1F5FAF", GREY, GREY], T_CHG)
+                        continue
                     L, R = _cmp_clip(la[i], lb[j])
                     add([f"第 {i + 1} 行", T_CHG, L, R], [GREY, GREY, RED, GREEN], T_CHG)
                 elif tag == "删":
@@ -16936,6 +22325,7 @@ def cmd_compare(args) -> None:
         out.parent.mkdir(parents=True, exist_ok=True)
 
     info = [f"左边：{a.name}", f"右边：{b.name}",
+            _on("红字＝原稿内容，绿字＝改后内容。", "Red = original, Green = updated."),
             f"共 {len(rows)} 处不同（改了 {n_chg} 处，只有左边 {n_left} 处，"
             f"只有右边 {n_right} 处）" if rows else "两边内容完全一致",
             stats, f"用时 {cost:.1f} 秒"]
@@ -16961,6 +22351,11 @@ def cmd_compare(args) -> None:
 
 def main(argv=None) -> None:
     setup_console()
+    # 上一轮被强杀留下的临时目录，开机第一件事就是收掉，别让用户在 Temp 里攒东西
+    try:
+        _sweep_tmp()
+    except Exception:
+        pass
     try:
         register_lock_assoc()          # 让 .fvault 能双击直开（失败就静默，不影响使用）
     except Exception:
@@ -17007,19 +22402,514 @@ def main(argv=None) -> None:
             traceback.print_exc()
         else:
             print(f"（技术信息：{type(exc).__name__}: {exc}）")
-            print("如果照上面做完还不行，在命令后面加 --debug 再跑一次，把输出发我。")
+            print("你的原文件没有被改动。照着上面这句改一遍再试；还不行就把这行技术信息发我。")
         sys.exit(1)
     except Exception as exc:
         print()
-        print("出错了：这个操作没做完，你的原文件没有被改动。")
+        print("出错了：" + _explain_error(exc))
         if getattr(args, "debug", False):
             import traceback
 
             traceback.print_exc()
         else:
             print(f"（技术信息：{type(exc).__name__}: {exc}）")
-            print("在命令后面加 --debug 再跑一次，把输出发我，我按你的情况改。")
+            print("你的原文件没有被改动。照着上面这句改一遍再试；还不行就把这行技术信息发我。")
         sys.exit(1)
+
+
+# ---------------- 装订留白检测 ----------------
+# 扫描页面四周留白够不够装订。只看留白，不动文件。
+_BIND_LEVELS = {
+    "small": 15.0,      # 胶装/平订的最低余量，印刷厂实务多在 15–18 mm
+    "medium": 20.0,     # CY/T 120—2015：钉口一侧留白宜大于 20 mm
+    "large": 25.0,      # 留足铣背 3 mm + 裁切公差后的保险档
+}   # 毫米
+_BIND_DPI = 100
+_BIND_MAX_PX = 1400        # 长边缩到这个以内再算，够准也够快
+_BIND_WHITE = 244          # ≥ 这个灰度当纸白
+_BIND_SOFT_SPAN = 5.0      # 要求线以内那点墨迹横向跨度小于这个（mm）就当零星
+_BIND_SOFT_RATIO = 0.5     # 宽松模式默认允许的线内墨迹占比（%），可被用户改
+_BIND_LIMIT = 400          # 一次最多看多少页，再多就分两趟
+_BIND_IMG_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff",
+                 ".webp", ".gif", ".heic", ".heif"}
+_BIND_SIDES = ("top", "bottom", "left", "right")
+
+
+def _bind_walk(paths):
+    """把「文件 / 文件夹 / 一行一个的路径串」摊成文件列表。"""
+    out, seen = [], set()
+
+    def take(p: Path):
+        p = p.expanduser()
+        if not p.exists():
+            raise ValueError("这个路径找不到：" + str(p))
+        if p.is_dir():
+            for q in sorted(p.rglob("*"), key=lambda x: str(x).lower()):
+                if q.is_file() and (q.suffix.lower() == ".pdf" or q.suffix.lower() in _BIND_IMG_EXT):
+                    k = str(q.resolve())
+                    if k not in seen:
+                        seen.add(k)
+                        out.append(q)
+        elif p.suffix.lower() == ".pdf" or p.suffix.lower() in _BIND_IMG_EXT:
+            k = str(p.resolve())
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+        else:
+            raise ValueError("这种文件看不了留白（只认图片和 PDF）：" + p.name)
+
+    for raw in paths:
+        s = str(raw or "").strip().strip('"')
+        if not s:
+            continue
+        take(Path(s))
+    return out
+
+
+def _bind_pdf_pages(src: Path):
+    """PDF 逐页渲染：产出 (页码, PIL 图, 纸宽 mm, 纸高 mm)。"""
+    pdfium = _cv_pdfium()
+    doc = pdfium.PdfDocument(str(src))
+    try:
+        total = len(doc)
+        for i in range(total):
+            page = doc[i]
+            try:
+                wpt, hpt = page.get_size()
+                img = page.render(scale=_BIND_DPI / 72.0).to_pil()
+            finally:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+            yield i + 1, img, wpt * 25.4 / 72.0, hpt * 25.4 / 72.0
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+
+
+def _bind_img_pages(src: Path, gray=False):
+    """单张图：先看它自己写的 DPI，没有就按 A4 宽 210 mm 估。多帧 TIFF 也逐帧给。
+
+    gray=True 只出灰度图（量白边够用），省掉一次全图 RGB 转换；预览要彩色，仍走 RGB。"""
+    Image = pil_image()
+    with Image.open(str(src)) as im:
+        dpi = im.info.get("dpi") or (0, 0)
+        try:
+            d0 = float(dpi[0]) if isinstance(dpi, (tuple, list)) else float(dpi)
+        except Exception:
+            d0 = 0.0
+        W, H = im.size
+        frames = getattr(im, "n_frames", 1) or 1
+        for i in range(frames):
+            try:
+                im.seek(i)
+            except Exception:
+                if i:
+                    break
+            if gray:
+                try:
+                    im.draft("L", (_BIND_MAX_PX, _BIND_MAX_PX))   # JPEG 能直接低分辨率解码
+                except Exception:
+                    pass
+            page = im.convert("L") if gray else im.convert("RGB")
+            if d0 and d0 > 24:
+                wmm = W / d0 * 25.4
+                hmm = H / d0 * 25.4
+            else:
+                wmm = 210.0                       # 没有 DPI 就当 A4
+                hmm = 210.0 * H / float(W or 1)
+            yield i + 1, page, wmm, hmm
+
+
+def _bind_measure(im):
+    """量四边空白：返回 {top,bottom,left,right} 各占该方向的百分比（0–100）。
+
+    顺带把每列/每行的墨迹像素数（cols/rows）留在结果里，"零星墨迹"那套判断要靠它，
+    这样后面换档位、换方向都不必重新解码。
+    """
+    Image = pil_image()
+    import numpy as _np
+    from PIL import ImageFilter  # type: ignore
+    g = im if im.mode == "L" else im.convert("L")
+    W, H = g.size
+    if not W or not H:
+        return None
+    scale = min(1.0, _BIND_MAX_PX / float(max(W, H)))
+    if scale < 1.0:
+        g = g.resize((max(1, int(round(W * scale))), max(1, int(round(H * scale)))),
+                     Image.LANCZOS)
+    g = g.filter(ImageFilter.MedianFilter(3))     # 扫进来的脏点、装订孔的毛边先抹掉
+    w, h = g.size
+    a = _np.asarray(g)
+    dark = a < _BIND_WHITE
+    if not dark.any():
+        return {"blank": True, "top": 100.0, "bottom": 100.0, "left": 100.0, "right": 100.0,
+                "w": w, "h": h,
+                "cols": _np.zeros(w, dtype=_np.int16), "rows": _np.zeros(h, dtype=_np.int16)}
+    cols = dark.sum(axis=0)
+    rows = dark.sum(axis=1)
+    ci = _np.where(cols > 0)[0]
+    ri = _np.where(rows > 0)[0]
+    return {
+        "blank": False,
+        "top": float(max(0.0, ri[0] / h * 100.0)),
+        "bottom": float(max(0.0, (h - 1 - ri[-1]) / h * 100.0)),
+        "left": float(max(0.0, ci[0] / w * 100.0)),
+        "right": float(max(0.0, (w - 1 - ci[-1]) / w * 100.0)),
+        "w": w, "h": h,
+        "cols": cols.astype(_np.int16), "rows": rows.astype(_np.int16),
+    }
+
+
+def _bind_band(m, side, need_mm, base_mm):
+    """要求线以内那一条带里的墨迹：占比（%）和墨迹的横向跨度（mm）。
+
+    占比能挡掉大面积脏污，但分不出"一个字"和"一整行"（两者都在 0.2% 上下），
+    所以真正的判据是跨度：零星小字、手写痕、装订孔暗影都只有几毫米宽。
+    """
+    try:
+        import numpy as _np
+        cols = m.get("cols"); rows = m.get("rows")
+        w = m.get("w"); h = m.get("h")
+        if cols is None or rows is None or not base_mm or not w or not h:
+            return None
+        if side in ("left", "right"):
+            bw = max(1, min(w, int(round(w * need_mm / base_mm))))
+            seg = cols[:bw] if side == "left" else cols[w - bw:]
+            idx = _np.where(seg > 0)[0]
+            ratio = float(seg.sum()) / float(bw * h) * 100.0
+            span = 0.0 if not len(idx) else (int(idx.max()) - int(idx.min()) + 1) / w * base_mm
+        else:
+            bh = max(1, min(h, int(round(h * need_mm / base_mm))))
+            seg = rows[:bh] if side == "top" else rows[h - bh:]
+            idx = _np.where(seg > 0)[0]
+            ratio = float(seg.sum()) / float(bh * w) * 100.0
+            span = 0.0 if not len(idx) else (int(idx.max()) - int(idx.min()) + 1) / h * base_mm
+        return {"ratio": round(ratio, 3), "span_mm": round(span, 2)}
+    except Exception:
+        return None
+
+
+def _bind_row(file_name, file_path, pno, m, wmm, hmm, side, need_mm,
+              judge="strict", loose_pct=_BIND_SOFT_RATIO):
+    """一页一行结果。
+
+    两套标准：
+      严格——最外缘有一点墨迹压进要求线就算不够；
+      宽松——线内那点墨迹占比不超过 loose_pct、且横向跨度不超过 5 mm，当零星，不算压字。
+    """
+    base = hmm if side in ("top", "bottom") else wmm
+    pct = m[side]
+    got_mm = base * pct / 100.0
+    ok = bool((got_mm + 0.05) >= need_mm)
+    soft = None
+    if not ok and judge != "strict":
+        bd = _bind_band(m, side, need_mm, base)
+        try:
+            lim = max(0.0, float(loose_pct))
+        except Exception:
+            lim = _BIND_SOFT_RATIO
+        if bd and 0 < bd["span_mm"] <= _BIND_SOFT_SPAN and bd["ratio"] <= lim:
+            ok = True          # 线里那点墨迹是一小块，不算内容压线
+            soft = bd
+    row = {
+        "file": file_name,
+        "path": file_path,
+        "page": pno,
+        "blank": bool(m.get("blank")),
+        "top": round(float(hmm * m["top"] / 100.0), 1),
+        "bottom": round(float(hmm * m["bottom"] / 100.0), 1),
+        "left": round(float(wmm * m["left"] / 100.0), 1),
+        "right": round(float(wmm * m["right"] / 100.0), 1),
+        "top_pct": round(float(m["top"]), 1),
+        "bottom_pct": round(float(m["bottom"]), 1),
+        "left_pct": round(float(m["left"]), 1),
+        "right_pct": round(float(m["right"]), 1),
+        "side": side,
+        "got_mm": round(float(got_mm), 1),
+        "got_pct": round(float(pct), 1),
+        "need_pct": round(need_mm / base * 100.0, 2) if base else 0.0,
+        "wmm": round(wmm, 1),
+        "hmm": round(hmm, 1),
+        "thumb": "",
+        "ok": ok,
+        "soft": bool(soft),
+    }
+    if soft:
+        row["soft_span"] = soft["span_mm"]
+        row["soft_ratio"] = soft["ratio"]
+    return row, ok
+
+
+_BIND_THUMB_DIR = None
+
+
+def _bind_thumb_dir(renew=False):
+    """整页预览的落盘目录。检测开始时换新目录清旧垃圾；
+    平时（翻页取图）复用当前目录，否则刚取到的图会被下一个请求删掉。"""
+    global _BIND_THUMB_DIR
+    import shutil as _sh
+    import tempfile as _tf
+    if renew or not _BIND_THUMB_DIR:
+        if _BIND_THUMB_DIR:
+            _drop_tmp(_BIND_THUMB_DIR)     # 换一轮就回收上一轮，别只从登记表里漏掉
+        _BIND_THUMB_DIR = _tmpdir("ftb_bind_")
+    return Path(_BIND_THUMB_DIR)
+
+
+def bind_page_png(path, page_no=1, max_px=1600):
+    """按需把某一页渲染成 PNG（整页，不是小缩略图）。返回临时文件路径，失败返回 None。"""
+    fp = Path(str(path)).expanduser()
+    if not fp.is_file():
+        return None
+    try:
+        page_no = int(page_no)
+    except Exception:
+        page_no = 1
+    try:
+        gen = _bind_pdf_pages(fp) if fp.suffix.lower() == ".pdf" else _bind_img_pages(fp)
+        picked = None
+        for pno, img, wmm, hmm in gen:
+            if pno == page_no:
+                picked = img
+                break
+            try:
+                img.close()
+            except Exception:
+                pass
+        if picked is None:
+            return None
+        im = picked.copy()
+        try:
+            picked.close()
+        except Exception:
+            pass
+        _im_mod = pil_image()
+        if max(im.size) > max_px:
+            k = max_px / float(max(im.size))
+            im = im.resize((max(1, int(im.size[0] * k)), max(1, int(im.size[1] * k))), _im_mod.LANCZOS)
+        out_dir = _bind_thumb_dir()
+        import hashlib as _hl
+        key = _hl.md5((str(fp) + "|" + str(page_no)).encode("utf-8", "ignore")).hexdigest()[:12]
+        tp = out_dir / ("pg_%s.png" % key)
+        if tp.is_file() and tp.stat().st_mtime >= fp.stat().st_mtime:
+            return tp
+        im.save(tp, "PNG")
+        try:
+            im.close()
+        except Exception:
+            pass
+        return tp
+    except Exception:
+        return None
+
+
+_BIND_CACHE = {}
+_BIND_CACHE_MAX = 6000          # 按页算，几千页的量级够用了
+
+
+def _bind_sig(f):
+    """文件指纹：路径 + 修改时间 + 大小。文件一动指纹就变，缓存自然失效。"""
+    try:
+        st = f.stat()
+        return (str(f), int(st.st_mtime), int(st.st_size))
+    except Exception:
+        return None
+
+
+def _bind_cache_get(sig):
+    if sig is None:
+        return None
+    return _BIND_CACHE.get(sig)
+
+
+def _bind_cache_put(sig, pages):
+    if sig is None:
+        return
+    if len(_BIND_CACHE) > _BIND_CACHE_MAX:
+        _BIND_CACHE.clear()
+    _BIND_CACHE[sig] = pages
+
+
+def bind_check(paths, size="medium", side="left", custom_mm=0.0, limit=_BIND_LIMIT,
+               judge="strict", loose_pct=_BIND_SOFT_RATIO):
+    """逐页量四周留白，按选定方向那一侧判断够不够装订。
+
+    返回 dict：
+      need_mm/need_pct  这一侧要求留多宽（毫米 / 按纸宽或纸高的百分比）
+      rows              每页一行：四边的毫米和百分比、这一页算不算过
+      files/pages/bad   汇总
+    """
+    files = _bind_walk(paths)
+    if not files:
+        raise ValueError("先选要检测的文件或文件夹")
+    folder = ""
+    try:
+        _raw = [str(x) for x in (paths if isinstance(paths, (list, tuple)) else [paths]) if str(x).strip()]
+        if len(_raw) == 1 and Path(_raw[0]).is_dir():
+            folder = Path(_raw[0]).name
+    except Exception:
+        folder = ""
+    side = str(side or "left").lower()
+    if side not in _BIND_SIDES:
+        side = "left"
+    judge = "strict" if str(judge or "").lower() == "strict" else "loose"
+    try:
+        loose_pct = max(0.0, float(loose_pct))
+    except Exception:
+        loose_pct = _BIND_SOFT_RATIO
+    try:
+        custom_mm = float(custom_mm or 0)
+    except Exception:
+        custom_mm = 0.0
+    need_mm = custom_mm if custom_mm > 0 else _BIND_LEVELS.get(str(size).lower(), 25.4)
+
+    rows, pages, bad, skipped = [], 0, 0, 0
+    _ = _bind_thumb_dir(renew=True)     # 预览图单独按需渲染，这里只要把上一轮的旧图清掉
+
+    # 一个文件量完，返回这一文件的 [(行, 是否合格)]。放线程池里跑，
+    # 解码和 PDF 渲染都是 C 层，多线程能真并行，结果顺序仍按文件顺序拼回来。
+    def _bind_one_file(f):
+        got = []
+        try:
+            sig = _bind_sig(f)
+            cached = _bind_cache_get(sig)
+            if cached is not None:
+                # 同一份文件量过一次就不再解码：换方向、换档位点第二次是瞬时的
+                for pno, m, wmm, hmm in cached:
+                    row, ok = _bind_row(f.name, str(f), pno, m, wmm, hmm, side, need_mm, judge, loose_pct)
+                    got.append((row, ok))
+                return got
+            gen = _bind_pdf_pages(f) if f.suffix.lower() == ".pdf" else _bind_img_pages(f, gray=True)
+            measured = []
+            for pno, img, wmm, hmm in gen:
+                try:
+                    m = _bind_measure(img)
+                finally:
+                    try:
+                        img.close()
+                    except Exception:
+                        pass
+                if not m:
+                    continue
+                measured.append((pno, m, wmm, hmm))
+                row, ok = _bind_row(f.name, str(f), pno, m, wmm, hmm, side, need_mm, judge, loose_pct)
+                got.append((row, ok))
+            _bind_cache_put(sig, measured)
+        except Exception as exc:
+            got.append(({"file": f.name, "path": str(f), "page": 0, "err": str(exc)[:200]}, None))
+        return got
+
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        import os as _os
+        _nw = max(1, min(2, (_os.cpu_count() or 2)))
+    except Exception:
+        _nw = 1
+    if _nw > 1 and len(files) > 1:
+        _pool = ThreadPoolExecutor(max_workers=_nw)
+        _it = _pool.map(_bind_one_file, files)
+    else:
+        _pool = None
+        _it = (_bind_one_file(f) for f in files)
+    try:
+        for chunk in _it:
+            for row, ok in chunk:
+                if "err" in row:
+                    rows.append(row)
+                    continue
+                if pages >= limit:
+                    skipped += 1
+                    continue
+                pages += 1
+                if not ok:
+                    bad += 1
+                rows.append(row)
+    finally:
+        if _pool is not None:
+            _pool.shutdown(wait=True)
+    if not rows:
+        raise ValueError("这些文件里没量出一页，可能都是空的或者打不开")
+
+    worst = None
+    for r in rows:
+        if r.get("err"):
+            continue
+        if worst is None or r["got_mm"] < worst["got_mm"]:
+            worst = r
+    base_note = "按纸宽" if side in ("left", "right") else "按纸高"
+    return {
+        "ok": True,
+        "side": side,
+        "size": str(size),
+        "custom_mm": custom_mm,
+        "need_mm": round(need_mm, 1),
+        "pages": pages,
+        "files": len(files),
+        "bad": bad,
+        "skipped": skipped,
+        "limit": limit,
+        "note": base_note,
+        "folder": folder,
+        "judge": judge,
+        "loose_pct": round(loose_pct, 2),
+        "worst": worst,
+        "rows": rows,
+    }
+
+
+def bind_export_xlsx(rows, out_path, folder="", title=""):
+    """把当前看到的这份清单写成 Excel：序号 / 照片名称 / 结论。
+    拖进去的是文件夹时，第一行写文件夹名当表头。"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "装订检测"
+    r = 1
+    if folder:
+        c = ws.cell(r, 1, folder)
+        c.font = Font(bold=True, size=12)
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=3)
+        ws.cell(r, 1).alignment = Alignment(horizontal="left", vertical="center")
+        ws.row_dimensions[r].height = 22
+        r += 1
+    heads = ["序号", "照片名称", "结论"]
+    for i, h in enumerate(heads, start=1):
+        c = ws.cell(r, i, h)
+        c.font = Font(bold=True)
+        c.alignment = Alignment(horizontal="center", vertical="center")
+    r += 1
+    for i, it in enumerate(rows or [], start=1):
+        name = str(it.get("name") or "")
+        ok = bool(it.get("ok"))
+        gap = it.get("gap")
+        if ok and it.get("soft"):
+            try:
+                tail = "够（零星墨迹 %.1f mm）" % float(it.get("softSpan") or 0)
+            except Exception:
+                tail = "够（零星墨迹）"
+        elif ok:
+            tail = "够"
+        else:
+            tail = "不够（差 %s mm）" % gap if gap not in (None, "") else "不够"
+        ws.cell(r, 1, i).alignment = Alignment(horizontal="center")
+        ws.cell(r, 2, name)
+        ws.cell(r, 3, tail)
+        r += 1
+    ws.column_dimensions[get_column_letter(1)].width = 7
+    ws.column_dimensions[get_column_letter(2)].width = 46
+    ws.column_dimensions[get_column_letter(3)].width = 20
+    ws.freeze_panes = ws.cell(2 if not folder else 3, 1)
+    outp = Path(str(out_path))
+    outp.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(outp))
+    return str(outp)
 
 
 if __name__ == "__main__":

@@ -25,14 +25,16 @@ STAGE = BUILD / "stage_gui"
 #   FTB_RUNTIME=.build/runtime38 FTB_OUT=FileToolbox-1.3-win7-x64.exe FTB_WIN7=1
 RT_DIR = Path(os.environ["FTB_RUNTIME"]) if os.environ.get("FTB_RUNTIME") else BUILD / "runtime"
 OUT_EXE = ROOT / (os.environ.get("FTB_OUT") or "FileToolbox.exe")
+EXE_NAME = "FileToolbox.exe"
+FOLDER_NAME = os.environ.get("FTB_FOLDER") or "FileToolbox-win-x64"
 LAUNCHER_SRC = BUILD / "host.cpp"
 WV2 = BUILD / "wv2"
 MAGIC = 0x3142544659585A4C            # 必须和 launcher.c 里的 PAYLOAD_MAGIC 对上
 NOTE = """文件工具箱 5.0.0
 =================
 
-双击 文件工具箱.exe 就会打开界面。第一次启动会把自己解到
-%LOCALAPPDATA%\\FileToolbox\\1，之后每次都直接用，不重复解。
+双击 FileToolbox.exe 就会打开界面。程序数据默认放在 exe 旁边的
+.ftb_data 文件夹里；该目录不可写时，才退回系统用户目录。
 
 界面上能干的：
   窗口是程序自己的窗口，文件可以直接拖进窗口里用
@@ -96,6 +98,24 @@ def find_zig():
     raise SystemExit("找不到 zig，没法编 exe")
 
 
+def find_zig_rc():
+    # 资源编译（rc）只产出 PE 资源对象，不链 C 运行库，对运行库无要求；
+    # 而 0.11 没有 rc 命令，所以 rc 单独用一个支持 rc 的 zig（0.17/0.12+），
+    # C++ 主程序仍由 find_zig() 的 0.11 链 msvcrt，保 Win7/8 可起。
+    if os.environ.get("FTB_ZIG_RC"):
+        p = Path(os.environ["FTB_ZIG_RC"])
+        if p.exists():
+            return p
+        raise SystemExit(f"FTB_ZIG_RC 指向的 zig 不存在：{p}")
+    if ZIG.exists():
+        return ZIG
+    import shutil as sh
+    p = sh.which("zig")
+    if p:
+        return Path(p)
+    raise SystemExit("找不到 zig，没法编 rc")
+
+
 def make_en():
     """生成 app/en（静态英文页），必须在塞进 payload 之前跑。"""
     import subprocess as sp
@@ -154,10 +174,13 @@ def stage_files():
         n = 0
         for d in sorted(ucrt_src.glob("*.dll")):
             shutil.copy2(d, STAGE / "runtime" / d.name)
+            # 外壳 FileToolbox.exe 在包根目录，Windows 只会在 exe 同级和系统目录找 DLL，
+            # 不会去 runtime/ 子目录找。只放进 runtime 的话，Win7 上外壳自己就先报缺库。
+            shutil.copy2(d, STAGE / d.name)
             n += 1
         if n < 40:
             raise SystemExit(f"UCRT 只找到 {n} 个 DLL，不够，别打残缺包")
-        log(f"UCRT 已随包：{n} 个 DLL（Win7 免装 KB2999226）")
+        log(f"UCRT 已随包：{n} 个 DLL（runtime/ 和根目录各一份，Win7 免装 KB2999226）")
     log(f"运行时已解出：{len(list(STAGE.rglob('*')))} 个条目")
 
     shutil.copy2(ROOT / "filetool.py", STAGE / "filetool.py")
@@ -165,12 +188,37 @@ def stage_files():
     # 纯 Python 库：表格(openpyxl/et_xmlfile)
     libs0 = STAGE / "pylibs"
     libs0.mkdir(exist_ok=True)
-    for name in ("openpyxl", "et_xmlfile"):
+    for name in ("openpyxl", "et_xmlfile", "docx"):
         src = ROOT / "pylibs" / name
         if not src.is_dir():
             raise SystemExit(f"缺少 pylibs/{name}")
         shutil.copytree(src, libs0 / name,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # 图片引擎 Pillow 和 HEIC 解码（libheif/x265）只有 Windows 原生二进制，
+    # 读 Word 靠 python-docx，它又非要 lxml（C 扩展）；两者都得随包，
+    # 不然 Word 校对 / 排序号 / 合并 / 删除在别人机器上直接报 No module named 'docx'。
+    # lxml 放在 .build/pylibs_win（cp312）和 pylibs_win38（cp38），跟着下面一起搬。
+    # 单独放 .build/pylibs_win，打包时整体搬进 pylibs。缺了的话图片转格式、
+    # 压缩、分组、图片转 PDF 在包里全都用不了 —— 之前就是这么少的。
+    # Win7 包走 Python 3.8，二进制必须换成 cp38 那套（cp312 的 .pyd 在 3.8 上加载不了）；
+    # 两套库目录各自完整，不混用。
+    winlibs = BUILD / ("pylibs_win38" if os.environ.get("FTB_WIN7") else "pylibs_win")
+    if not winlibs.is_dir() and os.environ.get("FTB_WIN7"):
+        raise SystemExit(f"缺少 {winlibs}（Win7 用的 cp38 二进制库）")
+    if winlibs.is_dir():
+        n_win = 0
+        for d in sorted(winlibs.iterdir()):
+            if d.name.startswith("__"):
+                continue
+            if d.is_dir():
+                shutil.copytree(d, libs0 / d.name,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            else:
+                shutil.copy2(d, libs0 / d.name)
+            n_win += 1
+        log(f"图片引擎已随包：Pillow + HEIC 解码（{n_win} 项）")
+    else:
+        log("! 没有 .build/pylibs_win：图片转格式 / 压缩 / 分组在包里会不可用")
     # 自带的解压小工具：7zr 解 7z，UnRAR 解 rar，从此不要求系统装 7-Zip / WinRAR
     tool_src = BUILD / "x86work" / "tools"
     tool_dst = STAGE / "tool"
@@ -190,6 +238,21 @@ def stage_files():
 
     # 界面内核：窗口靠它渲染，启动时从缓存目录加载
     shutil.copy2(WV2 / "WebView2Loader.dll", STAGE / "WebView2Loader.dll")
+
+    # 随包固定版 WebView2 内核（离线 Win8/8.1 机器没有 Evergreen 运行库时用它）。
+    # 源码阶段这份松散目录可能还没拿到：缺了只告警，不拦构建；到位后再打进包。
+    rt_src = BUILD / "wv2" / "runtime"
+    rt_dst = STAGE / "WebView2Runtime"
+    rt_exe = None
+    if rt_src.is_dir():
+        for cand in rt_src.rglob("msedgewebview2.exe"):
+            rt_exe = cand.parent
+            break
+    if rt_exe is not None:
+        shutil.copytree(rt_exe, rt_dst, dirs_exist_ok=True)
+        log(f"随包 WebView2 固定版内核已放入 WebView2Runtime（{rt_exe.name}）")
+    else:
+        log("! 未找到随包 WebView2 固定版内核（wv2/runtime），本包将依赖系统已装运行库")
 
     app_dst = STAGE / "app"
     app_dst.mkdir()
@@ -273,6 +336,16 @@ def make_payload() -> tuple[Path, int]:
     return out, out.stat().st_size
 
 
+def _zig_env() -> dict:
+    """zig 在 overlay/某些网络盘上 tmp→o rename 落盘会失败；
+    把缓存指到一个可写同盘目录（可用 FTB_ZIG_CACHE 覆盖）。"""
+    env = os.environ.copy()
+    cache = Path(os.environ.get("FTB_ZIG_CACHE", "/tmp/user/zig-cache"))
+    cache.mkdir(parents=True, exist_ok=True)
+    env["XDG_CACHE_HOME"] = str(cache)
+    return env
+
+
 def build_launcher() -> Path:
     exe = BUILD / "host.exe"
     res = BUILD / "host.res"
@@ -280,8 +353,8 @@ def build_launcher() -> Path:
     rc = BUILD / "host.rc"
     if not res.exists() or (ico.exists() and res.stat().st_mtime < ico.stat().st_mtime) or \
             (rc.exists() and res.stat().st_mtime < rc.stat().st_mtime):
-        r = subprocess.run([str(find_zig()), "rc", str(rc), str(res)],
-                           capture_output=True, text=True)
+        r = subprocess.run([str(find_zig_rc()), "rc", str(rc), str(res)],
+                           capture_output=True, text=True, env=_zig_env())
         if r.returncode != 0:
             print(r.stdout[-2000:], r.stderr[-2000:])
             raise SystemExit("资源编译失败")
@@ -300,8 +373,8 @@ def build_launcher() -> Path:
            str(res),
            "-lc++",
            "-lole32", "-loleaut32", "-luuid", "-luser32", "-ladvapi32",
-           "-lshell32", "-lshlwapi", "-lgdi32"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+           "-lshell32", "-lshlwapi", "-lgdi32", "-lgdiplus"]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=_zig_env())
     if r.returncode != 0:
         print(r.stdout[-2000:], r.stderr[-2000:])
         raise SystemExit("宿主编译失败")
@@ -337,18 +410,47 @@ def verify(path: Path):
     assert sub == 2 and ok_magic and tail_ok, "产物结构不对"
 
 
+def package_folder() -> Path:
+    """把绿色主文件夹压成带顶层目录的 zip，解压即一个主文件夹。"""
+    out = ROOT / f"{FOLDER_NAME}.zip"
+    if out.exists():
+        out.unlink()
+    t0 = time.time()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for p in sorted(STAGE.rglob("*")):
+            if p.is_file():
+                arc = f"{FOLDER_NAME}/{p.relative_to(STAGE)}".replace("\\", "/")
+                zf.write(p, arc)
+    log(f"绿色包已压好：{out.stat().st_size/1048576:.1f} MB，{time.time()-t0:.1f} 秒")
+    return out
+
+
+def verify_folder():
+    must = [
+        STAGE / EXE_NAME,
+        STAGE / "runtime" / "python.exe",
+        STAGE / "app" / "server.py",
+        STAGE / "WebView2Loader.dll",
+        STAGE / "WebView2Runtime" / "msedgewebview2.exe",
+    ]
+    for m in must:
+        if not m.exists():
+            raise SystemExit(f"绿色包缺文件：{m.relative_to(STAGE)}")
+    log("主文件夹必备文件齐全")
+
+
 def main():
     ver = sync_version()
-    print(f"构建界面版  v{ver}")
+    print(f"构建界面绿色版  v{ver}")
     find_zig()
     make_en()
     build_cn_app_js()
     stage_files()
-    payload, size = make_payload()
     exe = build_launcher()
-    total = assemble(exe, payload)
-    verify(OUT_EXE)
-    print(f"  完成：{OUT_EXE}  {total/1048576:.1f} MB")
+    shutil.copy2(exe, STAGE / EXE_NAME)
+    verify_folder()
+    out = package_folder()
+    print(f"  完成：{out}  {out.stat().st_size/1048576:.1f} MB")
 
 
 if __name__ == "__main__":

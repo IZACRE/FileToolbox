@@ -234,15 +234,18 @@ def _lib_can_write(fmt) -> bool:
     if code:
         import tempfile
         info = SF_INFO(0, 44100, 1, code, 0, 0)
-        tmp = tempfile.mktemp(suffix="." + fmt)
-        h = d.sf_open(tmp.encode("utf-8"), SFM_WRITE, ctypes.byref(info))
-        if h:
-            ok = True
-            d.sf_close(h)
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+        # 探测要真的建个文件：以前在 Temp 根下 mktemp 出 tmpxxxx.mp3，建完再删，
+        # 删那一下失败（还被占着）就在 Temp 里永久留一个认不出的 mp3。
+        # 改成独占目录 + 名字带 pid，无论成败整个目录一起收，强杀后也能被下次启动扫掉。
+        probe_dir = tempfile.mkdtemp(prefix=f"ftprobe_{os.getpid()}_")
+        try:
+            tmp = str(Path(probe_dir) / ("probe." + fmt))
+            h = d.sf_open(tmp.encode("utf-8"), SFM_WRITE, ctypes.byref(info))
+            if h:
+                ok = True
+                d.sf_close(h)
+        finally:
+            shutil.rmtree(probe_dir, ignore_errors=True)
     _LIB_CAN[fmt] = ok
     return ok
 

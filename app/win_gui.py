@@ -78,8 +78,20 @@ def main():
             pass
         _bail(EXIT_NO_SERVER, "后端没有起来，改用浏览器打开")
 
+    # 任务栏按这个名字找 .desktop 的图标，不设的话会显示成 py 的默认图标
+    try:
+        from gi.repository import GLib
+        GLib.set_prgname("FileToolbox")
+        GLib.set_application_name("文件工具箱")
+    except Exception:
+        pass
+
     win = Gtk.Window()
     win.set_title("文件工具箱 FileToolbox")
+    try:
+        win.set_wmclass("FileToolbox", "FileToolbox")
+    except Exception:
+        pass
     win.set_default_size(1200, 820)
     win.set_position(Gtk.WindowPosition.CENTER)
     icon = os.path.join(HERE, "icon.png")

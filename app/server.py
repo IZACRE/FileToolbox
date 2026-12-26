@@ -21,9 +21,10 @@ import sys
 import threading
 import re
 import shutil
+import tempfile
 import warnings
 import time
-from urllib.parse import urlparse, parse_qs, quote
+from urllib.parse import urlparse, parse_qs
 import traceback
 import webbrowser
 
@@ -43,6 +44,20 @@ ROOT = HERE.parent                          # runtime、pylibs、filetool.py 都
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(HERE))
 
+# 可写状态目录：宿主用 --data-dir 传入（绿色包程序目录可能只读）；
+# 兜底用程序目录或 FTB_DATA_DIR。drop.txt / lang.txt / url.txt / boot.log 都落这里。
+def _data_dir():
+    a = sys.argv
+    for i, x in enumerate(a):
+        if x == "--data-dir" and i + 1 < len(a):
+            return Path(a[i + 1])
+    if os.environ.get("FTB_DATA_DIR"):
+        return Path(os.environ["FTB_DATA_DIR"])
+    return ROOT
+
+DATA_DIR = _data_dir()
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
 # 音频转格式的内核（本目录 audio.py + libsndfile 的 dll）
 # 注意：必须放在 sys.path 配好之后。原来写在上面的位置，那时候 app 目录
 # 还没进搜索路径，import 必然失败，表现就是「音频内核没加载上」。
@@ -61,6 +76,20 @@ _TOKEN = secrets.token_urlsafe(18)
 _LAST_SEEN = 0.0        # 界面最后一次打招呼的时间
 _SEEN_ONCE = False      # 见过第一次心跳之后，才启用「人走了就自杀」
 _LOCK = threading.Lock()          # 同一时间只跑一个操作，别让两个加密互抢
+
+# 只负责「看一眼」的接口：不写文件、不动状态，只读内存或磁盘。
+# 这些不进 _LOCK。原因见 locktest：全局锁把校对一个大文件（3 秒）锁住的
+# 时候，心跳 ping 也得排 2.7 秒才回来，界面表现为进度条不动、按钮点不动，
+# 心跳连续失败还会误报「和后端的连接断了」。写操作照旧排队。
+_READONLY = frozenset({
+    "/api/ping", "/api/info", "/api/bye", "/api/sysinfo", "/api/diskfree",
+    "/api/places", "/api/caps", "/api/drop/poll",
+    "/api/console/poll", "/api/console/clear",
+    "/api/clean/preview", "/api/clean/progress",
+    "/api/peek", "/api/ls", "/api/manifest", "/api/scan",
+    "/api/xls/names", "/api/xls/cells", "/api/fill/cols",
+    "/api/seq-plan",
+})
 
 
 # ---------------------------------------------------------------- 复用后端
@@ -99,6 +128,15 @@ def _load_backend():
 
 
 F = _load_backend()
+
+
+def T(zh: str, en_s: str) -> str:
+    """同一句话的中英两版，按后端当前输出语言挑一个。
+
+    以前这几处各自在函数里现造一个局部 T，漏写一个地方就 NameError
+    （"完成"那条在没传 out 的路径上就是这么崩的），所以提到模块级统一放这。
+    """
+    return en_s if getattr(F, "OUT_LANG", "zh") == "en" else zh
 
 
 # 每个按钮背后到底是哪条命令——后台页要看得见，才好对账
@@ -245,7 +283,8 @@ def api_manifest(body):
                out="", no_open=True)
     log = _clean_log(log)
     m = re.search(r"清单已导出[:：]\s*(.+?)\s*$", log, re.M)
-    return {"log": log, "file": (m.group(1).strip() if m else "")}
+    f = m.group(1).strip() if m else ""
+    return {"log": log, "file": f, "out": f, "openFile": f}
 
 
 
@@ -336,7 +375,8 @@ def api_vault(body):
                 log += f"\n原件没删掉：{p}（{exc}）"
     if wiped:
         log += f"\n原件已清理 {wiped} 项，柜子外面不留明文了。"
-    return {"log": log, "box": box, "wiped": wiped, "recovery": rec}
+    return {"log": log, "box": box, "wiped": wiped, "recovery": rec,
+            "out": _out_from_log(log, str(box) if box else None)}
 
 
 def _assert_ok(log):
@@ -397,39 +437,14 @@ def api_vault_list(body):
     return {"log": _clean_log(log)}
 
 
-def api_hide(body):
-    raw = [x for x in (body.get("paths") or []) if str(x).strip()]
-    if not raw:
-        raise ValueError("还没选要藏的东西")
-    log = call(F.cmd_hide, paths=raw, name=None, to=None)
-    return {"log": _clean_log(log)}
 
 
-def api_show(body):
-    log = call(F.cmd_show, idx=[])
-    return {"log": _clean_log(log)}
 
 
-def api_unhide(body):
-    idx = [str(x) for x in (body.get("idx") or []) if str(x).strip()]
-    if not idx:
-        raise ValueError("没给编号")
-    log = call(F.cmd_show, idx=idx)
-    return {"log": _clean_log(log)}
 
 
-def api_lock(body):
-    raw = (body.get("path") or "").strip().strip('"')
-    if not raw:
-        raise ValueError("还没选文件夹")
-    log = call(F.cmd_lock, path=raw)
-    return {"log": _clean_log(log)}
 
 
-def api_unlock(body):
-    raw = (body.get("path") or "").strip().strip('"')
-    log = call(F.cmd_unlock, path=raw)
-    return {"log": _clean_log(log)}
 
 
 _RANGE = re.compile(r"\{(\d+)\s*-\s*(\d+)\}")
@@ -770,7 +785,7 @@ def api_rename_apply(body):
             if not src.exists():
                 failed.append(f"{src.name}（原文件已经被挪走了）")
                 continue
-            src.rename(dst)
+            Path(F._lp(str(src))).rename(F._lp(str(dst)))
             done += 1
         except OSError as exc:
             failed.append(f"{src.name}（{exc}）")
@@ -898,6 +913,37 @@ def api_xlsnames(body):
     if not names:
         raise ValueError(f"第 {idx + 1} 列是空的")
     return {"names": names, "count": len(names), "file": str(f), "col": idx}
+
+
+def api_bindexport(body):
+    """把界面上这份清单导出成 Excel（序号 / 照片名称 / 结论）。"""
+    rows = body.get("rows") or []
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("这份清单是空的，没得导")
+    folder = (body.get("folder") or "").strip()
+    import time as _t
+    dir_raw = (body.get("outDir") or "").strip()
+    base = Path(dir_raw).expanduser() if dir_raw else Path.home()
+    try:
+        if not base.is_dir():
+            base = Path.home()
+    except Exception:
+        base = Path.home()
+    out = str(base / ("装订检测_%s.xlsx" % _t.strftime("%Y%m%d_%H%M%S")))
+    path = F.bind_export_xlsx(rows, out, folder=folder)
+    return {"ok": True, "path": path}
+
+
+def api_bindpage(body):
+    """装订检测右栏的整页预览：按文件名+页码现场渲染。"""
+    raw = (body.get("p") or "").strip()
+    if not raw:
+        return None
+    try:
+        n = int(str(body.get("n") or "1"))
+    except Exception:
+        n = 1
+    return F.bind_page_png(raw, n)
 
 
 def api_thumb(body):
@@ -1128,7 +1174,7 @@ def api_pdfsplit(body):
         try:
             from pypdf import PdfReader
             if PdfReader(f).is_encrypted:
-                return {"need_password": True, "names": [Path(f).name], "log": ""}
+                return {"need_password": True, "names": [Path(f).name], "log": "", "out": None}
         except Exception:
             pass       # 探不出来就照常往下试，真打不开再报
 
@@ -1143,10 +1189,24 @@ def api_pdfsplit(body):
                or "wrong password" in low or "incorrect password" in low
                or "encrypted" in low and "密码" not in log):
         return {"need_password": True, "names": [Path(f).name], "wrong": True, "log": log}
-    return {"need_password": False, "log": log}
+    return {"need_password": False, "log": log, "out": _out_from_log(log)}
 
 
 # ---------- Word 拆分（智能 / 按页 / 按标记） ----------
+# 结论行里的产物路径两种写法：老命令是「位置：/x/y」，新命令是「→ /x/y」
+_PATH_RE = re.compile(
+    r"(?:输出|位置|解到|存到|放进|建好了|已拆成[^→]*?)[：:]?\s*(?:→\s*)?(/[^\s].*?|[A-Za-z]:\\[^\s].*?)\s*$",
+    re.M)
+
+
+def _out_from_log(log, extra=None):
+    """后端各命令的结论行里带产物路径（「位置：/x/y」「输出：/x/y」），捞出来给前端做「打开所在位置」。"""
+    m = _PATH_RE.search(log or "")
+    if m:
+        return m.group(1).strip(" （(")
+    return extra
+
+
 def api_wordsplit(body):
     f = (body.get("file") or "").strip()
     if not f or not Path(f).exists():
@@ -1167,7 +1227,7 @@ def api_wordsplit(body):
         log = _clean_log(call(F.cmd_word_split, **kw))
     except RuntimeError as exc:
         raise ValueError(str(exc))
-    return {"log": log}
+    return {"log": log, "out": _out_from_log(log)}
 
 
 # ---------- Excel 拆分（按列值 / 每 N 行 / 每张工作表） ----------
@@ -1185,7 +1245,7 @@ def api_xlssplit(body):
         "sheet": (body.get("sheet") or "").strip() or None,
     }
     log = _clean_log(call(F.cmd_xlsx_split, **kw))
-    return {"log": log}
+    return {"log": log, "out": _out_from_log(log)}
 
 
 # ---------- 转 PDF ----------
@@ -1292,57 +1352,256 @@ def api_enc(body):
     return {"log": head_line + "\n" + "\n".join(chunks), "auto": True}
 
 
-# ---------- Word 表格 ⇄ Excel ----------
-def api_mailto(body):
-    """点说明里的邮箱：交给系统默认的邮件程序，并把收件人、标题填好。"""
-    addr = (body.get("to") or "").strip()
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}", addr):
-        raise ValueError("邮箱地址不对")
-    uri = ("mailto:" + addr + "?subject="
-           + quote("FileToolbox 使用反馈"))
-    ok = False
-    try:
-        if os.name == "nt":
-            # 明确走 ShellExecute：默认邮件程序、网页邮箱都会被系统自己挑一个
-            import ctypes
-            r = ctypes.windll.shell32.ShellExecuteW(None, "open", uri, None, None, 1)
-            ok = int(r) > 32
-        else:
-            import webbrowser
-            ok = bool(webbrowser.open(uri))
-    except Exception:
-        ok = False
-    if not ok:
-        raise ValueError(f"这台机器没找到能发邮件的程序，直接复制邮箱 {addr} 也能发")
-    return {"ok": True, "to": addr}
-
-
 def api_compare(body):
-    """两个文件直接对比。默认出"标注版"：差异画回原文件，同类型输出。"""
-    a = (body.get("a") or "").strip().strip('"')
+    """单文件走校对；两个文件走对比。只出面板数据，不产报告文件。"""
+    a = (body.get("a") or body.get("file") or "").strip().strip('"')
     b = (body.get("b") or "").strip().strip('"')
-    for tag, v in (("左边", a), ("右边", b)):
-        if not v:
-            raise ValueError(f"{tag}的文件还没选")
-        if not Path(v).exists():
-            raise ValueError(f"{tag}这个文件找不到：{Path(v).name}")
-    style = (body.get("style") or "mark").strip()
-    log = call(F.cmd_compare, a=a, b=b,
-               out=(body.get("out") or "").strip() or None, style=style)
-    log = _clean_log(log)
-    m = re.search(r"报告已生成[:：]\s*(.+?)\s*$", log, re.M)
-    report = m.group(1).strip() if m else ""
-    mk = re.search(r"标注版[:：]\s*(.+?)\s*$", log, re.M)
-    marked = mk.group(1).strip() if mk else ""
-    # 标注版做不成会退回清单，原因必须原样带给用户，不能让他以为选的就是清单
-    fb = re.search(r"\[降级\]\s*(.+?)\s*$", log, re.M)
-    fallback = fb.group(1).strip() if fb else ""
-    if not report and not marked:
-        # 类型不一样、文件坏了这类，得原话弹给用户，别只丢在运行记录里
-        err = re.search(r"\[错误\]\s*(.+)", log)
-        raise ValueError(err.group(1).strip() if err else "没比成，原因见下面的运行记录")
-    return {"log": log, "report": report, "marked": marked, "style": style,
-            "fallback": fallback}
+    if not a:
+        raise ValueError("先选要处理的文件")
+    if not Path(a).exists():
+        raise ValueError(f"这个文件找不到：{Path(a).name}")
+
+    # 校对勾选框：body.checks 可为数组，或 {key: true} 的对象；给了就用，没给走全量
+    raw_checks = body.get("checks")
+    if isinstance(raw_checks, dict):
+        checks = [k for k, v in raw_checks.items() if v]
+    elif isinstance(raw_checks, list):
+        checks = [str(x) for x in raw_checks if str(x).strip()]
+    else:
+        checks = []
+    if not checks:
+        checks = list(F._PR_CHECKS)      # 一个都没勾就按全部规则走
+
+    # 只有一个文件 → 校对；给了第二个文件 → 对比
+    # 两边都只在内存里算差异、喂给面板，不往人家文件夹里丢报告 docx。
+    # 唯一落盘的产物是面板上点「完成」生成的那份（已校对）副本。
+    if not b:
+        try:
+            pv = F.proofread_view(Path(a), set(checks), ext=True)
+        except Exception as exc:
+            raise ValueError(f"没校对成：{exc}")
+        n = len(pv.get("issues") or [])
+        log = f" 校对：{Path(a).name}\n"
+        log += f" 共 {n} 处需留意" if n else " 未发现明显问题"
+        return {"log": log, "report": "", "marked": "", "mark_origin": False,
+                "style": "proofread", "fallback": "", "out": "", "preview": pv}
+
+    if not Path(b).exists():
+        raise ValueError(f"右边这个文件找不到：{Path(b).name}")
+    # 差异只取数不写文件；标注版/清单那些 docx 已按用户要求拿掉
+    dv = F.compare_view(Path(a), Path(b))
+    if not dv:
+        raise ValueError("两边不是同一种文件（或有一份读不了），换同类型的两份再比")
+    dv["a_path"] = str(a)
+    dv["b_path"] = str(b)
+    n = dv.get("total") or 0
+    log = f" 正在对比：{Path(a).name}  ⇄  {Path(b).name}\n"
+    log += f" 共 {n} 处差异" if n else " 两边一样，没找出差异"
+    return {"log": log, "report": "", "marked": "", "style": "panel",
+            "fallback": "", "out": "", "openFile": "", "diffview": dv}
+
+
+def api_delete_preview(body):
+    """删除前预览：文件级统计数量/大小；文档级读段落/表格行列结构。"""
+    if body.get("file"):
+        f = Path(str(body["file"]).strip().strip('"')).expanduser()
+        if not f.is_file():
+            raise ValueError(f"找不到：{f.name}")
+        return {"structure": F._doc_structure(f)}
+    files = [str(x).strip().strip('"') for x in (body.get("files") or [])]
+    files = [x for x in files if x]
+    if not files:
+        raise ValueError("先选要删除的文件或文件夹")
+    res = F._trash_items([Path(x) for x in files], dry_run=True)
+    return {"result": res}
+
+
+def api_delete(body):
+    """执行删除。文件级进回收站；文档级出副本、保留原件。"""
+    files = [str(x).strip().strip('"') for x in (body.get("files") or [])]
+    files = [x for x in files if x]
+    if files:
+        res = F._trash_items([Path(x) for x in files], dry_run=False)
+        lines = []
+        for it in res["items"]:
+            if it["ok"]:
+                kind = "文件夹" if it["is_dir"] else "文件"
+                lines.append(f"{kind}：{it['name']}")
+            else:
+                lines.append(f"跳过：{it['name']}（{it['msg']}）")
+        log = "\n".join(lines) + \
+            f"\n完成：删除 {res['deleted']} 项，跳过 {res['skipped']} 项（均可在回收站还原）"
+        return {"log": _clean_log(log), "result": res}
+
+    f = (body.get("file") or "").strip().strip('"')
+    if not f:
+        raise ValueError("先选要处理的文件")
+    p = Path(f).expanduser()
+    if not p.is_file():
+        raise ValueError(f"找不到：{p.name}")
+    out = (body.get("out") or "").strip()
+    out_p = Path(out) if out else p.with_name(p.stem + "_已删除" + p.suffix)
+    target = (body.get("target") or "").strip()
+    res = F._delete_doc(p, body.get("axis") or "rows", target, out_p)
+    log = f"已生成副本：{res['out']}（原件保留）"
+    if res.get("bad"):
+        log += f"\n这些序号没识别出来：{', '.join(res['bad'])}"
+    if res.get("unmerged"):
+        log += f"\n解除了 {res['unmerged']} 处合并单元格"
+    if res.get("cleared"):
+        log += f"\n清空了 {res['cleared']} 个单元格的内容"
+    return {"log": _clean_log(log), "result": res}
+
+
+def api_clean_preview(body):
+    """清理维护预览：列出空文件夹 / 临时残留，不删。"""
+    raw = (body.get("path") or "").strip().strip('"')
+    if not raw:
+        raise ValueError("还没选文件夹")
+    p = Path(raw).expanduser()
+    if not p.is_dir():
+        raise ValueError(f"不是文件夹：{p}")
+    what = {w.strip() for w in (body.get("what") or "junk,empty").split(",") if w.strip()}
+    include_junk = "junk" in what
+    include_empty = "empty" in what
+    coll = F._collect_cleanup(p, include_junk, include_empty)
+    junk_all = coll["junk_files"]
+    empty_all = coll["empty_dirs"]
+    # 只回前 3 条示例，总数放 summary，避免一次摊开成百上千/十几万条明细
+    junk_files = [{"name": x.name, "path": str(x)} for x in junk_all[:3]]
+    empty_dirs = [{"name": (x.name or str(x)), "path": str(x)} for x in empty_all[:3]]
+    return {"junk_files": junk_files, "empty_dirs": empty_dirs,
+            "summary": {"junk": len(junk_all), "empty": len(empty_all)}}
+
+
+# 清理跑起来可能很久（十几万项），放后台线程跑，前端靠轮询把
+# 「共多少项 / 已清理多少项」实时写进运行记录，不再干等着转圈。
+# 注意：不能叫 ok —— 接口返回里的 ok 是"请求成功"的意思，跟清理了几项会打架
+_CLEAN_JOB = {"running": False, "stage": "", "total": 0, "done": 0, "name": "",
+              "seen": 0, "cleaned": 0, "skip": 0, "log": "", "error": ""}
+_CLEAN_LOCK = threading.Lock()
+
+
+def api_clean_start(body):
+    raw = (body.get("path") or "").strip().strip('"')
+    if not raw:
+        raise ValueError("还没选文件夹")
+    p = Path(raw).expanduser()
+    if not p.is_dir():
+        raise ValueError(f"不是文件夹：{p}")
+    what = {w.strip() for w in (body.get("what") or "junk,empty").split(",") if w.strip()}
+    include_junk = "junk" in what
+    include_empty = "empty" in what
+
+    with _CLEAN_LOCK:
+        if _CLEAN_JOB["running"]:
+            raise ValueError("上一次清理还没跑完，等它结束再来")
+        _CLEAN_JOB.update(running=True, stage="scan", total=0, done=0,
+                          name="", seen=0, cleaned=0, skip=0, log="", error="")
+
+    def work() -> None:
+        try:
+            def scan_prog(seen, _t, nm):
+                _CLEAN_JOB.update(seen=seen, name=nm or "")
+
+            items: list = []
+            deleted = skipped = 0
+
+            # 第一段：先收残留文件
+            coll = F._collect_cleanup(p, include_junk, False, progress=scan_prog)
+            junk = list(coll["junk_files"])
+            _CLEAN_JOB.update(stage="clean", total=len(junk), done=0, name="")
+            if junk:
+                r1 = F._trash_items(
+                    junk, dry_run=False,
+                    progress=lambda d, t, nm: _CLEAN_JOB.update(done=d, total=t, name=nm or ""))
+                items += r1["items"]
+                deleted += r1["deleted"]
+                skipped += r1["skipped"]
+
+            # 第二段：残留清掉之后再判空目录 —— 这样点一次就能收到位，
+            # 不用先清残留、再点一次清那些刚变空的文件夹。
+            if include_empty:
+                _CLEAN_JOB.update(stage="scan", name="", seen=0)
+                c2 = F._collect_cleanup(p, False, True, progress=scan_prog)
+                empties = list(c2["empty_dirs"])
+                _CLEAN_JOB.update(stage="clean",
+                                  total=deleted + skipped + len(empties),
+                                  done=deleted + skipped, name="")
+                if empties:
+                    base = deleted + skipped
+                    r2 = F._trash_items(
+                        empties, dry_run=False,
+                        progress=lambda d, t, nm: _CLEAN_JOB.update(
+                            done=base + d, total=base + t, name=nm or ""))
+                    items += r2["items"]
+                    deleted += r2["deleted"]
+                    skipped += r2["skipped"]
+
+            lines = []
+            for it in items:
+                if it["ok"]:
+                    kind = "文件夹" if it["is_dir"] else "残留"
+                    lines.append(f"{kind}：{it['name']}")
+                else:
+                    lines.append(f"跳过：{it['name']}（{it['msg']}）")
+            log = "\n".join(lines) + \
+                f"\n完成：清理 {deleted} 项，跳过 {skipped} 项（均可在回收站还原）"
+            _CLEAN_JOB.update(cleaned=deleted, skip=skipped, log=_clean_log(log))
+        except Exception as exc:
+            _CLEAN_JOB["error"] = str(exc)
+        finally:
+            _CLEAN_JOB["stage"] = "done"
+            _CLEAN_JOB["running"] = False
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True, "started": True}
+
+
+def api_clean_progress(body):
+    out = {k: _CLEAN_JOB[k] for k in
+           ("running", "stage", "total", "done", "name", "seen", "cleaned", "skip", "log", "error")}
+    out["ok"] = True
+    return out
+
+
+def api_clean(body):
+    """执行清理：命中项进回收站，可还原。"""
+    raw = (body.get("path") or "").strip().strip('"')
+    if not raw:
+        raise ValueError("还没选文件夹")
+    p = Path(raw).expanduser()
+    if not p.is_dir():
+        raise ValueError(f"不是文件夹：{p}")
+    what = {w.strip() for w in (body.get("what") or "junk,empty").split(",") if w.strip()}
+    include_junk = "junk" in what
+    include_empty = "empty" in what
+    coll = F._collect_cleanup(p, include_junk, include_empty)
+    targets = list(coll["junk_files"]) + list(coll["empty_dirs"])
+    res = F._trash_items(targets, dry_run=False)
+    lines = []
+    for it in res["items"]:
+        if it["ok"]:
+            kind = "文件夹" if it["is_dir"] else "残留"
+            lines.append(f"{kind}：{it['name']}")
+        else:
+            lines.append(f"跳过：{it['name']}（{it['msg']}）")
+    log = "\n".join(lines) + \
+        f"\n完成：清理 {res['deleted']} 项，跳过 {res['skipped']} 项（均可在回收站还原）"
+    return {"log": _clean_log(log), "result": res}
+
+
+def api_diskfree(body):
+    """取所在盘剩余空间，侧栏信息区显示。读不到就给 0，前端降级成 —。"""
+    import shutil
+    target = Path((body.get("path") or "").strip()).expanduser() if body.get("path") else Path.home()
+    if not target.exists():
+        target = Path.home()
+    try:
+        total, _used, free = shutil.disk_usage(str(target))
+        return {"free": free, "total": total, "root": str(target)}
+    except OSError:
+        return {"free": 0, "total": 0, "root": str(target)}
 
 
 def api_fill(body):
@@ -1357,6 +1616,22 @@ def api_fill(body):
                sheet=(body.get("sheet") or "").strip() or None,
                x2w=bool(body.get("x2w")))
     return {"log": _clean_log(log)}
+
+
+def api_backfill(body):
+    f = (body.get("file") or "").strip().strip('"')
+    if not f or not Path(f).is_file():
+        raise ValueError("先选要处理的文档（.docx / .xlsx）")
+    out = (body.get("out") or "").strip()
+    fp = Path(f)
+    out_p = Path(out) if out else fp.with_name(fp.stem + "_回填.xlsx")
+    res = F._backfill_doc(fp, out_p)
+    if "tables" in res:
+        detail = f"共 {res['tables']} 张表、{res['rows']} 行，已拼成规整二维表"
+    else:
+        detail = f"解除 {res['unmerged']} 处合并，补齐 {res['filled']} 个格子"
+    log = f"已生成副本：{res['out']}（原件保留）\n{detail}"
+    return {"log": _clean_log(log), "result": res}
 
 
 def api_fill_cols(body):
@@ -1516,22 +1791,30 @@ def api_ocr(body):
     if not paths:
         raise ValueError("先把图片加进来")
     save = str(body.get("save") or "").strip()
+    # save 是「存到哪个文件夹」。「设置 → 导出文件夹」填了就用它；
+    # 文字结果落成 识别结果.txt，表格结果落成 表格.xlsx。
+    save_dir = Path(save).expanduser() if save else None
+    if save_dir is not None and save_dir.suffix:      # 兼容有人直接给了文件路径
+        save_dir = save_dir.parent
     lang = str(body.get("lang") or "").strip() or None
     mode = str(body.get("mode") or "text").strip().lower()
 
     if mode == "table":
         try:
-            n_tab, path, engine, rows, note = F.ocr_table(paths, save_to=save or None)
+            n_tab, path, engine, rows, note = F.ocr_table(
+                paths, save_to=str(save_dir) if save_dir else None)
         except RuntimeError as exc:
             raise ValueError(str(exc))
         return {"log": f"[完成] {engine}把表格还原出来了：{note}，一共 {rows} 行，"
                        f"存到 {path.name}。行列是照字的实际位置摆的，认错的字也在格子里，"
                        f"打开核对一下。",
                 "text": "", "engine": engine, "ok": n_tab, "bad": 0,
-                "saved": str(path), "table": True}
+                "saved": str(path), "table": True, "out": str(path)}
 
     try:
-        text, engine, n_ok, n_bad = F.ocr_text(paths, lang=lang, save_to=save or None)
+        text_file = (save_dir / "识别结果.txt") if save_dir else None
+        text, engine, n_ok, n_bad = F.ocr_text(
+            paths, lang=lang, save_to=str(text_file) if text_file else None)
     except RuntimeError as exc:
         # 这些是我们自己写的中文原因，别再给用户挂一个 RuntimeError: 前缀
         raise ValueError(str(exc))
@@ -1540,10 +1823,126 @@ def api_ocr(body):
         tail += f"，{n_bad} 张没认出来"
     tail += "）"
     msg = f"[完成] {engine}认出 {len(text.strip().splitlines())} 行文字{tail}"
-    if save:
-        msg += f"，已存到 {save}"
+    if save_dir:
+        msg += f"，已存到 {save_dir.name}"
     return {"log": msg, "text": text, "engine": engine, "ok": n_ok, "bad": n_bad,
-            "saved": save}
+            "saved": str(text_file) if text_file else "", "out": str(text_file) if text_file else ""}
+
+
+# 这一轮的分组结果记在内存里：单组回车改名后，下一组还能对上号。
+# 不记的话每次改名都要重扫目录，改过的文件名一变，组号就跟第一次对不上了。
+_IG_CACHE = {}
+_IG_KEYS = []
+
+
+def api_imggroup(body):
+    """图片分组 + 按组改名。
+
+    分组判断全在 F.img_group_scan（只看版式，不认字）。
+    改名按用户在每组后面填的名字：一组 4 张填「合同」，就是 合同 / 合同 (1) / 合同 (2) / 合同 (3)。
+    """
+    with F._tmp_scope() as _mk:
+        return _api_imggroup(body, _mk)
+
+
+def _api_imggroup(body, _mk):
+    key = str(body.get("key") or "").strip()
+    names = body.get("names") or {}
+
+    # ---------- 改名：用上一轮缓下来的图和分组，别重扫 ----------
+    if body.get("rename"):
+        ent = _IG_CACHE.get(key) if key else None
+        if not ent:
+            raise ValueError("这轮分组结果已经过期了（或者中间换过图片）。"
+                             "重新点一次「开始分组」，再改名。")
+        imgs, res = ent["imgs"], ent["res"]
+        alias = ent.get("pdf") or {}
+        renamed = bad = 0
+        moved: dict = {}
+        # src 已经是真实文件（单页 PDF 会映射回它自己的 .pdf），直接改它的名
+        for src, dst in F.img_group_plan(imgs, res, names, alias):
+            try:
+                Path(F._lp(str(src))).rename(F._lp(str(dst)))
+                renamed += 1
+                moved[str(src)] = dst
+            except OSError:
+                bad += 1
+        for i, p in enumerate(imgs):
+            k = str(Path(alias.get(str(p), p)))
+            if k in moved:
+                imgs[i] = moved[k]
+        for g in res["groups"]:                      # 名单跟着刷成新名字
+            g["start_name"] = imgs[g["start"]].name
+            g["end_name"] = imgs[g["end"]].name
+        log = f"[完成] 改名结束：{renamed} 张图片改好了"
+        if bad:
+            log += f"，{bad} 张没改成（可能正被别的程序占着）"
+        return {"log": log, "groups": res["groups"], "mode": res["mode"],
+                "total": len(imgs), "renamed": renamed, "bad": bad, "warns": []}
+
+    # ---------- 分组 ----------
+    paths = [x for x in (body.get("paths") or []) if str(x).strip()]
+    if not paths:
+        raise ValueError("先把图片或文件夹加进来")
+    save = str(body.get("save") or "").strip()
+
+    imgs = F._pick_files(paths, F._IMG_GROUP_EXT, "图片")
+    if not imgs:
+        raise ValueError("这些地方没找到图片或 PDF")
+
+    # 单页 PDF 当成一张整页图：渲一张 png 参与比版式，改名仍改 PDF 自己
+    pdf_alias = {}      # 临时 png → 原 PDF
+    plain, pdfs = [], []
+    for p0 in imgs:
+        (pdfs if p0.suffix.lower() == ".pdf" else plain).append(p0)
+    tmp = None
+    if pdfs:
+        tmp = _mk("ftb_ig_")
+        for pdf in pdfs:
+            try:
+                png = F.pdf_page_to_png(pdf, tmp)
+            except RuntimeError as exc:
+                raise ValueError(str(exc))
+            pdf_alias[str(png)] = str(pdf)
+            plain.append(png)
+        imgs = plain
+    imgs = sorted(imgs, key=lambda p1: F._nat_key(p1.name))
+
+    try:
+        res = F.img_group_scan(imgs)
+    except RuntimeError as exc:
+        raise ValueError(str(exc))
+
+    # 结果里的名字：PDF 的页说成「xx.pdf 第 3 页」，别露出临时 png 名
+    def _nice(pth):
+        return Path(pdf_alias.get(str(pth), pth)).name
+
+    for g in res["groups"]:
+        g["start_name"] = _nice(imgs[g["start"]])
+        g["end_name"] = _nice(imgs[g["end"]])
+    if pdf_alias:
+        res["warns"].append(
+            f"里面有 {len(pdf_alias)} 个单页 PDF，当成整页图一起分组；"
+            "改名改的就是 PDF 的文件名。")
+
+    # 清单只在用户明确给了路径时才写；平时不产生任何多余文件
+    if save:
+        try:
+            F.img_group_csv(imgs, res, Path(save))
+        except OSError:
+            pass
+
+    if key:
+        _IG_CACHE[key] = {"imgs": imgs, "res": res, "pdf": pdf_alias}
+        _IG_KEYS.append(key)
+        while len(_IG_KEYS) > 8:                     # 只留最近 8 轮，别攒内存
+            _IG_CACHE.pop(_IG_KEYS.pop(0), None)
+
+    log = f"[完成] 分组结束：一共 {len(res['groups'])} 组（{len(imgs)} 张图片）"
+    return {"log": log, "groups": res["groups"], "mode": res["mode"],
+            "total": len(imgs), "saved": "", "renamed": 0,
+            "bad": 0, "warns": res["warns"],
+            "can_rename": True, "pdf_pages": len(pdf_alias)}
 
 
 # ---------- 本机状况 ----------
@@ -1587,7 +1986,11 @@ def api_merge(body):
     log = _clean_log(log)
     if not log.strip():
         log = f"合并完成（{len(files)} 个{_KINDS[kind]}）"
-    return {"log": log}
+    # 后端日志里那句「输出：…」就是合并结果的真身
+    hit = re.search(r"输出[：:]\s*(.+?)\s*$", log, re.M)
+    target = hit.group(1).strip() if hit else None
+    # 合并只产出一份，用户下一步一定是"打开看一眼"，所以给「打开文件」
+    return {"log": log, "out": target, "openFile": target}
 
 
 def api_ping(_body):
@@ -1768,7 +2171,7 @@ def api_console_run(body):
     if _CON_RUNNING:
         raise ValueError("上一条还在跑，等它完")
     threading.Thread(target=_con_exec, args=(cmd,), daemon=True).start()
-    return {"started": True}
+    return {"ok": True, "started": True}
 
 
 def api_console_poll(body):
@@ -1794,7 +2197,7 @@ def api_console_clear(_body):
 # 启动器把命令行里那串路径原样写进 drop.txt（和 app 同级）。这里负责读出来、
 # 按扩展名认类型，界面在轮询时取走。拖窗口里拿不到路径是浏览器的规矩，拖图标可以。
 _ROOT = Path(__file__).resolve().parent.parent
-_DROP_FILE = _ROOT / "drop.txt"
+_DROP_FILE = DATA_DIR / "drop.txt"
 _DROP_SEQ = 0
 _DROP_LAST = None
 _DROP_QUEUE = []
@@ -2010,6 +2413,7 @@ ROUTES = {
     "/api/rename/bylist": api_rename_bylist,
     "/api/rename/apply": api_rename_apply,
     "/api/fill/cols": api_fill_cols,
+    "/api/backfill": api_backfill,
     "/api/enc/detect": api_enc_detect,
     "/api/pick": api_pick,
 }
@@ -2025,11 +2429,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_a):
         pass                              # 别把请求打到控制台
 
-    def _send(self, code, body: bytes, ctype: str):
+    def _send(self, code, body: bytes, ctype: str, cache: str = "no-store"):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -2045,12 +2449,25 @@ class Handler(BaseHTTPRequestHandler):
             # 外壳的自绘弹窗（关窗确认、托盘菜单）靠这个文件知道自己该说哪国话
             _l = (self.headers.get("X-Lang") or q.get("lang") or "zh").lower()
             F.OUT_LANG = "en" if _l.startswith("en") else "zh"
-            for _d in {Path("lang.txt"), ROOT / "lang.txt"}:
+            for _d in {DATA_DIR / "lang.txt", Path("lang.txt"), ROOT / "lang.txt"}:
                 try:
                     _d.write_text(F.OUT_LANG, encoding="utf-8")
                 except OSError:
                     pass
 
+        if path == "/api/bindpage":
+            if (self.headers.get("X-Token") or q.get("t")) != _TOKEN:
+                self._send(403, b"no", "text/plain")
+                return
+            try:
+                _bp = api_bindpage(q)
+            except Exception:
+                _bp = None
+            if _bp is None:
+                self._send(204, b"", "text/plain")
+                return
+            self._send(200, Path(str(_bp)).read_bytes(), "image/png")
+            return
         if path == "/api/thumb":
             _lg = (self.headers.get("X-Lang") or (q.get("lang") or ["zh"])[0]).lower()
             F.OUT_LANG = "en" if str(_lg).startswith("en") else "zh"
@@ -2076,8 +2493,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b'{"error":"token"}', "application/json; charset=utf-8")
                 return
             try:
-                with _LOCK:
+                if path in _READONLY:
                     result = fn(q)
+                else:
+                    with _LOCK:
+                        result = fn(q)
                 data = json.dumps({"ok": True, **(result or {})},
                                   ensure_ascii=False).encode("utf-8")
             except Exception as exc:
@@ -2099,8 +2519,30 @@ class Handler(BaseHTTPRequestHandler):
         if not str(target).startswith(str(HERE)) or not target.is_file():
             self._send(404, b"not found", "text/plain; charset=utf-8")
             return
-        self._send(200, target.read_bytes(),
-                   _MIME.get(target.suffix.lower(), "application/octet-stream"))
+        body = target.read_bytes()
+        if target.suffix.lower() == ".html":
+            # ?v= 一律换成对应文件的 mtime：改完 CSS/JS 不用手动改版本号，也不会吃旧缓存
+            try:
+                txt = body.decode("utf-8")
+                for _f in ("style.css", "app.js", "polyfills.js", "langbtn.js", "icon.png"):
+                    _p = HERE / _f
+                    if _p.is_file():
+                        _v = int(_p.stat().st_mtime)
+                        txt = re.sub(r"%s\?v=\d+" % re.escape(_f),
+                                     "%s?v=%d" % (_f, _v), txt)
+                body = txt.encode("utf-8")
+            except Exception:
+                pass
+        # 静态资源：URL 上带着 ?v=mtime（上一段刚按文件改过时间重写过），
+        # 文件一改 URL 就变，所以让它长缓存、关掉重复下载和重验证 ——
+        # 关掉再开时 app.js / style.css 直接走内存缓存，不再每次重拉。
+        # 页面本身（html）和接口仍旧 no-store，保证改完立刻生效。
+        _suf = target.suffix.lower()
+        _cache = "no-store"
+        if _suf in (".js", ".css", ".png", ".svg", ".ico") and "v=" in (parsed.query or ""):
+            _cache = "public, max-age=31536000, immutable"
+        self._send(200, body,
+                   _MIME.get(_suf, "application/octet-stream"), cache=_cache)
 
     def do_POST(self):
         path = self.path.split("?")[0]
@@ -2120,8 +2562,11 @@ class Handler(BaseHTTPRequestHandler):
         lang = (self.headers.get("X-Lang") or "zh").lower()
         F.OUT_LANG = "en" if lang.startswith("en") else "zh"
         try:
-            with _LOCK:
+            if path in _READONLY:
                 result = fn(body)
+            else:
+                with _LOCK:
+                    result = fn(body)
             result = _localize_result(result)
             payload = {"ok": True, **(result or {})}
         except BaseException as exc:          # SystemExit 也得兜住，否则浏览器那边只看到断连
@@ -2130,8 +2575,15 @@ class Handler(BaseHTTPRequestHandler):
             # 用户看得懂的就只给原话，别加「ValueError:」这种尾巴；
             # 真出意外的异常才带类型名，方便对着运行记录查
             name = type(exc).__name__
-            if isinstance(exc, (ValueError, FileNotFoundError, PermissionError,
-                                IsADirectoryError, NotADirectoryError, OSError)):
+            if isinstance(exc, PermissionError):
+                # Errno 13 十次有九次是文件正开在 Word/WPS 里，翻译成人话再给路径
+                fp = getattr(exc, "filename", "") or ""
+                msg = (F._explain_error(exc) if F.OUT_LANG == "zh" else str(exc))
+                if fp:
+                    msg += "\n" + ("涉及文件：" if F.OUT_LANG == "zh" else "File: ") + fp
+                payload = {"ok": False, "error": F._loc(msg)}
+            elif isinstance(exc, (ValueError, FileNotFoundError, RuntimeError,
+                                  IsADirectoryError, NotADirectoryError, OSError)):
                 payload = {"ok": False, "error": F._loc(str(exc) or "没成功")}
             else:
                 payload = {"ok": False, "error": F._loc(f"{name}: {exc}")}
@@ -2145,7 +2597,8 @@ def _open_app_window(url: str) -> bool:
     # Linux：Chromium 系都能用 --app 开成独立窗口，看着就是个应用
     if os.name != "nt":
         for name in ("chromium", "chromium-browser", "google-chrome",
-                     "google-chrome-stable", "microsoft-edge"):
+                     "google-chrome-stable", "microsoft-edge",
+                     "firefox", "firefox-esr"):
             exe = shutil.which(name)
             if not exe:
                 continue
@@ -2292,6 +2745,33 @@ def api_convert(body):
     return {"rows": rows, "failed": failed}
 
 
+def api_bind(body):
+    """装订留白检测：图片 / PDF / 整个文件夹，逐页量四周空白够不够装订。"""
+    raw = body.get("paths")
+    if raw is None:
+        raw = body.get("path") or ""
+    if isinstance(raw, str):
+        paths = [x for x in re.split(r"[\r\n]+", raw) if x.strip()]
+    elif isinstance(raw, (list, tuple)):
+        paths = [str(x) for x in raw if str(x).strip()]
+    else:
+        paths = []
+    if not paths:
+        raise ValueError("先选要检测的文件或文件夹")
+    res = F.bind_check(paths,
+                       size=(body.get("size") or "medium"),
+                       side=(body.get("side") or "left"),
+                       custom_mm=body.get("custom_mm") or 0,
+                       judge=(body.get("judge") or "strict"),
+                       loose_pct=(body.get("loose_pct") if body.get("loose_pct") is not None else 0.5))
+    _con_write(f'\n> bind --side {res["side"]}  要求 {res["need_mm"]}mm\n')
+    _con_write(f'  {res["judge"] == "strict" and "严格" or "宽松"}标准，'
+               f'看了 {res["pages"]} 页，{res["bad"]} 页不够\n')
+    return res
+
+
+ROUTES["/api/bind"] = api_bind
+ROUTES["/api/bindexport"] = api_bindexport
 ROUTES["/api/quit"] = api_quit
 ROUTES["/api/merge"] = api_merge
 ROUTES["/api/ping"] = api_ping
@@ -2308,20 +2788,90 @@ ROUTES["/api/xlssplit"] = api_xlssplit
 ROUTES["/api/topdf"] = api_topdf
 ROUTES["/api/enc"] = api_enc
 ROUTES["/api/fill"] = api_fill
+def api_doc_convert(body):
+    files = body.get("files") or []
+    if isinstance(files, str):
+        files = [files]
+    files = [str(x).strip() for x in files if str(x).strip()]
+    to = (body.get("to") or "").strip()
+    out = (body.get("out") or "").strip()
+    if not files:
+        raise ValueError("先把文件加进来")
+    if not to:
+        raise ValueError("没说转成什么")
+    log = call(F.cmd_convert, files=files, to=to, out=out,
+               dpi=int(body.get("dpi") or 150))
+    log = _clean_log(log)
+    if "一个都没转成" in log or "出错：" in log:
+        err = re.search(r"(?:\[错误\]|出错：)\s*(.+)", log)
+        raise ValueError(err.group(1).strip() if err else "转换没成，原因见运行记录")
+    return {"log": log}
+
+
+def api_seq_renumber(body):
+    """一键重排序号：把这一份里能认出来的表格序号列，按行序顺成 1、2、3…"""
+    f = str(body.get("file") or "").strip().strip('"')
+    if not f:
+        raise ValueError("先选一份文件")
+    src = Path(f)
+    if not src.is_file():
+        raise ValueError(f"这个文件找不到：{src.name}")
+    out = str(body.get("out") or "").strip() or None
+    try:
+        res = F.seq_renumber_file(src, table=int(body.get("table") or 0),
+                                  out=Path(out) if out else None)
+    except RuntimeError as exc:
+        raise ValueError(str(exc))
+    parts = "、".join(f"{d['where']} {d['rows']} 行" for d in res["tables"])
+    res["log"] = f"[完成] 序号已顺好：{parts} → {res['out']}"
+    return res
+
+
+def api_seq_plan(body):
+    """只算不写：这张表该顺成什么号，界面拿它直接改右栏预览。"""
+    f = str(body.get("file") or "").strip().strip('"')
+    if not f:
+        raise ValueError("先选一份文件")
+    src = Path(f)
+    if not src.is_file():
+        raise ValueError(f"这个文件找不到：{src.name}")
+    try:
+        return F.seq_plan(src, table=int(body.get("table") or 0))
+    except RuntimeError as exc:
+        raise ValueError(str(exc))
+
+
+ROUTES["/api/seq-plan"] = api_seq_plan
+
+
 ROUTES["/api/compare"] = api_compare
-ROUTES["/api/mailto"] = api_mailto
+ROUTES["/api/seq-renumber"] = api_seq_renumber
+ROUTES["/api/doc-convert"] = api_doc_convert
+ROUTES["/api/delete"] = api_delete
+ROUTES["/api/delete/preview"] = api_delete_preview
+ROUTES["/api/clean"] = api_clean
+ROUTES["/api/clean/start"] = api_clean_start
+ROUTES["/api/clean/progress"] = api_clean_progress
+ROUTES["/api/clean/preview"] = api_clean_preview
+ROUTES["/api/diskfree"] = api_diskfree
 ROUTES["/api/zipmake"] = api_zipmake
 ROUTES["/api/ocr"] = api_ocr
+ROUTES["/api/imggroup"] = api_imggroup
 ROUTES["/api/sysinfo"] = api_sysinfo
 ROUTES["/api/convert"] = api_convert
 ROUTES["/api/vidsize"] = api_vidsize
 
 
-def api_caps(body):
-    """告诉界面：这台机器上到底哪些能力真开着。界面据此只摆能用的选项。
+_CAPS_LOCK = threading.Lock()
+_CAPS_CACHE = None
+CAPS_TTL = 600.0        # 秒；超过就顺带重扫一次，装完插件不用手动点也能更新
 
-    每次启动都是新的进程，缓存本来就是空的 —— 所以「关掉重开」一定会重扫。
-    程序开着的时候在外面装了软件，点「重新检测」走 refresh 再扫一遍。
+
+def _caps_build(body):
+    """真去扫一遍：探测插件、压缩器、OCR 引擎、音视频编码。
+
+    这一趟是要动磁盘、还可能起子进程试 --version 的，实测 300~500ms。
+    界面在四个地方各问一次，扫四遍既慢又互相抢线程，所以缓存一份。
     """
     if body.get("refresh"):
         try:
@@ -2343,6 +2893,29 @@ def api_caps(body):
         "plugins": F.scan_plugins(),
         "ocr": F.ocr_engine_state(),
     }
+
+
+def api_caps(body):
+    """告诉界面：这台机器上到底哪些能力真开着。界面据此只摆能用的选项。
+
+    每次启动都是新的进程，缓存本来就是空的 —— 所以「关掉重开」一定会重扫。
+    程序开着的时候在外面装了软件，点「重新检测」走 refresh 再扫一遍。
+    同一进程里 10 分钟内直接给上次的结果，界面四处调用不会各扫一遍。
+    """
+    global _CAPS_CACHE
+    force = bool(body.get("refresh"))
+    if not force and _CAPS_CACHE is not None:
+        data, born = _CAPS_CACHE
+        if time.time() - born < CAPS_TTL:
+            return data
+    with _CAPS_LOCK:
+        if not force and _CAPS_CACHE is not None:
+            data, born = _CAPS_CACHE
+            if time.time() - born < CAPS_TTL:
+                return data
+        data = _caps_build(body)
+        _CAPS_CACHE = (data, time.time())
+        return data
 
 
 ROUTES["/api/caps"] = api_caps
@@ -2410,11 +2983,144 @@ def api_pdfmerge(body):
     if len(files) < 2:
         raise ValueError("至少两个 PDF 才能合")
     out = (body.get("out") or "").strip() or None
-    return {"log": call(F.cmd_pdf_merge, paths=files, out=out,
-                        password=(body.get("password") or ""))}
+    log = call(F.cmd_pdf_merge, paths=files, out=out,
+               password=(body.get("password") or ""))
+    hit = re.search(r"输出[：:]\s*(.+?)\s*$", log, re.M)
+    target = hit.group(1).strip() if hit else None
+    return {"log": log, "out": target, "openFile": target}
 
 
 ROUTES["/api/pdfmerge"] = api_pdfmerge
+
+def api_proofread_fix(body):
+    """把校对结果里能自动改的落回文件，返回改了哪些、哪些得人工看。"""
+    src = (body.get("file") or "").strip()
+    out = (body.get("out") or "").strip()
+    if not src:
+        raise ValueError("没给文件")
+    srcp = Path(src)
+    if not srcp.is_file():
+        raise ValueError(f"找不着这个文件：{src}")
+    if not out:
+        out = str(srcp.parent / (srcp.stem + T("（已校对）", " (corrected)") + srcp.suffix))
+    picks = body.get("picks")
+    if isinstance(picks, list):
+        picks = [int(x) for x in picks if str(x).strip().isdigit()]
+    elif picks in (None, "", "all"):
+        picks = None
+    total = body.get("total")
+    ck = body.get("checks")
+    checks = {str(x) for x in ck if str(x).strip()} if isinstance(ck, list) and ck else None
+    res = F.proofread_fix(srcp, Path(out), picks, checks=checks,
+                          expect_total=int(total) if total not in (None, "") else None,
+                          customs=body.get("customs") or None,
+                          seq=body.get("seq") or None)
+    return {"ok": True, "result": res}
+
+
+def api_proofread_report(body):
+    """按校对清单一键出报告：每条问题 + 现在处理到哪一步 + 改成了什么。
+
+    落一份 docx 放在源文件旁边，不动原件。清单以界面里那份为准，
+    所以已改 / 忽略 / 还没处理的都能如实写进去。
+    """
+    src = (body.get("file") or "").strip()
+    rows = body.get("rows") or []
+    stats = body.get("stats") or {}
+    if not src:
+        raise ValueError("没给文件")
+    srcp = Path(src)
+    if not srcp.is_file():
+        raise ValueError(f"找不着这个文件：{src}")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("这份校对结果里没有条目，没什么可导的")
+    en = getattr(F, "OUT_LANG", "zh") == "en"
+
+    from docx import Document
+    from docx.shared import Pt, Cm, RGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+
+    doc = Document()
+    st = doc.styles["Normal"]
+    st.font.name = "Microsoft YaHei" if not en else "Calibri"
+    st.font.size = Pt(9)
+    st.element.rPr.rFonts.set(qn("w:eastAsia"), "微软雅黑" if not en else "Calibri")
+    sec = doc.sections[0]
+    sec.left_margin = sec.right_margin = Cm(1.8)
+    sec.top_margin = sec.bottom_margin = Cm(1.6)
+
+    h = doc.add_paragraph()
+    hr = h.add_run(T(f"{srcp.stem} 校对报告", f"Proofreading report — {srcp.stem}"))
+    hr.bold = True
+    hr.font.size = Pt(16)
+
+    tot = len(rows)
+    fixed = int(stats.get("fix") or 0)
+    skip = int(stats.get("skip") or 0)
+    left = max(0, tot - fixed - skip)
+    line = T(f"共 {tot} 条　已改 {fixed} 条　忽略 {skip} 条　还没处理 {left} 条",
+             f"{tot} issues · fixed {fixed} · ignored {skip} · open {left}")
+    p0 = doc.add_paragraph()
+    r0 = p0.add_run(line)
+    r0.font.size = Pt(10)
+    p1 = doc.add_paragraph()
+    r1 = p1.add_run(T("原件没动；报告只记录这份清单的处理情况。",
+                      "The original file is untouched; this report only records the review."))
+    r1.font.size = Pt(8.5)
+    r1.font.color.rgb = RGBColor(0x77, 0x82, 0x8E)
+
+    heads = [T("序号", "#"), T("位置", "Where"), T("类型", "Kind"),
+             T("原文", "Original"), T("建议", "Suggestion"),
+             T("处理", "Status"), T("改后", "After")]
+    tb = doc.add_table(rows=1, cols=len(heads))
+    tb.style = "Table Grid"
+    hdr = tb.rows[0].cells
+    for i, hh in enumerate(heads):
+        c = hdr[i].paragraphs[0]
+        c.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        rr = c.add_run(hh)
+        rr.bold = True
+        rr.font.size = Pt(9)
+    for i, it in enumerate(rows, 1):
+        it = it if isinstance(it, dict) else {}
+        dec = str(it.get("state") or "")
+        word = ({"fix": T("已改", "fixed"), "skip": T("忽略", "ignored")}
+                .get(dec, T("待处理", "open")))
+        vals = [str(i), str(it.get("pos") or ""), str(it.get("kind") or ""),
+                str(it.get("snip") or ""), str(it.get("suggest") or ""), word,
+                str(it.get("after") or "")]
+        cells = tb.add_row().cells
+        for k, v in enumerate(vals):
+            cc = cells[k].paragraphs[0]
+            if k in (0, 5):
+                cc.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            rr = cc.add_run(v)
+            rr.font.size = Pt(8.5)
+            if k == 5:
+                rr.bold = dec in ("fix", "skip")
+    doc.add_paragraph()
+    tail = doc.add_paragraph()
+    rt = tail.add_run(T("由 FileToolbox 校对结果导出", "Exported from FileToolbox proofreading"))
+    rt.font.size = Pt(8)
+    rt.font.color.rgb = RGBColor(0x99, 0xA3, 0xAE)
+
+    # 文件名跟着界面语言走：英文界面下不该冒出中文括号名
+    _tail = T("（校对报告）", " (proofreading report)")
+    out_p = Path((body.get("out") or "").strip()
+                 or str(srcp.parent / (srcp.stem + _tail + ".docx")))
+    n = 1
+    while out_p.exists():
+        out_p = out_p.with_name(f"{srcp.stem}{_tail}({n}).docx")
+        n += 1
+    doc.save(str(out_p))
+    return {"ok": True, "out": str(out_p), "rows": len(rows)}
+
+
+ROUTES["/api/proofread-fix"] = api_proofread_fix
+
+ROUTES["/api/proofread-report"] = api_proofread_report
+
 ROUTES["/api/arclist"] = api_arc_list
 ROUTES["/api/arcpick"] = api_arc_pick
 
@@ -2571,6 +3277,170 @@ def api_reveal(body):
 ROUTES["/api/reveal"] = api_reveal
 
 
+def api_open(body):
+    """用系统默认程序打开这个文件。
+
+    和 reveal 分开：reveal 是"在文件夹里看一眼"，这个是"直接把文件打开"。
+    只认文件；目录请走 reveal。
+    """
+    raw = (body.get("path") or "").strip().strip('"')
+    if not raw:
+        raise ValueError("不知道要打开哪个文件")
+    raw = re.split(r"[（(]", raw, 1)[0].strip().strip('"')
+    q = Path(raw)
+    if not q.exists():
+        raise ValueError(f"这个文件已经不在了：{raw}")
+    if q.is_dir():
+        raise ValueError("这是个文件夹，用「打开文件夹」")
+    import subprocess
+    import sys as _sys
+    try:
+        if os.name == "nt":
+            os.startfile(str(q))                      # noqa: 只在本机、用户自己点的
+        elif _sys.platform == "darwin":
+            subprocess.Popen(["open", str(q)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["xdg-open", str(q)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        raise ValueError(f"打不开这个文件：{q.name}（{exc}）")
+    return {"opened": str(q)}
+
+
+ROUTES["/api/open"] = api_open
+
+
+_PS_LOCATE = r"""
+$ErrorActionPreference = 'Stop'
+$dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$path = (Get-Content -LiteralPath (Join-Path $dir 'p.txt') -Raw -Encoding UTF8).Trim()
+$text = (Get-Content -LiteralPath (Join-Path $dir 't.txt') -Raw -Encoding UTF8).Trim()
+try { $app = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }
+catch { $app = New-Object -ComObject Word.Application }
+$app.Visible = $true
+$doc = $null
+foreach ($d in $app.Documents) { try { if ($d.FullName -ieq $path) { $doc = $d; break } } catch {} }
+if ($doc -eq $null) { $doc = $app.Documents.Open($path) }
+$rng = $doc.Content
+$f = $rng.Find
+$f.ClearFormatting()
+$f.Text = $text
+$f.Forward = $true
+$f.Wrap = 0
+$ok = $f.Execute()
+if ($ok) { $rng.Select() }
+$app.Activate()
+if ($ok) { Write-Output 'HIT' } else { Write-Output 'MISS' }
+"""
+
+
+def _clip(text: str) -> bool:
+    """把这段字放进剪贴板，用户切到文档里 Ctrl+F 直接粘。"""
+    try:
+        import tkinter
+        r = tkinter.Tk()
+        r.withdraw()
+        r.clipboard_clear()
+        r.clipboard_append(text)
+        r.update()
+        r.destroy()
+        return True
+    except Exception:
+        return False
+
+
+def _locate_word(path: Path, text: str) -> str:
+    """Windows 上用 PowerShell 驱动 Word：打开这份文档、把这段字填进查找、跳到命中处。"""
+    import subprocess
+    import tempfile
+    txt = " ".join((text or "").split())
+    if not txt:
+        return ""
+    txt = txt[:200]                       # Word 的 Find.Text 有长度上限
+    with F._tmp_cm("ftloc_") as td:
+        d = Path(td)
+        (d / "p.txt").write_text(str(path), encoding="utf-8")
+        (d / "t.txt").write_text(txt, encoding="utf-8")
+        ps = d / "go.ps1"
+        ps.write_text(_PS_LOCATE, encoding="utf-8-sig")
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                "-File", str(ps)],
+                               capture_output=True, timeout=30)
+            out = (r.stdout or b"").decode("utf-8", "ignore")
+            if "HIT" in out:
+                return "hit"
+            if "MISS" in out:
+                return "miss"
+        except Exception:
+            pass
+    return ""
+
+
+
+
+def api_peek(body):
+    """只读看一眼：这份文件整篇长什么样（对比面板右侧两栏用它铺原文）。
+
+    给了 text 就顺手把命中那一段 / 那一格标出来，面板滚过去就行。
+    """
+    raw = (body.get("path") or "").strip().strip('"')
+    if not raw:
+        raise ValueError("不知道要开哪个文件")
+    q = Path(raw).expanduser()
+    if not q.is_file():
+        raise ValueError(f"这个文件已经不在了：{q.name}")
+    try:
+        v = F.peek_view(q, str(body.get("text") or ""))
+    except Exception as exc:
+        raise ValueError(f"看不了这个文件：{q.name}（{exc}）")
+    if not v:
+        raise ValueError("这种文件暂时不能在面板里预览")
+    return v
+
+
+ROUTES["/api/peek"] = api_peek
+
+
+def api_locate(body):
+    """打开「改后」那份文件，并尽量直接落到这一处。
+
+    Word：调本机 PowerShell 驱动 Word，把这段字填进查找、选中命中处；
+    其他类型或驱动不成：打开文件，同时把这段字放进剪贴板，Ctrl+F 粘一下即可。
+    """
+    raw = (body.get("path") or "").strip().strip('"')
+    text = str(body.get("text") or "")
+    if not raw:
+        raise ValueError("不知道要打开哪个文件")
+    q = Path(raw).expanduser()
+    if not q.is_file():
+        raise ValueError(f"这个文件已经不在了：{q.name}")
+    import subprocess
+    import sys as _sys
+    opened = q
+    how = ""
+    if os.name == "nt" and q.suffix.lower() in (".docx", ".doc"):
+        how = _locate_word(q, text)
+    if not how:
+        try:
+            if os.name == "nt":
+                os.startfile(str(q))                      # noqa: 本机、用户自己点的
+            elif _sys.platform == "darwin":
+                subprocess.Popen(["open", str(q)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen(["xdg-open", str(q)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as exc:
+            raise ValueError(f"打不开这个文件：{q.name}（{exc}）")
+    copied = _clip(" ".join((text or "").split())[:400]) if how != "hit" else False
+    return {"opened": str(opened), "how": how or "open", "copied": copied}
+
+
+ROUTES["/api/locate"] = api_locate
+
+
 def _pid_alive(pid: int) -> bool:
     """进程还在不在。Windows 上不能用 os.kill（那会真的去杀），改用 OpenProcess。"""
     if pid <= 0:
@@ -2620,7 +3490,7 @@ def _take_instance() -> str:
     第二次双击时不再另起一个服务、另开一个窗口，而是把已经在跑的那个地址
     交回去，外壳照着打开，用户看到的还是同一个界面。返回空串表示自己是第一个。
     """
-    lock = Path("instance.lock")
+    lock = DATA_DIR / "instance.lock"
     try:
         info = json.loads(lock.read_text(encoding="utf-8"))
         pid, url = int(info.get("pid") or 0), (info.get("url") or "").strip()
@@ -2639,7 +3509,7 @@ def _take_instance() -> str:
 def _lock_own_url(url: str) -> None:
     """端口定下来后把地址写进锁里，后来者才拿得到。"""
     try:
-        Path("instance.lock").write_text(
+        DATA_DIR.joinpath("instance.lock").write_text(
             json.dumps({"pid": os.getpid(), "url": url}), encoding="utf-8")
     except Exception:
         pass
@@ -2647,20 +3517,25 @@ def _lock_own_url(url: str) -> None:
 
 def _release_instance() -> None:
     try:
-        info = json.loads(Path("instance.lock").read_text(encoding="utf-8"))
+        info = json.loads((DATA_DIR / "instance.lock").read_text(encoding="utf-8"))
         if int(info.get("pid") or 0) == os.getpid():
-            Path("instance.lock").unlink()
+            (DATA_DIR / "instance.lock").unlink()
     except Exception:
         pass
 
 
 def main():
+    # 上一轮被强杀留下的临时目录先收掉（只动自己前缀、只动已经死掉的进程的）
+    try:
+        F._sweep_tmp()
+    except Exception:
+        pass
     prev = _take_instance()
     if prev:
         # 已经有一个在跑：告诉外壳打开它，然后自己安静退场
         print(prev, flush=True)
         try:
-            Path("url.txt").write_text(prev, encoding="utf-8")
+            DATA_DIR.joinpath("url.txt").write_text(prev, encoding="utf-8")
         except Exception:
             pass
         return
@@ -2676,6 +3551,15 @@ def main():
         port = 8765
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     threading.Thread(target=_idle_guard, daemon=True).start()
+
+    # 趁界面还在启动浏览器，先把能力清单扫一遍放缓存里。
+    # 不预热的话，用户第一次点开设置/图片页要干等 300~500ms。
+    def _prewarm():
+        try:
+            api_caps({})
+        except Exception:
+            pass
+    threading.Thread(target=_prewarm, daemon=True).start()
     _drop_init()
     threading.Thread(target=_drop_watch, daemon=True).start()
     url = f"http://127.0.0.1:{port}/?t={_TOKEN}"
@@ -2684,7 +3568,7 @@ def main():
     # 宿主窗口读这个文件来知道该打开哪个地址
     try:
         from pathlib import Path as _P
-        _P("url.txt").write_text(url, encoding="utf-8")
+        DATA_DIR.joinpath("url.txt").write_text(url, encoding="utf-8")
     except Exception:
         pass
     # 启动器会把 URL 拿去开窗口；命令行直接跑时自己也开一下
@@ -2704,7 +3588,7 @@ if __name__ == "__main__":
         try:
             import traceback as _tb
             from pathlib import Path as _BP
-            (_BP("boot.log")).write_text(
+            (DATA_DIR / "boot.log").write_text(
                 "后端启动失败：\n" + _tb.format_exc(), encoding="utf-8")
         except Exception:
             pass

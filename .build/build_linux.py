@@ -19,7 +19,8 @@ def _py_version():
 
 VER = _py_version()
 
-SKIP = {"ffmpeg.exe", "libsndfile_x64.dll", "WebView2Loader.dll"}
+SKIP = {"ffmpeg.exe", "libsndfile_x64.dll", "WebView2Loader.dll",
+        "instance.lock", "url.txt", "lang.txt", "drop.txt", "boot.log"}
 
 def _cache(p: Path) -> bool:
     """本地跑出来的字节码缓存，不进发布包。"""
@@ -65,8 +66,13 @@ if [ ! -x "$DEST/.ready" ]; then
   : > "$DEST/.ready"
   chmod +x "$DEST/.ready" 2>/dev/null || true
 fi
-PY="$DEST/runtime/bin/python3.12"
-if [ ! -x "$PY" ]; then
+# 优先用包内自带解释器（版本号不写死，按 runtime/bin/python3.* 探测）；
+# 包内运行时缺失时才退回系统 python3，保证旧环境仍有兜底。
+PY=""
+for c in "$DEST"/runtime/bin/python3.*; do
+  [ -x "$c" ] && PY="$c" && break
+done
+if [ -z "$PY" ]; then
   PY=python3
   command -v python3 >/dev/null 2>&1 || PY=python
   if ! command -v "$PY" >/dev/null 2>&1; then

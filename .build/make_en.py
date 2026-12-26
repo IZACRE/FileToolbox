@@ -140,9 +140,13 @@ def main() -> None:
 
     html = (APP / "index.html").read_text(encoding="utf-8")
     html = html.replace('lang="zh-CN"', 'lang="en"').replace('<html lang="zh">', '<html lang="en">')
-    html = html.replace("<body>", '<body class="lang-en">', 1)
-    # 浏览器取 app.js 时不会带 X-Lang，靠 query 告诉服务端要英文那份
-    html = html.replace('src="app.js"', 'src="app.js?lang=en"')
+    # body 上带着 ondragover 之类的属性，按标签整体替换，别指望正好是 <body>
+    html = re.sub(r"<body\b([^>]*)>",
+                  lambda m: '<body' + m.group(1) + ' class="lang-en">',
+                  html, count=1)
+    # 浏览器取 app.js 时不会带 X-Lang，靠 query 告诉服务端要英文那份。
+    # 地址上原本就带着 ?v=143 这种版本号，得连版本号一起换掉，不然匹配不上
+    html = re.sub(r'src="app\.js(\?[^"]*)?"', 'src="app.js?lang=en"', html, count=1)
     # 版本说明整块单独处理：按整句对照表翻成英文，结构不动
     doc_seg = ""
     k = html.find('<div class="doc-body">')
